@@ -213,6 +213,38 @@ static void stayAwake(thread_call_param_t, thread_call_param_t) {
     root->createPMAssertion(kIOPMDriverAssertionCPUBit, kOn, root, "AnathemaACPI: sleep fails");
     IOLog("AnathemaACPI: sleep failed %d times in a row, not tried again before the next start\n", gGuard.failed);
 }
+
+// A sleep without S3 that had to end (AnIdleWatch): the battery driver sees the property and starts what shuts the PC down.
+// Till then a closed lid must not put it back to sleep. Somebody opens the lid, or the charger comes: called off. Nobody
+// does it within four minutes: asleep it makes less heat than awake.
+static const char kStop[] = "AnathemaStop";
+static AnIdleWatch gWatch;
+static AnIdleStop gStop;
+static bool gStopClosed;
+static unsigned gStopLooks;
+static IOPMDriverAssertionID gStopHeld;
+static thread_call_t gStopCall;
+static void stopLook(thread_call_param_t, thread_call_param_t) {
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    enum { kOn = 255, kEvery = 2, kMost = 240 / kEvery };
+    gStopLooks++;
+    if (!gStopHeld) {
+        gStopHeld = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kOn, root, "AnathemaACPI: shutting down");
+        IOLog("AnathemaACPI: %s in sleep, the PC is to shut down\n", gStop == kAnIdleHot ? "too hot" : "battery nearly empty");
+    }
+    bool opened = gStopClosed && !anacpiLidClosed(), charger = gStop == kAnIdleEmpty && anacpiBatteryLeft() < 0;
+    if (!opened && !charger && gStopLooks <= kMost) {
+        uint64_t when;
+        clock_interval_to_deadline(kEvery, NSEC_PER_SEC, &when);
+        thread_call_enter_delayed(gStopCall, when);
+        return;
+    }
+    IOLog("AnathemaACPI: no shutdown any more: %s\n", opened ? "the lid is open" : charger ? "the battery is charging" : "nobody did it");
+    IOService::getPlatform()->removeProperty(kStop);
+    if (gStopHeld) root->releasePMAssertion(gStopHeld);
+    gStopHeld = 0; gStopLooks = 0; gStop = kAnIdleNoStop;
+}
+
 static void tried(bool slept) { if (gGuard.tried(slept) && gStayAwake) thread_call_enter(gStayAwake); }
 
 // Decided before the PCI family starts, which is told of it.
@@ -233,6 +265,15 @@ void AnathemaPlatform::startSleep(void) {
     gCanSleep = machine && anacpiHasS3Block();
     if (gIdleSleep && (gCanSleep = anacpiIdleReady(this))) {
         anacpiFindLid();
+        anacpiFindNeeds();
+        // The defaults are the owner's to decide. Without a gauge to trust (anbat_empty=0) the battery is not watched.
+        uint32_t hot = 70, low = 10, may = 1;
+        PE_parse_boot_argn("anacpi_s0_hot", &hot, sizeof(hot));
+        PE_parse_boot_argn("anacpi_s0_low", &low, sizeof(low));
+        PE_parse_boot_argn("anbat_empty", &may, sizeof(may));
+        gStopCall = thread_call_allocate(stopLook, NULL);
+        gWatch.hot = gStopCall ? (int)hot : 0; gWatch.low = gStopCall && may ? (int)low : 0;
+        IOLog("AnathemaACPI: asleep with the lid closed it shuts down from %d C on, and with %d %% of battery left (0: never); now %d C\n", gWatch.hot, gWatch.low, anacpiHottest());
         IOLog("AnathemaACPI: no S3 on this machine, sleep keeps it on with everything halted\n");
     }
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
@@ -275,6 +316,16 @@ static void awake(int alarm, bool byAlarm, const char *reason, unsigned cycle, u
 }
 
 // No firmware runs and nothing loses its power, so there is no _PTS and no _WAK. The other CPUs are halted by now.
+// The lid as a sleep begins, before programs are asked and drivers told, which takes seconds. Opened in that time it says "open"
+// at the first look already, as in a sleep chosen from the menu, and the PC would stay asleep in front of its user.
+static bool gClosedAtStart;
+static IOReturn sleepBegins(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
+    if (message == kIOMessageCanSystemSleep || message == kIOMessageSystemWillSleep) gClosedAtStart |= anacpiLidClosed();
+    else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) gClosedAtStart = false;
+    return kIOReturnSuccess;        // nothing to wait for
+}
+void anacpiWatchLid(void) { registerSleepWakeInterest(sleepBegins, NULL); }
+
 void AnathemaPlatform::idleMachine(void) {
     static unsigned cycle;
     cycle++;
@@ -285,6 +336,7 @@ void AnathemaPlatform::idleMachine(void) {
     OSString *why = OSDynamicCast(OSString, root->getProperty("Last Sleep Reason"));       // kRootDomainSleepReasonKey
     bool lid = why && why->isEqualTo("Clamshell Sleep");        // then it was closed, whatever it says now
     armDevices(true);
+    anacpiFindController();
     long in;
     int alarm = armAlarm(this, &in);
     kprintf("AnathemaACPI: sleep %u, halting\n", cycle);
@@ -295,23 +347,46 @@ void AnathemaPlatform::idleMachine(void) {
     AnIdleVerdict verdict;
     const char *device = "";
     unsigned looks = 0;
+    uint64_t asleep = 0;
+    AnIdleStop stop = kAnIdleNoStop;
+    bool stopped = false;
+    AnIdleCare care;
+    anacpiButtonsWake(true);
+    gWatch.hots = gWatch.lows = 0;
     for (;; looks++) {
         ml_set_interrupts_enabled(TRUE);        // its AML may sleep. All pins are closed.
-        bool closed = anacpiLidClosed();
+        bool news = anacpiControllerEvent(), answered = (news || !looks) && anacpiControllerAnswers();     // first also what a method is still at
+        bool closed = anacpiLidClosed(), button = anacpiButtonPressed();       // after the events: a method may be what sets the lid's state
+        if (news) kprintf("AnathemaACPI: the controller had news%s: lid %s%s\n", answered ? "" : ", not answered", closed ? "closed" : "open", button ? ", a button" : "");
+        if (looks) asleep += anacpiIdleSeconds();
+        if (looks && care.due(anacpiIdleSeconds())) {
+            int celsius = anacpiHottest(), left = anacpiBatteryLeft();
+            stop = gWatch.step(asleep, closed, celsius, left);
+            kprintf("AnathemaACPI: asleep for %llu s, %d C, battery %d %%, lid %s\n", asleep, celsius, left, closed ? "closed" : "open");
+        }
+        else if (!looks) anacpiSayNeeds();
         ml_set_interrupts_enabled(FALSE);
-        if (!looks && !lid) lid = closed;
-        verdict = anIdleVerdict(end, *device && !strcmp(device, anacpiLidName()), lid, closed);
-        if (verdict != kAnIdleStay) { if (lid && !closed) device = anacpiLidName(); break; }
+        if (!looks && !lid) lid = closed || gClosedAtStart;
+        verdict = anIdleVerdict(end, *device && !strcmp(device, anacpiLidName()), lid, closed, button);
+        if (verdict != kAnIdleStay) { if (lid && !closed) device = anacpiLidName(); else if (button) end = kAnIdlePower; break; }
+        if (stop) { verdict = kAnIdleUser; device = stop == kAnIdleHot ? "too hot" : "battery"; gStopClosed = closed; stopped = true; break; }
         if (looks) anacpiIdleAgain();
         lid = closed;
         end = anacpiIdle(&device);
     }
+    anacpiButtonsWake(false);
     unsigned pm1 = anacpiIdleEnd(this);
     anacpiClearAlarm();
     ml_set_interrupts_enabled(interrupts);
     armDevices(false);
 
     static const char *const reasons[] = { "unknown", "PS2K", "PWRB", "SLPB", "RTC", NULL, "unknown" };
+    if (stopped) {
+        gStop = stop;
+        gStopLooks = 0;         // may be the second time: put to sleep again before the shutdown came
+        setProperty(kStop, device);
+        thread_call_enter(gStopCall);
+    }
     awake(alarm, verdict == kAnIdleTimer, *device ? device : reasons[end] ? reasons[end] : "unknown", cycle, pm1);
 }
 

@@ -236,6 +236,14 @@ private:
     }
     static void queryFired(OSObject *owner, IOTimerEventSource *) {
         AnathemaEC *ec = (AnathemaEC *)owner;
+        ec->answer();
+        ec->queryTimer->setTimeoutMS(ec->queryPeriod);
+    }
+    volatile UInt32 answering;
+    // false: another thread is at it, maybe in a method that sleeps
+    bool answer() {
+        AnathemaEC *ec = this;
+        if (!OSCompareAndSwap(0, 1, &answering)) return false;
         // a few in a row: the firmware queues several at once (plugging in the adapter: its own, then the battery's)
         for (int n = 0; n < 16; n++) {
             uint8_t query = 0;
@@ -256,7 +264,8 @@ private:
             ec->lastQuery = query;
             ec->runQuery(query);        // not under the lock: the method reads and writes the controller through handle()
         }
-        ec->queryTimer->setTimeoutMS(ec->queryPeriod);
+        OSCompareAndSwap(1, 0, &answering);
+        return true;
     }
     void startQueries() {
         uint32_t ms = 0;
@@ -297,6 +306,13 @@ private:
     }
 
 public:
+    // AnathemaACPIPlatform, in a sleep without S3, when no timer runs: the events now, back when their methods are done
+    IOReturn message(UInt32 type, IOService *provider, void *argument) override {
+        if (type != 'anQy') return IOService::message(type, provider, argument);
+        if (!queryTimer) return kIOReturnOffline;
+        for (int i = 0; !answer(); i++) { if (i == 500) return kIOReturnTimeout; IOSleep(10); }
+        return kIOReturnSuccess;
+    }
     bool start(IOService *provider) override {
         IOACPIPlatformDevice *d = acpiDevice(provider);
         if (!d || !IOService::start(provider)) return false;
@@ -403,6 +419,7 @@ class AnathemaBattery : public AnathemaPolled {
     size_t package(const char *method, uint64_t *out, size_t max) { return numbers(device, method, out, max); }
     bool adapter(uint64_t *online) { return ac && integer(ac, "_PSR", online); }
     uint64_t seconds() { return uptime(); }
+    bool stop() { return getPlatform()->getProperty("AnathemaStop") != nullptr; }      // AnathemaACPIPlatform, sleep without S3
     void pace(unsigned ms) { hurry = ms; }
     // On the adapter a closed lid does not put a PC with another screen to sleep; on the battery it does.
     void charger(bool in) {

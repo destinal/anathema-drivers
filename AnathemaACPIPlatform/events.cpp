@@ -38,7 +38,20 @@ static void nubData(ACPI_HANDLE, void *) {}
 
 // As Apple's IOACPITypes.h says: kIOACPIMessageDeviceNotification, the code behind the argument. Drivers get it in
 // message(), others by registerInterest(gIOGeneralInterest) on the nub.
+static volatile bool gButtonsWake, gPressed;
+void anacpiButtonsWake(bool on) { gButtonsWake = on; if (on) gPressed = false; }
+bool anacpiButtonPressed(void) { return gPressed; }
+static bool isButton(ACPI_HANDLE handle) {
+    ACPI_DEVICE_INFO *info;
+    if (ACPI_FAILURE(AcpiGetObjectInfo(handle, &info))) return false;
+    bool is = (info->Valid & ACPI_VALID_HID) && (!strcmp(info->HardwareId.String, "PNP0C0C") || !strcmp(info->HardwareId.String, "PNP0C0E"));
+    ACPI_FREE(info);
+    return is;
+}
+
 static void notified(ACPI_HANDLE handle, UINT32 code, void *) {
+    // asleep without S3 a press is what wakes the PC, and not one to go back to sleep for
+    if (gButtonsWake && (code == 0x80 || code == 2) && isButton(handle)) { gPressed = true; return; }
     void *nub = NULL;
     if (ACPI_FAILURE(AcpiGetData(handle, nubData, &nub)) || !nub) return;
     UInt32 value = code;

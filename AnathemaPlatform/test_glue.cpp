@@ -19,6 +19,8 @@ struct Laptop {
     }
     bool adapter(uint64_t *o) { if (noAdapter) return false; *o = online; return true; }
     uint64_t seconds() { return t; }
+    bool stopNow = false;
+    bool stop() { return stopNow; }
     void publish(const BatteryInfo &, const BatteryState &s, bool) { shown = (int)s.percent; }
     void removed(bool) { removals++; shown = -1; }
     void notice(bool u) { assert(u != (bool)up); up = u; ups += u; }
@@ -37,6 +39,13 @@ static void battery() {
       for (int p = 40; p > 3; p--) { h.percent(p); assert(h.run(g, c, 20) == -1); }
       h.percent(3); int s = h.run(g, c, 600); assert(s >= 20 && s <= 40 && h.ms == 2000);
       h.online = 1; g.poll(h, c); assert(!h.up && h.ms != 2000); }                          // the charger calls it off at the next look
+    // a sleep without S3 had to end: at once, whatever the gauge says and also where it isn't trusted; not while going to sleep
+    { Laptop h; Charges c; BatteryGlue g; h.arg = 0; g.begin(h, 0); g.poll(h, c); assert(!h.up);
+      h.stopNow = true; g.poll(h, c); assert(h.up && h.ms == 2000); g.sleeps(h); assert(!h.up); g.poll(h, c); assert(h.up);
+      h.stopNow = false; g.poll(h, c); assert(!h.up); }
+    { Laptop h; Charges c; BatteryGlue g; g.begin(h, 0); h.bad = h.stopNow = true; g.poll(h, c); assert(h.up); h.stopNow = false;
+      for (int i = 0; i < 3; i++) g.poll(h, c);
+      assert(!h.up); }
     // the root domain hears of the charger once for every change, also where only the battery knows of it
     { Laptop h; Charges c; BatteryGlue g; g.begin(h, 0); h.run(g, c, 50); assert(h.in == 0 && h.told == 1);
       h.online = 1; h.run(g, c, 50); assert(h.in == 1 && h.told == 2); h.online = 0; g.poll(h, c); assert(h.in == 0 && h.told == 3);

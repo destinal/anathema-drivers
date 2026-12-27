@@ -45,11 +45,22 @@ bool     anacpiIdleReady(AnathemaPlatform *platform);
 void     anacpiIdleBegin(AnathemaPlatform *platform, long alarmIn);
 AnIdleEnd anacpiIdle(const char **device);
 void     anacpiIdleAgain(void);
+uint64_t anacpiIdleSeconds(void);
 uint32_t anacpiIdleEnd(AnathemaPlatform *platform);
 void     anacpiFindLid(void);
 bool     anacpiLidClosed(void);
+void     anacpiWatchLid(void);          // how it is when a sleep begins
+int      anacpiHottest(void);
+int      anacpiBatteryLeft(void);
+void     anacpiFindNeeds(void);        // lps0.cpp
+void     anacpiSayNeeds(void);
 const char *anacpiLidName(void);       // "" without one
 bool     anacpiControllerEvent(void);
+void     anacpiFindController(void);
+bool     anacpiControllerAnswers(void);
+void     anacpiButtonsWake(bool on);     // events.cpp
+bool     anacpiButtonPressed(void);
+bool     anacpiEventsDone(unsigned ms); // osl.cpp
 const char *anacpiWakeEvent(void);     // sleep.cpp: the device whose wake GPE has come
 void     anacpiClearWakeEvents(void);
 volatile uint32_t *anacpiLocalAPIC(void);                  // interrupts.cpp; NULL in x2APIC mode

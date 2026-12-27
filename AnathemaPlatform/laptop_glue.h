@@ -24,12 +24,13 @@ struct Charges {
 //    bool adapter(uint64_t *online) (false: none, or no answer); uint64_t seconds();
 //    void publish(const BatteryInfo &, const BatteryState &, bool online); void removed(bool online);
 //    void bootArg(const char *name, uint32_t *) (left alone if not given); void notice(bool up) (AnathemaBatteryEmpty, which shuts the PC down); void pace(unsigned ms) (0: as usual)
+//    bool stop() (a sleep without S3 ended because the PC was too hot or nearly empty: it has to shut down)
 //    void charger(bool in) (to the root domain, which takes the PC to be on the adapter until it hears otherwise)
 struct BatteryGlue {
     enum { kMute = 3, kPaceLow = 10000, kPaceEmpty = 2000 };
     EmptyPolicy policy;
     BatteryInfo info = {};
-    bool haveInfo = false, newInfo = false, installed = false, up = false;
+    bool haveInfo = false, newInfo = false, installed = false, up = false, awake = true;
     bool mayShutDown = true;
     int slot = 0, mute = 0;             // readings missed in a row
     int lastFlow = 0;                   // charging, discharging or neither, and on the adapter, at the last poll
@@ -42,7 +43,7 @@ struct BatteryGlue {
         slot = number;
     }
     template <class H> void notice(H &h, bool now) {
-        now = now && mayShutDown;
+        now = (now && mayShutDown) || (awake && h.stop());
         if (now != up) h.notice(up = now);
     }
     template <class H> void charger(H &h, bool in) { if (chargerIn != in) { chargerIn = in; h.charger(in); } }
@@ -51,6 +52,7 @@ struct BatteryGlue {
     template <class H> void missed(H &h) {
         uint64_t online = 0;
         if (++mute >= kMute || (h.adapter(&online) && online)) lost(h);
+        else if (h.stop()) notice(h, true);
     }
     template <class H> bool readInfo(H &h) {
         uint64_t n[24];
@@ -103,7 +105,7 @@ struct BatteryGlue {
         h.pace(up ? kPaceEmpty : s.discharging && s.percent <= 10 ? kPaceLow : 0);
     }
     // Asleep nobody looks, and the charger may come: a notice from before must not shut the PC down when it wakes.
-    template <class H> void sleeps(H &h) { lost(h); mute = 0; newInfo = true; }
+    template <class H> void sleeps(H &h) { awake = false; lost(h); awake = true; mute = 0; newInfo = true; }
 };
 
 // ---- lid. A closed one turns the screen off at once, everywhere, and the root domain is told of it, which puts the PC to

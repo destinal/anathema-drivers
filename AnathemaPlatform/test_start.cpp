@@ -15,7 +15,7 @@ static bool refused(const char *what) { if (!failAt || --failAt) return false; f
 
 typedef int IOReturn; typedef uint32_t IOOptionBits, UInt32; typedef uint8_t UInt8; typedef int32_t SInt32; typedef uint64_t UInt64; typedef size_t vm_size_t;
 typedef uint64_t clock_sec_t; typedef uint32_t clock_nsec_t, clock_usec_t; typedef int IOHIDReportType;
-enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotFound, kIOReturnNotResponding, kIOReturnTimeout, kIOReturnNoMemory };
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotFound, kIOReturnNotResponding, kIOReturnTimeout, kIOReturnNoMemory, kIOReturnOffline };
 enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, IOPMAckImplied = 0, kIORegistryIterateRecursively = 1,
        kIOACPIMessageDeviceNotification = 77, kIOACPIAddressSpaceIDEmbeddedController = 3, kIODirectionOut = 2, kIOHIDReportTypeInput = 0,
        kIODisplayPowerStateOff = 0, kIODisplayPowerStateMinUsable, kIODisplayPowerStateOn, kIOPMClamshellClosed = 1, kIOPMClamshellOpened = 2,
@@ -144,7 +144,7 @@ struct IOTimerEventSource : IOEventSource { bool on; template <class A> static I
     void setTimeoutMS(UInt32) { armed += !on; on = true; } void free() override { armed -= on; OSObject::free(); } };
 struct IOLock {}; static IOLock *IOLockAlloc() { if (refused("lock")) return nullptr; locks++; return new IOLock; } static void IOLockFree(IOLock *l) { locks--; delete l; } static void IOLockLock(IOLock *) {} static void IOLockUnlock(IOLock *) {}
 static int lines; static void IOLog(const char *, ...) { lines++; }
-static void IODelay(unsigned) {} static void IOSleep(unsigned) {} static void clock_get_uptime(uint64_t *t) { *t = 0; } static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
+static bool OSCompareAndSwap(UInt32 a, UInt32 b, volatile UInt32 *p) { if (*p != a) return false; *p = b; return true; } static void IODelay(unsigned) {} static void IOSleep(unsigned) {} static void clock_get_uptime(uint64_t *t) { *t = 0; } static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 static void clock_get_system_nanotime(clock_sec_t *s, clock_nsec_t *n) { *s = 0; *n = 0; }
 static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *u) { *s = 0; *u = 0; }
 static bool queries; static bool PE_parse_boot_argn(const char *n, void *v, int) { if (!queries || strcmp(n, "anec_query")) return false; *(uint32_t *)v = 100; return true; }

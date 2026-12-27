@@ -232,6 +232,12 @@ AnIdleEnd anacpiIdle(const char **device) {
     return gIdle.end;
 }
 
+uint64_t anacpiIdleSeconds(void) {        // of the last halt
+    uint64_t ns;
+    absolutetime_to_nanoseconds(gIdle.ended - gIdle.began, &ns);
+    return ns / 1000000000;
+}
+
 // The last halt was for nothing: its cause goes, and has to wait its turn should it stay.
 void anacpiIdleAgain(void) {
     gIdle.hurried = true;

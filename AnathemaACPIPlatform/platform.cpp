@@ -216,6 +216,7 @@ bool AnathemaPlatform::configure(IOService *) {
         // IOPCIFamily reads it once, when it starts (IOPCIBridge.cpp): its devices' "off" is then one that holds without S3
         getPMRootDomain()->setProperty("IOPMDeepIdleSupported", true);
         setProperty("AnathemaIdleSleep", true);     // for the display drivers
+        anacpiWatchLid();
     }
     IOPCIPlatformInitialize();      // before any PCI nub exists
     publishNamespace();

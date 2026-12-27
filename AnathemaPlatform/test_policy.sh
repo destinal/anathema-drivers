@@ -73,7 +73,10 @@ slot[i].present = false; => ;
 kMute = 3 => kMute = 1
 ++mute >= kMute || =>
 (h.adapter(&online) && online)) lost => false) lost
-now = now && mayShutDown; =>
+(now && mayShutDown) || => now ||
+(awake && h.stop()) => h.stop()
+|| (awake && h.stop()); => ;
+else if (h.stop()) notice(h, true); =>
 "anbat_empty" => "anbat_full"
 mayShutDown = may != 0; => mayShutDown = may == 0;
 slot = number; =>
@@ -93,7 +96,8 @@ s.voltage_known ? s.voltage_mv : 0 => s.voltage_mv
 all.other(slot, h.seconds()), h.seconds())); => -1, h.seconds()));
 policy.step(s.discharging, online != 0, => policy.step(s.discharging, false,
 up ? kPaceEmpty : =>
-void sleeps(H &h) { lost(h); => void sleeps(H &h) {
+awake = false; lost(h); awake = true; => awake = false; awake = true;
+awake = false; lost(h); awake = true; => awake = false; lost(h);
 s[i].external && => true &&
 s[i].unplug && =>
 && !s[i].firmware =>

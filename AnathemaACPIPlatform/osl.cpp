@@ -231,3 +231,9 @@ ACPI_STATUS AcpiOsEnterSleep(UINT8 state, UINT32 pm1a, UINT32 pm1b) {
 }
 
 } // extern "C"
+
+// What ACPICA was asked to do later, done. Not for ever: a method may hang.
+bool anacpiEventsDone(unsigned ms) {
+    while (gPending && ms--) IOSleep(1);
+    return !gPending;
+}
