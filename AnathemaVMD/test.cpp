@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 int main() {
-	assert(vmdFlags(0x9a0b) == 3 && vmdFlags(0x201d) == 0 && vmdFlags(0x06d2) == -1);
+	assert(vmdFlags(0x9a0b) == 3 && vmdFlags(0xd70b) == 3 && vmdFlags(0x201d) == 0 && vmdFlags(0x06d2) == -1);
 	assert(vmdFirstBus(3, 1, 0x200) == 224 && vmdFirstBus(3, 1, 0x100) == 128 && vmdFirstBus(3, 1, 0x300) == -1);
 	assert(vmdFirstBus(3, 0, 0x200) == 0 && vmdFirstBus(0, 1, 0x200) == 0);        /* not restricted / a chip without the bit */
 	assert(vmdLastBus(224, 32 << 20) == 255 && vmdLastBus(0, 32 << 20) == 31 && vmdLastBus(224, 64 << 20) == 255 && vmdLastBus(-1, 32 << 20) == -1 && vmdLastBus(0, 4096) == -1);

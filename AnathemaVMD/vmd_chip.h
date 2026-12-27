@@ -35,6 +35,9 @@ static const struct { uint16_t device; uint8_t flags; } kVMDDevices[] = {
 	{ 0x467f, kVMDBusRestrict | kVMDVectorOffset }, { 0x4c3d, kVMDBusRestrict | kVMDVectorOffset },
 	{ 0x7d0b, kVMDBusRestrict | kVMDVectorOffset }, { 0x9a0b, kVMDBusRestrict | kVMDVectorOffset },
 	{ 0xa77f, kVMDBusRestrict | kVMDVectorOffset }, { 0xad0b, kVMDBusRestrict | kVMDVectorOffset },
+	/* Not in FreeBSD's table: Core Ultra Series 4, the id from the PCI ID database (pci.ids, BSD-3-Clause), the flags as
+	   all client parts since the 11th generation have them. Leaving vector 0 out does no harm where it would work. */
+	{ 0xd70b, kVMDBusRestrict | kVMDVectorOffset },
 };
 enum { kVMDCap = 0x40, kVMDCapRestrict = 1, kVMDConfig = 0x44, kVMDConfigBypassMSI = 2, kVMDOwnTable = 0x2000 };
 
