@@ -50,7 +50,7 @@ struct OSObject {
 #define OSDefineMetaClassAndAbstractStructors(T, S)
 static SInt32 OSIncrementAtomic(volatile SInt32 *v) { return (*v)++; }
 static SInt32 OSDecrementAtomic(volatile SInt32 *v) { return (*v)--; }
-struct OSString : OSObject { std::string s; template <class T = OSString> static T *make(const char *c) { if (refused("string")) return nullptr; T *o = new T; o->s = c; return o; } static OSString *withCString(const char *c) { return make(c); } };
+struct OSString : OSObject { std::string s; bool isEqualTo(const char *c) const { return s == c; } template <class T = OSString> static T *make(const char *c) { if (refused("string")) return nullptr; T *o = new T; o->s = c; return o; } static OSString *withCString(const char *c) { return make(c); } };
 struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { return make<OSSymbol>(c); } };
 struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused("number")) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint64_t unsigned64BitValue() { return v; } uint32_t unsigned32BitValue() { return (uint32_t)v; } };
 struct OSData : OSObject { std::vector<uint8_t> b; const void *getBytesNoCopy() { return b.data(); } unsigned getLength() { return (unsigned)b.size(); } };
@@ -63,14 +63,17 @@ static bool idleSleep; static uint64_t set_bcm;
 struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
 struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
 
-static OSObject *ask(const char *n) { return idleSleep && !strcmp(n, "AnathemaIdleSleep") ? kOSBooleanTrue : nullptr; }
+static OSString *stopping; static std::string reason;    // AnathemaStop; what the notice of an empty battery says
+static OSObject *ask(const char *n) { if (!strcmp(n, "AnathemaStop")) return stopping; return idleSleep && !strcmp(n, "AnathemaIdleSleep") ? kOSBooleanTrue : nullptr; }
 static OSObject *ask(const void *) { return nullptr; }
 struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane;
 struct IORegistryEntry : OSObject {
     static const IORegistryPlane *getPlane(const char *) { static IORegistryPlane p; return &p; }
     const char *getName() { return "test"; } void setName(const char *) {}
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; } IORegistryEntry *getParentEntry(const IORegistryPlane *) { return nullptr; }
+    void setProperty(const char *k, const char *v) { if (!strcmp(k, "Reason")) reason = v; }
     template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K k) { return ask(k); } template <class K> OSObject *copyProperty(K) { return nullptr; }
+    OSObject *copyProperty(const char *k) { OSObject *o = strcmp(k, "AnathemaStop") ? nullptr : stopping; if (o) o->retain(); return o; }
     template <class K> void removeProperty(K) {}
 };
 static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
@@ -193,6 +196,17 @@ int main()
     every<AnathemaBattery>("battery", battery);
     every<AnathemaLid>("lid", lid);
     every<AnathemaPanel>("panel", panel);
+    // the notice that shuts the PC down says why: a word for each cause, and heat never outlasts its own notice
+    {
+        auto *b = new AnathemaBattery;
+        auto says = [&](const char *stop, const char *want) {
+            stopping = stop ? OSString::make(stop) : nullptr; reason = ""; b->notice(true); b->notice(false);
+            if (reason != want) { printf("  FAILED: stop %s: the notice says \"%s\", not \"%s\"\n", stop ? stop : "none", reason.c_str(), want); bad++; }
+            if (stopping && stopping->refs != 1) { printf("  FAILED: the reason is kept %d times\n", stopping->refs); bad++; }
+            OSSafeReleaseNULL(stopping);
+        };
+        says("too hot", "too hot"); says("battery", "battery"); says("too hot", "too hot"); says(nullptr, "battery");
+    }
     // sleep without S3: the panel is dimmed for it and as bright as before afterwards; with S3 nobody asks
     for (bool idle : {false, true}) {
         auto check = [&](bool ok, const char *what) { if (!ok) { printf("  FAILED: panel, idle sleep %d: %s\n", idle, what); bad++; } };

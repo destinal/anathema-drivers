@@ -7,7 +7,7 @@ S=$(cd "${SRC:-.}" && pwd); O=$(mktemp -d); trap 'rm -rf -- "$O"' EXIT
 mkdir -p "$O/IOKit/pwr_mgt" "$O/IOKit/graphics" "$O/IOKit/hid" "$O/IOKit/acpi" "$O/pexpert"
 for h in $(sed -n 's/^#include <\(.*\)>/\1/p' "$S/AnathemaPlatform.cpp"); do : > "$O/$h"; done
 build() {       # the driver, the program
-    sed -e '/storage_trace.h"/d' -e 's/^private:/public:/' -e '/^static inline .* \(inb_\|outb_\)(/d' -e "s|#include \"\(.*\)\"|#include \"$S/\1\"|" \
+    sed -e '/storage_trace.h"/d' -e 's/^private:/public:/' -e 's/^class AnathemaBattery : .*{/&\npublic:/' -e '/^static inline .* \(inb_\|outb_\)(/d' -e "s|#include \"\(.*\)\"|#include \"$S/\1\"|" \
         -e '0,/^static IOACPIPlatformDevice/s//static uint8_t inb_(uint16_t) { return 0; }\nstatic void outb_(uint16_t, uint8_t) {}\n&/' "$1" > "$O/driver.inc"
     ${CXX:-clang++} -std=gnu++17 -g -w -fpermissive -fsanitize=address,undefined -fno-sanitize=vptr -I"$O" -o "$2" test_start.cpp
 }
@@ -27,6 +27,9 @@ done <<'M'
 shown = asleep || => shown =
  if (getPlatform()->getProperty("AnathemaIdleSleep") == kOSBooleanTrue) hearOfSleep => hearOfSleep
         OSSafeReleaseNULL(output); =>
+hot ? "too hot" : "battery" => "battery"
+hot = said && =>hot = hot || said &&
+                OSSafeReleaseNULL(why);\n =>
             panel->release();\n =>
 { OSSafeReleaseNULL(panel); return false; } => return false;
 M

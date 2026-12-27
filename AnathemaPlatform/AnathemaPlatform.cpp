@@ -415,6 +415,7 @@ class AnathemaBattery : public AnathemaPolled {
     static SInt32 slots, empties;       // empties: batteries with a notice up
     BatteryGlue glue;
     AnathemaBatteryEmpty *up;
+    bool hot;                           // the notice is about heat
 
     bool value(const char *method, uint64_t *out) { return integer(device, method, out); }
     size_t package(const char *method, uint64_t *out, size_t max) { return numbers(device, method, out, max); }
@@ -431,16 +432,21 @@ class AnathemaBattery : public AnathemaPolled {
         if (is && !up) {
             up = OSTypeAlloc(AnathemaBatteryEmpty);
             if (up && up->init() && up->attach(this)) {
+                OSObject *why = getPlatform()->copyProperty("AnathemaStop");
+                OSString *said = OSDynamicCast(OSString, why);
+                hot = said && said->isEqualTo("too hot");
+                OSSafeReleaseNULL(why);
+                up->setProperty("Reason", hot ? "too hot" : "battery");     // which words the warning has
                 up->start(this);
                 up->registerService();
                 OSIncrementAtomic(&empties);
-                IOLog("AnathemaBattery: empty, time to shut down\n");
+                IOLog("AnathemaBattery: %s, time to shut down\n", hot ? "too hot" : "empty");
             } else OSSafeReleaseNULL(up);
         } else if (!is && up) {
             up->terminate();
             OSDecrementAtomic(&empties);
             OSSafeReleaseNULL(up);
-            IOLog("AnathemaBattery: no longer empty\n");
+            IOLog("AnathemaBattery: no longer %s\n", hot ? "too hot" : "empty");
         }
     }
     IOACPIPlatformDevice *device, *ac;
