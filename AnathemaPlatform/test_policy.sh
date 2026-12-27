@@ -22,6 +22,12 @@ while read -r line; do
     broken "$file" "$line" "$T/$n" >> "$T/missed" 2>/dev/null &
 done <<'M'
 == laptop_policy.h
+closed = isClosed; said = false; => closed = isClosed;
+said = false; since = seconds; } => said = false; }
+if (!closed || said || => if (said ||
+if (!closed || said || => if (!closed ||
+seconds - since < kAfter => seconds - since <= kAfter
+return said = true; => return true;
 asks = 1; last = seconds;\n => asks++; last = seconds;\n
 { opened = seconds; return kLidLight; } => { opened = seconds; return kLidNothing; }
 { opened = seconds; return kLidLight; } => return kLidLight;

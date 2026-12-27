@@ -68,3 +68,16 @@ struct EmptyPolicy {
     }
     void unknown() { *this = EmptyPolicy(); }     // no battery, no reading, or asleep since
 };
+
+// A lid macOS was told is closed and that puts nothing to sleep: a driver or a program holds it back. Said once a closing,
+// where it has slept before too: macOS's own log names nobody.
+struct StillAwakePolicy {
+    enum { kAfter = 60 };       // s; programs and drivers have 30 to answer in
+    bool closed = false, said = false;
+    uint64_t since = 0;
+    void told(bool isClosed, uint64_t seconds) { closed = isClosed; said = false; since = seconds; }
+    bool step(uint64_t seconds) {
+        if (!closed || said || seconds - since < kAfter) return false;
+        return said = true;
+    }
+};

@@ -84,4 +84,12 @@ static void woken() {
     { LidPolicy p; p.step(true, true, false, 0); p.woke(1); for (int s = 2; s < 999; s++) assert(p.step(true, true, false, s) == kLidNothing); }     // a dock that slept
     { LidPolicy p; p.step(false, true, false, 0); p.woke(1); assert(p.step(true, true, false, 2) == kLidDark); }
 }
-int main() { woken(); lid(); battery(); puts("laptop_policy: ok"); }
+static void stillAwake() {
+    StillAwakePolicy p; int n = 0;
+    for (int s = 0; s < 200; s++) assert(!p.step(s));                                   // never closed
+    p.told(true, 200); for (int s = 200; s < 260; s++) assert(!p.step(s));
+    for (int s = 260; s < 999; s++) n += p.step(s);
+    assert(n == 1); p.told(false, 1000); for (int s = 1000; s < 1200; s++) assert(!p.step(s));
+    p.told(true, 1200); assert(!p.step(1259) && p.step(1260) && !p.step(1261));         // each closing again
+}
+int main() { stillAwake(); woken(); lid(); battery(); puts("laptop_policy: ok"); }

@@ -59,15 +59,18 @@ struct OSDictionary : OSObject {
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; } static OSDictionary *withDictionary(OSDictionary *) { return new OSDictionary; }
     template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K) { return nullptr; }
 };
+static bool idleSleep; static uint64_t set_bcm;
 struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
 struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
 
+static OSObject *ask(const char *n) { return idleSleep && !strcmp(n, "AnathemaIdleSleep") ? kOSBooleanTrue : nullptr; }
+static OSObject *ask(const void *) { return nullptr; }
 struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane;
 struct IORegistryEntry : OSObject {
     static const IORegistryPlane *getPlane(const char *) { static IORegistryPlane p; return &p; }
     const char *getName() { return "test"; } void setName(const char *) {}
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; } IORegistryEntry *getParentEntry(const IORegistryPlane *) { return nullptr; }
-    template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K) { return nullptr; } template <class K> OSObject *copyProperty(K) { return nullptr; }
+    template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K k) { return ask(k); } template <class K> OSObject *copyProperty(K) { return nullptr; }
     template <class K> void removeProperty(K) {}
 };
 static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
@@ -107,7 +110,7 @@ struct IOACPIPlatformDevice : IOService {
     const char *kind() const override { return "IOACPIPlatformDevice"; }
     bool compareName(OSString *s, OSString **) { return s->s == id; }
     IOReturn validateObject(const char *n) { return says.count(n) ? kIOReturnSuccess : kIOReturnNotFound; }
-    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject ** = nullptr, int = 0, int = 0) { if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
+    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject **args = nullptr, int = 0, int = 0) { if (args && !strcmp(n, "_BCM")) set_bcm = ((OSNumber *)*args)->v; if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
     template <class H> IOReturn registerAddressSpaceHandler(int, H, void *who, int) { if (refused("handler")) return kIOReturnNoMemory; handler = who; return 0; }
     void *handler;
 };
@@ -190,6 +193,19 @@ int main()
     every<AnathemaBattery>("battery", battery);
     every<AnathemaLid>("lid", lid);
     every<AnathemaPanel>("panel", panel);
+    // sleep without S3: the panel is dimmed for it and as bright as before afterwards; with S3 nobody asks
+    for (bool idle : {false, true}) {
+        auto check = [&](bool ok, const char *what) { if (!ok) { printf("  FAILED: panel, idle sleep %d: %s\n", idle, what); bad++; } };
+        idleSleep = idle;
+        auto *b = new AnathemaBacklight; panel->retain();
+        check(b->startPanel(ec, panel), "does not start"); check(powerTree.count(b) == idle, "in the power tree or not");
+        if (idle) {
+            b->setPowerState(1, b); const uint64_t before = set_bcm; check(before == 50, "not at its brightness");
+            b->setPowerState(0, b); check(set_bcm == 10, "stays bright in sleep"); b->setPowerState(1, b); check(set_bcm == before, "not as bright as before");
+            b->message(kAnathemaMessageLid, nullptr, b); b->setPowerState(0, b); b->setPowerState(1, b); check(set_bcm == 10, "bright under a closed lid");
+            b->message(kAnathemaMessageLid, nullptr, nullptr); check(set_bcm == before, "dark after the lid opened");
+        }
+    }
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;
 }

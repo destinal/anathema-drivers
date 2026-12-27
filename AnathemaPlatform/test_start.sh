@@ -23,6 +23,9 @@ done <<'M'
         OSSafeReleaseNULL(made); =>
         if (lock) IOLockFree(lock); =>
         OSSafeReleaseNULL(brightnessKey); =>
+        asleep = !state; =>
+shown = asleep || => shown =
+ if (getPlatform()->getProperty("AnathemaIdleSleep") == kOSBooleanTrue) hearOfSleep => hearOfSleep
         OSSafeReleaseNULL(output); =>
             panel->release();\n =>
 { OSSafeReleaseNULL(panel); return false; } => return false;

@@ -85,6 +85,18 @@ static bool isEC(IOACPIPlatformDevice *d) {
 
 // ---------------------------------------------------------------- base: read the firmware again when it says so
 
+// setPowerState() of `me` is called around a sleep
+static void hearOfSleep(IOService *me, IOService *provider) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    me->PMinit();
+    provider->joinPMtree(me);
+    me->registerPowerDriver(me, states, 2);
+    me->makeUsable();
+}
+
 class AnathemaPolled : public IOService {
     OSDeclareAbstractStructors(AnathemaPolled)
 public:
@@ -117,17 +129,6 @@ protected:
     static void bootArg(const char *name, uint32_t *value) { PE_parse_boot_argn(name, value, sizeof(*value)); }
     // in turn with poll()
     void between(IOWorkLoop::Action action) { if (loop) loop->runAction(action, this); }
-    // setPowerState() is called around a sleep
-    void hearOfSleep(IOService *provider) {
-        static IOPMPowerState states[2] = {
-            {kIOPMPowerStateVersion1, 0, 0, 0},
-            {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
-        };
-        PMinit();
-        provider->joinPMtree(this);
-        registerPowerDriver(this, states, 2);
-        makeUsable();
-    }
     static uint64_t uptime() {
         clock_sec_t seconds;
         clock_nsec_t rest;
@@ -487,7 +488,7 @@ public:
         if (!device || !AnathemaPolled::start(provider)) return false;
         glue = BatteryGlue();
         glue.begin(*this, OSIncrementAtomic(&slots));
-        hearOfSleep(provider);
+        hearOfSleep(this, provider);
         registerService();
         run(1000, 10000, 60000);
         return true;
@@ -522,7 +523,8 @@ class AnathemaLid : public AnathemaPolled {
     LidGlue glue;
     volatile SInt32 wakes;              // counted by the power management's thread
     SInt32 wakesSeen;
-    bool asleep;
+    bool asleep, sleepsWithoutS3;
+    StillAwakePolicy awake;
 
     bool lid(uint64_t *open) { return integer(device, "_LID", open); }
     uint64_t seconds() { return uptime(); }
@@ -594,8 +596,11 @@ class AnathemaLid : public AnathemaPolled {
     void poll() override {
         if (wakes != wakesSeen) { wakesSeen = wakes; glue.woke(); }
         glue.poll(*this);
+        if (sleepsWithoutS3 && awake.step(seconds()))
+            IOLog("AnathemaLid: closed for a minute and still awake: something keeps this PC from sleeping, \"pmset -g assertions\" names it\n");
     }
     void root(RootWord word, bool closed) {
+        awake.told(word == kRootClosed, seconds());
         setProperty("AppleClamshellState", closed ? kOSBooleanTrue : kOSBooleanFalse);
         IOPMrootDomain *root = getPMRootDomain();
         if (root && word != kRootNotTold) {
@@ -619,9 +624,11 @@ public:
     bool start(IOService *provider) override {
         device = acpiDevice(provider);
         if (!device || !AnathemaPolled::start(provider)) return false;
+        sleepsWithoutS3 = getPlatform()->getProperty("AnathemaIdleSleep") == kOSBooleanTrue;
+        awake = StillAwakePolicy();
         glue = LidGlue();
         glue.begin(*this);
-        hearOfSleep(provider);
+        hearOfSleep(this, provider);
         registerService();
         run(1000, 1000, 0);
         return true;
@@ -702,6 +709,7 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     size_t count;
     uint32_t value;             // 0..kBrightnessRange, as last set or read
     uint32_t power;             // kIODisplayPowerState...
+    bool asleep;                // sleep without S3: the panel keeps its power, so somebody has to dim it
 
     void range(uint64_t *min, uint64_t *max) {
         *min = ~0ull; *max = 0;
@@ -717,7 +725,7 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     void apply() {
         uint64_t min, max, best = levels[2];
         range(&min, &max);
-        uint32_t shown = power == kIODisplayPowerStateOff ? 0 : power == kIODisplayPowerStateMinUsable ? value / 2 : value;
+        uint32_t shown = asleep || power == kIODisplayPowerStateOff ? 0 : power == kIODisplayPowerStateMinUsable ? value / 2 : value;
         uint64_t want = min + ((max - min) * shown + kBrightnessRange / 2) / kBrightnessRange;
         for (size_t i = 2; i < count; i++) {
             uint64_t a = levels[i] > want ? levels[i] - want : want - levels[i];
@@ -790,6 +798,7 @@ public:
         keys = AnathemaHotKeys::publish(this);
         output->registerInterest(gIOGeneralInterest, notified, this);
         IOLog("AnathemaBacklight: %zu levels, now %u/%u\n", count - 2, value, kBrightnessRange);
+        if (getPlatform()->getProperty("AnathemaIdleSleep") == kOSBooleanTrue) hearOfSleep(this, provider);
         registerService();
         return true;
     }
@@ -800,6 +809,11 @@ public:
         IODisplayParameterHandler::free();
     }
     bool setDisplay(IODisplay *d) override { display = d; return true; }
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        asleep = !state;
+        apply();
+        return IOPMAckImplied;
+    }
     // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
