@@ -517,6 +517,7 @@ static void laptop(FBHW *h, bool gen9)
 	h->flags = kANFBEnable;
 	h->idleSleep = true;
 	if (gen9) reg(PLANE_CTL) = ENABLE | 4u << 24;
+	reg(PLANE_CTL) |= 0x4001;                          // bits the driver has no name for: they stay
 	reg(PLANE_SURF) = gen9 ? SURF : SURF & ~0xfffu;
 	reg(PIPE) = 3u << 30 | 0x20;
 	chipGone = false;
