@@ -1,7 +1,15 @@
 /* The devices a PC without S3 wants in a low-power state before it uses little, as its firmware lists them: function 1 of
  * the low-power device's _DSM (PNP0D80). Intel's form is in its document "Low-power S0 Idle" (338944), AMD's is taken over
  * from FreeBSD's acpi_spmc.c (BSD-2-Clause, Copyright (c) 2024-2026 The FreeBSD Foundation). No kernel dependencies:
- * tests/lps0_test.cpp. */
+ * tests/lps0_test.cpp.
+ *
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2024-2026 The FreeBSD Foundation
+ *
+ * This software was developed by Aymeric Wibo <obiwac@freebsd.org> under sponsorship from the FreeBSD Foundation.
+ * Portions of this software were developed by Olivier Certner <olce@FreeBSD.org> at Kumacom SARL under sponsorship from the
+ * FreeBSD Foundation. */
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
