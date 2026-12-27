@@ -30,6 +30,8 @@ inline uint32_t pipeOff(int p) { return (uint32_t)p * 0x1000; }
 
 const uint32_t HTOTAL = 0x60000, HBLANK = 0x60004, HSYNC = 0x60008;
 const uint32_t VTOTAL = 0x6000C, VBLANK = 0x60010, VSYNC = 0x60014;
+const uint32_t CONF = 0x70008;          // per transcoder: bit 31 on, bit 30 it runs
+const uint32_t PORT_CLK = 0x46100;      // answers with the output off, too (idClockOn)
 const uint32_t PIPESRC = 0x6001C;       // per pipe
 const uint32_t PLANE_CTL = 0x70180, PLANE_LINOFF = 0x70184, PLANE_STRIDE = 0x70188, PLANE_POS = 0x7018C,
                PLANE_SIZE = 0x70190, PLANE_SURF = 0x7019C;
@@ -54,6 +56,9 @@ struct Intel {
 	uint64_t fwSurf, fwMax;                // its surface in the aperture
 	uint32_t fwStride;
 	bool ours;                             // our memory is on screen
+	uint32_t fwCtl, fwPlane, fwConf, fwTotal;  // the plane and the pipe as the firmware left them: what a wake writes, and waits for
+	bool dark;                             // the newer sleep has taken the plane away (under flipLock and the register lock)
+	bool late;                             // the chip didn't answer at the wake
 	IOSimpleLock *lock;                    // around every register access, and around the whole interrupt
 	thread_t owner;                        // who holds it: the interrupt's own accesses don't take it again
 	// the display pipe's screens (flip.h), made when the pipe first asks
@@ -248,7 +253,11 @@ bool intelProbe(FBHW *h)
 	m.scaled = (m.srcW != m.hActive || m.srcH != m.vActive);
 
 	uint32_t cntl = iRd(h, PLANE_CTL + po);
-	uint32_t surf = iRd(h, PLANE_SURF + po) & ~0xfffu;
+	in->fwPlane = iRd(h, PLANE_SURF + po);
+	uint32_t surf = in->fwPlane & ~0xfffu;
+	in->fwCtl = cntl;
+	in->fwConf = iRd(h, CONF + to);
+	in->fwTotal = ht;
 	if (h->kind == kFBIntelHSW) {
 		uint32_t fmt = (cntl >> 26) & 0xf;
 		if (fmt != 6 || (cntl & (1u << 10))) {   // BGRX8888, linear
@@ -419,7 +428,7 @@ static void showing(FBHW *h, bool ours, uint32_t idx, uint32_t stride)
 }
 
 // ---- the display pipe's frames (flip.h): Haswell only
-static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
+static bool planeRuns(FBHW *h) { return !I(h)->dark && (!I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d))); }
 // Another CPU may turn the display off at any time, and a register of a pipe without a clock may never answer: the look at the
 // clock and the access are one, under the lock
 static uint32_t planeRd(FBHW *h, uint32_t r) { RegLock l(h); return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : (uint32_t)h->surfOffset; }
@@ -672,6 +681,108 @@ int intelReplug(FBHW *h)
 }
 
 // Firmware timing: only the source size, the plane and the scaler change; the link keeps running as it is.
+// ---- the newer sleep: the PC only idles, the chip keeps its power, its mode and its memory. Nobody turns the picture off for us
+// then. With a mode of our own the output goes off as for display sleep. On the firmware's timing, which we could not set
+// again, only the plane goes: pipe, link and clocks run on and the screen is black. Only values from the start are written,
+// never one just read: a chip that is waking may answer anything.
+static bool pipeStands(FBHW *h)
+{
+	const uint32_t to = transOff(h->trans);
+	return !((iRd(h, CONF + to) ^ I(h)->fwConf) >> 30) && iRd(h, HTOTAL + to) == I(h)->fwTotal;
+}
+
+static void planeWrite(FBHW *h, uint32_t ctl)
+{
+	iWr(h, PLANE_CTL + pipeOff(h->pipe), ctl);
+	iWr(h, PLANE_SURF + pipeOff(h->pipe), I(h)->fwPlane);           // arms it: both count from the next blank on
+}
+
+static const int IDLE_LOOKS = 3;               // one odd answer is none
+
+bool intelIdleSleep(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in->setsModes) {
+		if (in->late) { in->late = false; return true; }        // never came on since the last sleep
+		intelIrqEnable(h, false);
+		return intelPower(h, false);
+	}
+	const uint32_t po = pipeOff(h->pipe);
+	uint32_t ctl = 0;
+	IOLockLock(in->flipLock);
+	in->late = false;
+	for (int i = 0; i < IDLE_LOOKS; i++) {
+		ctl = iRd(h, PLANE_CTL + po);
+		if (!pipeStands(h) || (ctl | ENABLE) != in->fwCtl) continue;
+		if (!(ctl & ENABLE) && in->dark) break;                 // dark since the last sleep
+		FlipPlane p = plane(h);
+		flipHome(&in->flip, &p, planeRuns(h));
+		RegLock l(h);                                           // no cursor in between
+		intelCursorState(h, 0, 0, false);
+		planeWrite(h, in->fwCtl & ~ENABLE);
+		in->dark = true;
+		break;
+	}
+	const bool dark = in->dark;
+	IOLockUnlock(in->flipLock);
+	if (!dark) FB_LOG("intel: sleep: the plane is 0x%x, not the firmware's 0x%x: left as it is", ctl, in->fwCtl);
+	return dark;
+}
+
+static void idleClear(FBHW *h) { fbClearSurface(h, (uint64_t)h->stride * h->modes[h->curMode].srcH); }
+
+static bool idleLight(FBHW *h, bool clear)             // flipLock held
+{
+	Intel *in = I(h);
+	const uint32_t po = pipeOff(h->pipe);
+	for (int i = 0; i < IDLE_LOOKS; i++) {
+		if (!pipeStands(h)) continue;
+		if (clear) idleClear(h);
+		clear = false;
+		if (in->dark) planeWrite(h, in->fwCtl);
+		if (iRd(h, PLANE_CTL + po) != in->fwCtl) continue;
+		if (in->dark) iWr(h, PLANE_SURF + po, in->fwPlane);     // had the first one been lost, the screen would stay black
+		in->dark = in->late = false;
+		return true;
+	}
+	in->late = true;
+	return false;
+}
+
+bool intelIdleWake(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in->setsModes) {
+		in->late = iRd(h, PORT_CLK) == 0xffffffff;
+		if (in->late) return false;
+		const bool ok = intelPower(h, true);
+		intelIrqEnable(h, true);
+		return ok;
+	}
+	IOLockLock(in->flipLock);
+	const bool ok = idleLight(h, false);
+	IOLockUnlock(in->flipLock);
+	return ok;
+}
+
+bool intelIdleLate(FBHW *h) { return I(h) && I(h)->late; }
+
+// Nobody could draw while the chip was away: its memory still shows what was there before the screen was locked
+bool intelIdleLook(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in->setsModes) {
+		if (!in->late) return true;
+		if (iRd(h, PORT_CLK) == 0xffffffff) return false;
+		idleClear(h);
+		return intelIdleWake(h) || !in->late;
+	}
+	IOLockLock(in->flipLock);
+	const bool ok = !in->late || idleLight(h, true);
+	IOLockUnlock(in->flipLock);
+	return ok;
+}
+
 bool intelSetMode(FBHW *h, uint32_t idx)
 {
 	intelFlipHome(h, !I(h)->setsModes);
@@ -719,7 +830,7 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	if (!h->hwCursor) return;
 	Intel *in = I(h);
 	RegLock l(h);                                  // the clock must not go between the look at it and the last access
-	if (in->setsModes && (!in->d.on || !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
+	if (in->dark || (in->setsModes && (!in->d.on || !idClockOn(&in->d)))) return;       // asleep; monitor off: the pipe has no clock
 	uint32_t po = pipeOff(h->pipe);
 	if (visible && !h->curVisible && !in->ours) hswSafeWatermarks(h);     // ours count the cursor in
 	uint32_t pos = 0;
@@ -742,6 +853,7 @@ void intelStop(FBHW *h)
 	Intel *in = I(h);
 	if (!in) return;
 	if (!in->flipLock) return;
+	if (in->dark) intelIdleWake(h);                // whoever comes next finds the picture on
 	// the pipe's thread may still come: from here on it finds no screens
 	FlipPlane p = plane(h);
 	IOLockLock(in->flipLock);

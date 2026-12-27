@@ -46,7 +46,12 @@ static void IOSleep(unsigned) {}
 static uint64_t mach_absolute_time() { return 1; }
 
 struct OSObject {};
-struct IOService : OSObject {};
+static const bool yes = true, *const kOSBooleanTrue = &yes;
+static const bool *idles;                 // the platform's AnathemaIdleSleep
+struct IOService : OSObject {
+	const bool *getProperty(const char *k) { return strcmp(k, "AnathemaIdleSleep") ? nullptr : idles; }
+	static IOService *getPlatform() { static IOService p; return &p; }
+};
 typedef void (*IOFBInterruptProc)(OSObject *, void *);
 struct IOInterruptEventSource {};
 struct IOFilterInterruptEventSource : IOInterruptEventSource {};
@@ -64,7 +69,7 @@ struct FBHW {
 	uint32_t head;
 	void *intel;
 	uint32_t flags, modeCount, edidLen;
-	bool hwCursor;
+	bool hwCursor, idleSleep;
 	uint8_t edid[256];
 };
 static int stops, replugs, replugSays = 3, shown;
@@ -162,6 +167,22 @@ static void testStartRefused()
 	CHECK(!vm.start(&pci) && stops == 100);
 }
 
+// known before the family starts: from then on somebody may open the screen, and the power states are named
+static void testIdleSleep()
+{
+	IOService pci;
+	int chip;
+	for (int i = 0; i < 4; i++) {
+		AnathemaFB fb;
+		idles = i & 1 ? kOSBooleanTrue : nullptr;
+		fb.hw.kind = i & 2 ? kFBIntelHSW : kFBBochs;
+		fb.hw.intel = i & 2 ? &chip : nullptr;
+		CHECK(fb.start(&pci) && fb.hw.idleSleep == (i == 3));
+		free(fb.cursorPlane);
+	}
+	idles = nullptr;
+}
+
 struct Listener : OSObject { std::atomic<bool> alive{true}; std::atomic<int> calls{0}; };
 static std::atomic<int> deadCalls;
 static void vblank(OSObject *t, void *)
@@ -224,6 +245,7 @@ int main()
 	testCursor();
 	testClient();
 	testStartRefused();
+	testIdleSleep();
 	testPlugAsleep();
 	testEdidBlock();
 	printf("glue: ok\n");

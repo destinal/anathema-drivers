@@ -89,7 +89,29 @@ static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { CHECK(!l->held); 
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = false; if (otherCPU) otherCPU(); }
 
 #include "../shared/pci_back.h"
+#include "hw.h"
+// the chip as hw_intel.cpp sees it: every write to a display register is noted, and it may be silent, odd or lose a write
+#include <vector>
+#include <utility>
+typedef std::vector<std::pair<uint32_t, uint32_t>> Writes;
+static Writes wrote;
+static bool chipGone;
+static int oddRead = -1, lostWrite = -1;       // the n-th from now on
+static uint32_t chipRead(FBHW *h, uint32_t r)
+{
+	if (chipGone) return ~0u;
+	return oddRead >= 0 && !oddRead-- ? 0x5a5a5a5a : rd32(h, r);
+}
+static void chipWrite(FBHW *h, uint32_t r, uint32_t v)
+{
+	if (r < 0x100000) wrote.push_back({r, v});
+	if (!chipGone && !(lostWrite >= 0 && !lostWrite--)) wr32(h, r, v);
+}
+#define rd32 chipRead
+#define wr32 chipWrite
 #include "hw_intel.cpp"
+#undef rd32
+#undef wr32
 namespace vga {                      // its register names are Intel's too
 static void cardWrite(FBHW *h, uint32_t off, uint16_t v);
 static void (*bus)();                // before each read: is the card there again?
@@ -144,7 +166,8 @@ bool fbMapBar(FBHW *h, uint32_t, IOMemoryMap **, volatile uint8_t **va, IOPhysic
 	(void)h;
 	return true;
 }
-void fbClearSurface(FBHW *h, uint64_t bytes) { CHECK(bytes <= h->surfMax); }
+static int clears;
+void fbClearSurface(FBHW *h, uint64_t bytes) { CHECK(bytes && bytes <= h->surfMax); clears++; }
 bool edidValid(const uint8_t *) { return false; }
 uint32_t edidModes(const uint8_t *, uint32_t, FBMode *, uint32_t, FBMode *) { return 0; }
 void addStdModes(FBHW *, const FBMode &, bool, uint32_t, uint32_t, uint64_t) {}
@@ -157,11 +180,12 @@ uint32_t idEdidModes(const uint8_t *, uint32_t, FBMode *m, uint32_t) { memcpy((v
 bool idModeOK(const IDisp *, const FBMode &) { return true; }
 bool idCompute(const IDisp *, const FBMode &, const IDSurface &, IDState *) { return true; }
 bool idSetMode(IDisp *, IDState *) { return true; }
-bool idSetPower(IDisp *, bool) { return true; }
+static std::vector<int> powers;             // 1/0: output on/off, 3/2: its interrupts
+bool idSetPower(IDisp *d, bool on) { powers.push_back(on); d->on = on; return true; }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
-void idIrqEnable(IDisp *, bool, bool) {}
-void idIrqDisable(IDisp *) {}
+void idIrqEnable(IDisp *, bool, bool) { powers.push_back(3); }
+void idIrqDisable(IDisp *) { powers.push_back(2); }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
 
@@ -484,6 +508,185 @@ static void testSvgaBusy()
 	}
 }
 
+// ---- the newer sleep. A laptop on the firmware's timing (Gen9), and the same on Haswell, where a cursor and frames of ours run
+static const uint32_t SURF = 0x123001, PIPE = 0x70008;         // the plane's address with a flag in its low bits
+static void laptop(FBHW *h, bool gen9)
+{
+	firmware(h, 1920, 1080, gen9 ? 120 : 7680);
+	h->kind = gen9 ? kFBIntelGen9 : kFBIntelHSW;
+	h->flags = kANFBEnable;
+	h->idleSleep = true;
+	if (gen9) reg(PLANE_CTL) = ENABLE | 4u << 24;
+	reg(PLANE_SURF) = gen9 ? SURF : SURF & ~0xfffu;
+	reg(PIPE) = 3u << 30 | 0x20;
+	chipGone = false;
+	oddRead = lostWrite = -1;
+	CHECK(intelProbe(h) && intelStart(h) && !intelSetsModes(h));
+	wrote.clear();
+	powers.clear();
+	clears = 0;
+}
+static void done(FBHW *h) { intelStop(h); intelFree(h); }
+static bool same(const Writes &want)
+{
+	const bool ok = wrote == want;
+	if (!ok) for (auto &w : wrote) printf("  wrote 0x%x = 0x%x\n", w.first, w.second);
+	wrote.clear();
+	return ok;
+}
+
+static void testIdle(bool gen9)
+{
+	FBHW h;
+	laptop(&h, gen9);
+	const uint32_t on = reg(PLANE_CTL), off = on & ~ENABLE, surf = reg(PLANE_SURF);
+	const std::vector<uint32_t> before = regs;
+	Writes down, up = {{PLANE_CTL, on}, {PLANE_SURF, surf}, {PLANE_SURF, surf}};
+	if (h.hwCursor) down = {{CUR_CTL, 0}, {CUR_POS, 0}, {CUR_BASE, h.curGGTT}};
+	down.push_back({PLANE_CTL, off});
+	down.push_back({PLANE_SURF, surf});
+	CHECK(h.hwCursor == !gen9);
+	for (int i = 0; i < 10; i++) {
+		CHECK(intelIdleSleep(&h) && same(down) && reg(PLANE_CTL) == off);
+		CHECK(intelIdleSleep(&h) && same({}));                  // told twice
+		CHECK(intelIdleWake(&h) && same(up) && !intelIdleLate(&h));
+		CHECK(intelIdleWake(&h) && same({}));
+		CHECK(intelIdleLook(&h) && same({}));
+	}
+	reg(CUR_BASE) = before[CUR_BASE / 4];
+	CHECK(regs == before && !clears && powers.empty());
+	// what macOS still asks for while it is dark doesn't light it
+	CHECK(intelIdleSleep(&h));
+	wrote.clear();
+	intelCursorState(&h, 5, 5, true);
+	intelFlipHome(&h, true);
+	CHECK(same({}) && !h.curVisible);
+	CHECK(intelSetMode(&h, 0) && reg(PLANE_CTL) == off);
+	CHECK(intelIdleWake(&h) && reg(PLANE_CTL) == on);
+	intelCursorState(&h, 5, 5, true);
+	CHECK(h.curVisible == h.hwCursor);
+	if (!gen9) {                                       // the pipe's frames: software's screen before the sleep, none in it, and again after it
+		IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+		surface->b.resize(1920 * 1080 * 4);
+		AnaScanoutFrame f = {};
+		f.md = surface;
+		f.w = 1920;
+		f.h = 1080;
+		f.stride = 1920 * 4;
+		CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && f.seq == 1 && reg(PLANE_SURF) != surf);
+		CHECK(intelIdleSleep(&h) && reg(PLANE_SURF) == surf);
+		wrote.clear();
+		CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && !f.seq && same({}));
+		CHECK(intelIdleWake(&h) && reg(PLANE_SURF) == surf);
+		CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && f.seq && reg(PLANE_SURF) != surf);
+		surface->release();
+	}
+	// unloaded while dark: whoever comes next finds the picture
+	CHECK(intelIdleSleep(&h));
+	done(&h);
+	CHECK(reg(PLANE_CTL) == on);
+}
+
+// The chip doesn't answer
+static void testIdleSilent(bool gen9)
+{
+	FBHW h;
+	laptop(&h, gen9);
+	const uint32_t on = reg(PLANE_CTL), off = on & ~ENABLE;
+	chipGone = true;                                   // from before the sleep on
+	CHECK(!intelIdleSleep(&h) && same({}));
+	CHECK(!intelIdleWake(&h) && intelIdleLate(&h) && same({}));
+	CHECK(!intelIdleLook(&h) && same({}) && !clears);
+	chipGone = false;
+	CHECK(intelIdleLook(&h) && same({}) && clears == 1 && !intelIdleLate(&h));     // never went off: only the old picture goes
+	CHECK(intelIdleSleep(&h) && reg(PLANE_CTL) == off);
+	chipGone = true;                                   // at the wake
+	wrote.clear();
+	clears = 0;
+	CHECK(!intelIdleWake(&h) && !intelIdleLook(&h) && intelIdleLate(&h) && same({}) && !clears);
+	CHECK(intelIdleSleep(&h) && !intelIdleLate(&h));      // asleep again before it came back
+	CHECK(!intelIdleWake(&h) && same({}));
+	chipGone = false;
+	CHECK(intelIdleLook(&h) && reg(PLANE_CTL) == on && clears == 1 && !intelIdleLate(&h));
+	// it answers, but the firmware's mode is gone: no plane on a pipe that stands still
+	for (uint32_t r : {PIPE, HTOTAL}) {
+		CHECK(intelIdleSleep(&h));
+		const uint32_t was = reg(r);
+		reg(r) = 0;
+		wrote.clear();
+		clears = 0;
+		CHECK(!intelIdleWake(&h) && !intelIdleLook(&h) && intelIdleLate(&h) && same({}) && !clears);
+		reg(r) = was;
+		CHECK(intelIdleLook(&h) && reg(PLANE_CTL) == on);
+	}
+	reg(PIPE) = 0;                                     // gone already when the sleep comes
+	wrote.clear();
+	CHECK(!intelIdleSleep(&h) && same({}));
+	reg(PIPE) = 3u << 30 | 0x20;
+	CHECK(intelIdleWake(&h) && same({}));
+	for (int i = 0; i < 3; i++) {                      // one odd answer doesn't put anything off, whichever it is
+		oddRead = i;
+		CHECK(intelIdleSleep(&h) && oddRead < 0);
+		oddRead = i;
+		CHECK(intelIdleWake(&h) && oddRead < 0 && reg(PLANE_CTL) == on);
+	}
+	// a plane that isn't the firmware's any more
+	reg(PLANE_CTL) = on | 1u << 10;
+	wrote.clear();
+	CHECK(!intelIdleSleep(&h) && same({}) && !intelIdleWake(&h));
+	reg(PLANE_CTL) = on;
+	CHECK(intelIdleLook(&h));
+	done(&h);
+	// one odd answer or one lost write anywhere, down or up: at the end the screen is on, with the firmware's values
+	for (int n = 0; n < 24; n++)
+		for (int what = 0; what < 4; what++) {
+			laptop(&h, gen9);
+			int &fault = what & 1 ? lostWrite : oddRead;
+			if (what < 2) fault = n;
+			intelIdleSleep(&h);
+			if (what >= 2) fault = n;
+			intelIdleWake(&h);
+			oddRead = lostWrite = -1;
+			if (intelIdleLate(&h)) CHECK(intelIdleLook(&h));
+			CHECK(reg(PLANE_CTL) == on);
+			for (auto &w : wrote) {
+				CHECK(w.first == PLANE_CTL ? w.second == on || w.second == off : w.first == PLANE_SURF ? w.second == h.surfOffset || w.second == SURF :
+				      w.first >= CUR_CTL && w.first <= CUR_POS);
+			}
+			// the last word on the plane's address came after the one that turned it on, both arrived
+			CHECK(wrote.empty() || wrote.back().first == PLANE_SURF);
+			done(&h);
+		}
+}
+
+// With modes of its own the output goes off and on as for display sleep
+static void testIdleOwn()
+{
+	FBHW h;
+	firmware(&h, 1024, 768, 4096);
+	h.idleSleep = true;
+	offered[0] = mode(1920, 1080);
+	offeredN = 1;
+	reg(0x46100) = 1;
+	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && intelSetMode(&h, 0));
+	typedef std::vector<int> P;
+	powers.clear();
+	CHECK(intelIdleSleep(&h) && powers == (P{2, 0}));
+	CHECK(intelIdleWake(&h) && powers == (P{2, 0, 1, 3}));
+	CHECK(intelIdleSleep(&h));
+	powers.clear();
+	wrote.clear();
+	clears = 0;
+	chipGone = true;
+	CHECK(!intelIdleWake(&h) && !intelIdleLook(&h) && intelIdleLate(&h) && powers.empty() && wrote.empty() && !clears);
+	CHECK(intelIdleSleep(&h) && powers.empty() && !intelIdleLate(&h));
+	CHECK(!intelIdleWake(&h));
+	chipGone = false;
+	CHECK(intelIdleLook(&h) && powers == (P{1, 3}) && clears == 1 && !intelIdleLate(&h));
+	CHECK(intelIdleLook(&h) && powers.size() == 2);
+	done(&h);
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -496,5 +699,8 @@ int main(int argc, char **argv)
 	if (!only || only == 7) testSvgaBusy();
 	if (!only || only == 8) testBochsAddresses();
 	if (!only || only == 9) testSvgaAddresses();
+	if (!only || only == 10) { testIdle(false); testIdle(true); }
+	if (!only || only == 11) { testIdleSilent(false); testIdleSilent(true); }
+	if (!only || only == 12) testIdleOwn();
 	printf("hw: ok\n");
 }
