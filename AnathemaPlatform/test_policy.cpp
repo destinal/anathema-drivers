@@ -92,4 +92,17 @@ static void stillAwake() {
     assert(n == 1); p.told(false, 1000); for (int s = 1000; s < 1200; s++) assert(!p.step(s));
     p.told(true, 1200); assert(!p.step(1259) && p.step(1260) && !p.step(1261));         // each closing again
 }
-int main() { stillAwake(); woken(); lid(); battery(); puts("laptop_policy: ok"); }
+static void desktopMode() {
+    typedef DesktopModePolicy P;
+    { P p; for (int s = 0; s < 50; s++) assert(p.step(false, false, true, s) == P::kNothing); }             // an open lid: IOGraphics' word stands
+    { P p; assert(p.step(true, true, true, 5) == P::kNothing && p.step(false, false, true, 6) == P::kNothing); }    // on battery it sleeps anyway
+    { P p; for (int s = 0; s < 50; s++) assert(p.step(true, false, false, s) == P::kNothing);               // a driver of its own: not ours to say
+      assert(p.step(false, false, false, 50) == P::kNothing); }
+    P p; assert(p.step(true, false, true, 3) == P::kLaptop);                                                 // at once, also 3 s after the start
+    assert(p.step(true, true, true, 4) == P::kNothing);
+    int n = 0; for (int s = 5; s < 13; s++) n += p.step(true, false, true, s) != P::kNothing;
+    assert(n == 0 && p.step(true, false, true, 13) == P::kLaptop && p.step(true, false, true, 22) == P::kNothing && p.step(true, false, true, 23) == P::kLaptop);
+    assert(p.step(false, false, true, 24) == P::kDesktop && p.step(false, false, true, 25) == P::kNothing);  // given back once
+    assert(p.step(true, false, true, 26) == P::kLaptop);                                                     // closed again soon: no waiting
+}
+int main() { desktopMode(); stillAwake(); woken(); lid(); battery(); puts("laptop_policy: ok"); }

@@ -81,3 +81,24 @@ struct StillAwakePolicy {
         return said = true;
     }
 };
+
+// The firmware's screen isn't a built-in one to IOGraphics, which therefore calls the laptop a desktop PC (IOFramebuffer.cpp,
+// kIOPMSetDesktopMode). With the charger in, the root domain then doesn't sleep on a closed lid. While it is closed that word is
+// taken back, again after each wake, where IOGraphics repeats it; the opened lid gives it back.
+struct DesktopModePolicy {
+    enum Say { kNothing, kLaptop, kDesktop };
+    enum { kAgain = 10 };       // s; something else may hold the lid back for hours
+    bool ours = false;
+    uint64_t last = 0;
+    // told: the root domain knows of a closed lid. sleeps: it says that this puts the PC to sleep.
+    Say step(bool told, bool sleeps, bool firmwareOnly, uint64_t seconds) {
+        if (!told) {
+            if (!ours) return kNothing;
+            ours = false;
+            return kDesktop;
+        }
+        if (sleeps || !firmwareOnly || (ours && seconds - last < kAgain)) return kNothing;
+        ours = true; last = seconds;
+        return kLaptop;
+    }
+};

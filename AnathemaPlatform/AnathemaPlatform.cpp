@@ -516,7 +516,7 @@ enum { kAnathemaMessageLid = iokit_vendor_specific_msg(0x1d) };
 
 class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
-    enum { kIOPMSetValue = 1 << 16 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
+    enum { kIOPMSetValue = 1 << 16, kIOPMSetDesktopMode = 1 << 17 };       // xnu iokit/IOKit/pwr_mgt/IOPMPrivate.h
     IOACPIPlatformDevice *device;
     // what poll() decides: laptop_glue.h
     friend struct LidGlue;
@@ -525,6 +525,7 @@ class AnathemaLid : public AnathemaPolled {
     SInt32 wakesSeen;
     bool asleep, sleepsWithoutS3;
     StillAwakePolicy awake;
+    DesktopModePolicy desktop;
 
     bool lid(uint64_t *open) { return integer(device, "_LID", open); }
     uint64_t seconds() { return uptime(); }
@@ -596,8 +597,30 @@ class AnathemaLid : public AnathemaPolled {
     void poll() override {
         if (wakes != wakesSeen) { wakesSeen = wakes; glue.woke(); }
         glue.poll(*this);
+        if (sleepsWithoutS3) laptopOrDesktop();
         if (sleepsWithoutS3 && awake.step(seconds()))
             IOLog("AnathemaLid: closed for a minute and still awake: something keeps this PC from sleeping, \"pmset -g assertions\" names it\n");
+    }
+    // Every framebuffer is the firmware's: no driver could show a picture on another screen than the panel.
+    bool firmwareOnly() {
+        OSDictionary *match = serviceMatching("IOFramebuffer");
+        OSIterator *it = match ? getMatchingServices(match) : nullptr;
+        bool some = false, only = true;
+        while (OSObject *o = it ? it->getNextObject() : nullptr) {
+            some = true;
+            if (!o->metaCast("IONDRVFramebuffer") && !o->metaCast("IOBootFramebuffer")) only = false;
+        }
+        OSSafeReleaseNULL(it);
+        OSSafeReleaseNULL(match);
+        return some && only;
+    }
+    void laptopOrDesktop() {
+        IOPMrootDomain *root = getPMRootDomain();
+        if (!root) return;
+        bool told = awake.closed, sleeps = told && root->getProperty(kAppleClamshellCausesSleepKey) == kOSBooleanTrue;
+        DesktopModePolicy::Say say = desktop.step(told, sleeps, told && !sleeps && firmwareOnly(), seconds());
+        if (say != DesktopModePolicy::kNothing)
+            root->receivePowerNotification(kIOPMSetDesktopMode | (say == DesktopModePolicy::kDesktop ? kIOPMSetValue : 0));
     }
     void root(RootWord word, bool closed) {
         awake.told(word == kRootClosed, seconds());
@@ -626,6 +649,7 @@ public:
         if (!device || !AnathemaPolled::start(provider)) return false;
         sleepsWithoutS3 = getPlatform()->getProperty("AnathemaIdleSleep") == kOSBooleanTrue;
         awake = StillAwakePolicy();
+        desktop = DesktopModePolicy();
         glue = LidGlue();
         glue.begin(*this);
         hearOfSleep(this, provider);

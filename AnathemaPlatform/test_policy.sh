@@ -23,6 +23,15 @@ while read -r line; do
 done <<'M'
 == laptop_policy.h
 closed = isClosed; said = false; => closed = isClosed;
+if (!ours) return kNothing; => 
+ours = false;\n            return kDesktop; => return kDesktop;
+if (sleeps || !firmwareOnly => if (!firmwareOnly
+if (sleeps || !firmwareOnly => if (sleeps
+(ours && seconds - last < kAgain) => (seconds - last < kAgain)
+(ours && seconds - last < kAgain) => false
+seconds - last < kAgain => seconds - last <= kAgain
+ours = true; last = seconds; => ours = true;
+ours = true; last = seconds; => last = seconds;
 said = false; since = seconds; } => said = false; }
 if (!closed || said || => if (said ||
 if (!closed || said || => if (!closed ||
