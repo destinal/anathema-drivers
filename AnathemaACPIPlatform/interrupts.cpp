@@ -65,6 +65,7 @@ static void mapLocalAPIC(void) {
     if (md) md->release();
     if (map) localAPIC = (volatile uint32_t *)map->getVirtualAddress();
 }
+volatile uint32_t *anacpiLocalAPIC(void) { return localAPIC; }
 static void sendInterrupt(uint32_t lapic, uint32_t vector) {
     boolean_t on = ml_set_interrupts_enabled(FALSE);    // the kernel writes the same two registers on this CPU
     if (apicBase() & 0x400) __asm__ volatile("mfence; lfence; wrmsr" :: "a"(vector), "d"(lapic), "c"(0x830) : "memory");
@@ -151,6 +152,24 @@ void AnathemaIOAPIC::restore(void) {
             apicWrite(chips[i], 0x11 + 2 * p, (uint32_t)(saved[i][p] >> 32));
             apicWrite(chips[i], 0x10 + 2 * p, (uint32_t)saved[i][p] & ~0x5000u);      // not the two read-only status bits
         }
+}
+
+// For a sleep without S3, between save and restore: every pin closed but these.
+void AnathemaIOAPIC::onlyThese(const UInt32 *gsis, const uint8_t *how, unsigned n) {
+    for (UInt32 i = 0; i < nchips; i++) {
+        Chip &c = chips[i];
+        for (UInt32 p = 0; p < c.pins; p++) {
+            uint32_t low = (uint32_t)saved[i][p] & ~0x5000u;
+            bool is = false;
+            for (unsigned k = 0; k < n; k++) {
+                if (gsis[k] != c.gsiBase + p) continue;
+                low = (kAnIOAPICBase + gsis[k]) | (how[k] & 2 ? 1u << 13 : 0) | (how[k] & 1 ? 1u << 15 : 0);
+                apicWrite(c, 0x11 + 2 * p, destination << 24);
+                is = true;
+            }
+            apicWrite(c, 0x10 + 2 * p, is ? low : low | 1u << 16);
+        }
+    }
 }
 
 IOInterruptAction AnathemaIOAPIC::getInterruptHandlerAddress(void) {

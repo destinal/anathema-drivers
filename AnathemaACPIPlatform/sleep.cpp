@@ -5,11 +5,13 @@
 // That call is the sleep: it returns once the machine is awake again. acpi_sleep_kernel saves the CPU, calls back with
 // interrupts off for the registers to be written, and returns after the firmware jumped to acpi_install_wake_handler's
 // address. The kernel restores the CPU, its local APIC, MTRRs and time base; everything else of the platform is ours.
+// A PC without S3 only halts, with everything else asleep: idleMachine below, idle_sleep.cpp.
 #include "anacpi.h"
 #include "sleep_guard.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <machine/machine_routines.h>
+#include <pexpert/pexpert.h>
 extern "C" {
 #include "acpi.h"
 #include "accommon.h"
@@ -30,6 +32,19 @@ struct WakeDevice {
 enum { kMaxWakeDevices = 48 };
 static WakeDevice gWake[kMaxWakeDevices];
 static unsigned gWakeCount;
+static bool gIdleSleep;         // this PC has no S3 and is to sleep all the same
+
+const char *anacpiWakeEvent(void) {
+    for (unsigned i = 0; i < gWakeCount; i++) {
+        ACPI_EVENT_STATUS es = 0;
+        if (gWake[i].enabled && ACPI_SUCCESS(AcpiGetGpeStatus(gWake[i].gpeBlock, gWake[i].gpe, &es)) && (es & ACPI_EVENT_FLAG_STATUS_SET))
+            return gWake[i].name;
+    }
+    return NULL;
+}
+void anacpiClearWakeEvents(void) {
+    for (unsigned i = 0; i < gWakeCount; i++) if (gWake[i].enabled) AcpiClearGpe(gWake[i].gpeBlock, gWake[i].gpe);
+}
 
 // The user's own switches always wake the machine: lid, power and sleep button, and a PS/2 keyboard. Anything else
 // (USB, network, PCI ports) is left to its driver, through setDeviceWakeEnable: a source nobody asked for ends a
@@ -55,7 +70,7 @@ static ACPI_STATUS addWakeDevice(ACPI_HANDLE device, UINT32, void *events, void 
     if (gWakeCount >= kMaxWakeDevices || ACPI_FAILURE(AcpiEvaluateObject(device, (char *)"_PRW", NULL, &out))) return AE_OK;
     ACPI_OBJECT *p = (ACPI_OBJECT *)out.Pointer;
     if (p && p->Type == ACPI_TYPE_PACKAGE && p->Package.Count >= 2 && p->Package.Elements[1].Type == ACPI_TYPE_INTEGER &&
-        p->Package.Elements[1].Integer.Value >= ACPI_STATE_S3) {
+        p->Package.Elements[1].Integer.Value >= (gIdleSleep ? ACPI_STATE_S0 : ACPI_STATE_S3)) {
         WakeDevice w = { device, NULL, 0, { 0 }, false };
         ACPI_OBJECT *e = &p->Package.Elements[0];
         bool ok = false;
@@ -96,7 +111,7 @@ static void armDevices(bool arm) {
         if (!gWake[i].enabled) continue;
         ACPI_OBJECT in[3];
         in[0].Type = in[1].Type = in[2].Type = ACPI_TYPE_INTEGER;
-        in[0].Integer.Value = arm; in[1].Integer.Value = arm ? ACPI_STATE_S3 : ACPI_STATE_S0; in[2].Integer.Value = 0;
+        in[0].Integer.Value = arm; in[1].Integer.Value = arm && !gIdleSleep ? ACPI_STATE_S3 : ACPI_STATE_S0; in[2].Integer.Value = 0;
         ACPI_OBJECT_LIST args = { 3, in };
         if (AcpiEvaluateObject(gWake[i].device, (char *)"_DSW", &args, NULL) == AE_NOT_FOUND) {
             args.Count = 1;
@@ -138,7 +153,7 @@ static IOReturn alarmSet(OSObject *, const OSSymbol *type, OSObject *value, uint
 }
 
 // the earliest alarm, written to the RTC. Returns its index, or -1.
-static int armAlarm(AnathemaPlatform *platform) {
+static int armAlarm(AnathemaPlatform *platform, long *in = NULL) {
     long now = platform->getGMTTimeOfDay(), best = 0;
     int which = -1;
     for (int i = 0; i < kAlarms; i++) {
@@ -152,8 +167,9 @@ static int armAlarm(AnathemaPlatform *platform) {
     }
     if (which >= 0 && !anacpiSetAlarm(best, now, AcpiGbl_FADT.DayAlarm, AcpiGbl_FADT.MonthAlarm)) {
         kprintf("AnathemaACPI: the alarm in %ld s is further away than this RTC can hold\n", best - now);
-        which = -1;
+        if (!gIdleSleep) which = -1;        // a sleep without S3 has its own clock running as well
     }
+    if (in) *in = which >= 0 ? best - now : -1;
     if (which >= 0) kprintf("AnathemaACPI: %s alarm in %ld s\n", gAlarms[which].setting, best - now);
     return which;
 }
@@ -199,12 +215,26 @@ static void stayAwake(thread_call_param_t, thread_call_param_t) {
 }
 static void tried(bool slept) { if (gGuard.tried(slept) && gStayAwake) thread_call_enter(gStayAwake); }
 
+// Decided before the PCI family starts, which is told of it.
+bool anacpiIdleSleeps(void) {
+    UINT8 a, b;
+    uint32_t arg = 0;
+    PE_parse_boot_argn("anacpi_s0", &arg, sizeof(arg));
+    bool ports = AcpiGbl_FADT.XPm1aControlBlock.SpaceId == ACPI_ADR_SPACE_SYSTEM_IO || AcpiGbl_FADT.Pm1aControlBlock;
+    return gIdleSleep = anIdleSleeps(arg, ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b)), AcpiGbl_ReducedHardware, ports,
+                                     AcpiGbl_FADT.Flags & ACPI_FADT_LOW_POWER_S0);
+}
+
 void AnathemaPlatform::startSleep(void) {
     UINT8 a, b;
     // PM1 control in memory space would need a mapping made with interrupts off (AcpiOsReadMemory): not attempted
     bool ports = AcpiGbl_FADT.XPm1aControlBlock.SpaceId == ACPI_ADR_SPACE_SYSTEM_IO || AcpiGbl_FADT.Pm1aControlBlock;
     bool machine = !AcpiGbl_ReducedHardware && ports && AcpiGbl_FACS && ACPI_SUCCESS(AcpiGetSleepTypeData(ACPI_STATE_S3, &a, &b));
     gCanSleep = machine && anacpiHasS3Block();
+    if (gIdleSleep && (gCanSleep = anacpiIdleReady(this))) {
+        anacpiFindLid();
+        IOLog("AnathemaACPI: no S3 on this machine, sleep keeps it on with everything halted\n");
+    }
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
     gStayAwake = thread_call_allocate(stayAwake, NULL);
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
@@ -232,7 +262,61 @@ static void enterS3(void *) {       // interrupts are off and stay off
 
 static void stayUp(void *) {}
 
+// The root domain reads these next. Without a type it takes the wake for one of its own and leaves the display off
+// (a dark wake), so everything that is not a timer counts as the user.
+static void awake(int alarm, bool byAlarm, const char *reason, unsigned cycle, unsigned pm1) {
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    const char *type = byAlarm ? gAlarms[alarm].wakeType : "User";
+    if (byAlarm) gAlarms[alarm].at = 0;
+    for (int i = 0; i < kAlarms; i++) if (gAlarms[i].relative) gAlarms[i].at = 0;      // good for one sleep
+    root->setProperty("Wake Type", type);
+    root->setProperty("Wake Reason", byAlarm ? "RTC" : reason);
+    kprintf("AnathemaACPI: sleep %u, awake: %s (%s), PM1 status 0x%x\n", cycle, byAlarm ? "RTC" : reason, type, pm1);
+}
+
+// No firmware runs and nothing loses its power, so there is no _PTS and no _WAK. The other CPUs are halted by now.
+void AnathemaPlatform::idleMachine(void) {
+    static unsigned cycle;
+    cycle++;
+    IOPMrootDomain *root = getPMRootDomain();
+    root->setProperty("Wake Type", "");
+    root->setProperty("Wake Reason", "");
+
+    OSString *why = OSDynamicCast(OSString, root->getProperty("Last Sleep Reason"));       // kRootDomainSleepReasonKey
+    bool lid = why && why->isEqualTo("Clamshell Sleep");        // then it was closed, whatever it says now
+    armDevices(true);
+    long in;
+    int alarm = armAlarm(this, &in);
+    kprintf("AnathemaACPI: sleep %u, halting\n", cycle);
+
+    boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
+    anacpiIdleBegin(this, in);
+    AnIdleEnd end = kAnIdleOn;
+    AnIdleVerdict verdict;
+    const char *device = "";
+    unsigned looks = 0;
+    for (;; looks++) {
+        ml_set_interrupts_enabled(TRUE);        // its AML may sleep. All pins are closed.
+        bool closed = anacpiLidClosed();
+        ml_set_interrupts_enabled(FALSE);
+        if (!looks && !lid) lid = closed;
+        verdict = anIdleVerdict(end, *device && !strcmp(device, anacpiLidName()), lid, closed);
+        if (verdict != kAnIdleStay) { if (lid && !closed) device = anacpiLidName(); break; }
+        if (looks) anacpiIdleAgain();
+        lid = closed;
+        end = anacpiIdle(&device);
+    }
+    unsigned pm1 = anacpiIdleEnd(this);
+    anacpiClearAlarm();
+    ml_set_interrupts_enabled(interrupts);
+    armDevices(false);
+
+    static const char *const reasons[] = { "unknown", "PS2K", "PWRB", "SLPB", "RTC", NULL, "unknown" };
+    awake(alarm, verdict == kAnIdleTimer, *device ? device : reasons[end] ? reasons[end] : "unknown", cycle, pm1);
+}
+
 void AnathemaPlatform::sleepMachine(void) {
+    if (gIdleSleep) { idleMachine(); return; }
     static unsigned cycle;
     cycle++;
     IOPMrootDomain *root = getPMRootDomain();
@@ -272,12 +356,7 @@ void AnathemaPlatform::sleepMachine(void) {
     AcpiEnable();                   // SCI_EN is the firmware's to set on an S3 resume, and not all do
     UINT32 pm1 = 0;
     AcpiHwRegisterRead(ACPI_REGISTER_PM1_STATUS, &pm1);
-    const char *gpeName = NULL;
-    for (unsigned i = 0; i < gWakeCount && !gpeName; i++) {
-        ACPI_EVENT_STATUS es = 0;
-        if (gWake[i].enabled && ACPI_SUCCESS(AcpiGetGpeStatus(gWake[i].gpeBlock, gWake[i].gpe, &es)) && (es & ACPI_EVENT_FLAG_STATUS_SET))
-            gpeName = gWake[i].name;
-    }
+    const char *gpeName = anacpiWakeEvent();
     AcpiWriteBitRegister(ACPI_BITREG_RT_CLOCK_ENABLE, ACPI_DISABLE_EVENT);
     bool rtcFired = anacpiClearAlarm();
     AcpiLeaveSleepStatePrep(ACPI_STATE_S3);
@@ -292,15 +371,7 @@ void AnathemaPlatform::sleepMachine(void) {
     if (!slept) kprintf("AnathemaACPI: sleep %u, this PC did not enter S3\n", cycle);
     tried(slept);
 
-    // The root domain reads these next. Without a type it takes the wake for one of its own and leaves the display off
-    // (a dark wake), so everything that is not a timer counts as the user.
     bool byAlarm = alarm >= 0 && ((pm1 & ACPI_BITMASK_RT_CLOCK_STATUS) || rtcFired) && !gpeName;
-    const char *reason = byAlarm ? "RTC" : gpeName ? gpeName : (pm1 & ACPI_BITMASK_POWER_BUTTON_STATUS) ? "PWRB"
-                       : (pm1 & ACPI_BITMASK_SLEEP_BUTTON_STATUS) ? "SLPB" : "unknown";
-    const char *type = byAlarm ? gAlarms[alarm].wakeType : "User";
-    if (byAlarm) gAlarms[alarm].at = 0;
-    for (int i = 0; i < kAlarms; i++) if (gAlarms[i].relative) gAlarms[i].at = 0;      // good for one sleep
-    root->setProperty("Wake Type", type);
-    root->setProperty("Wake Reason", reason);
-    kprintf("AnathemaACPI: sleep %u, awake: %s (%s), PM1 status 0x%x\n", cycle, reason, type, (unsigned)pm1);
+    awake(alarm, byAlarm, gpeName ? gpeName : (pm1 & ACPI_BITMASK_POWER_BUTTON_STATUS) ? "PWRB"
+                          : (pm1 & ACPI_BITMASK_SLEEP_BUTTON_STATUS) ? "SLPB" : "unknown", cycle, pm1);
 }

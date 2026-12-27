@@ -74,16 +74,25 @@ void AnathemaPlatform::prepareEvents(void *handle, IOACPIPlatformDevice *nub) {
     markWakeGPE((ACPI_HANDLE)handle);
 }
 
+static void sciPin(AnathemaPlatform *platform, UInt32 *gsi, uint8_t *flags) {
+    *gsi = gSciIrq;
+    *flags = 3;                                             // the ACPI default: level, active low
+    if (*gsi >= 16) return;
+    if (platform->overrideFlags[*gsi] || platform->overrideGSI[*gsi] != *gsi) *flags = platform->overrideFlags[*gsi];
+    *gsi = platform->overrideGSI[*gsi];
+}
+bool anacpiSCI(AnathemaPlatform *platform, UInt32 *gsi, uint8_t *flags) {
+    sciPin(platform, gsi, flags);
+    return gSciHandler && platform->ioapic && *gsi < platform->ioapic->count;
+}
+
 // Last, when every nub exists.
 void AnathemaPlatform::startEvents() {
     if (!wanted()) return;
     if (!gSciHandler || !ioapic) { IOLog("AnathemaACPI: no ACPI events, there is no SCI\n"); return; }
-    UInt32 gsi = gSciIrq;
-    uint8_t flags = 3;                                      // the ACPI default: level, active low
-    if (gsi < 16) {
-        if (overrideFlags[gsi] || overrideGSI[gsi] != gsi) flags = overrideFlags[gsi];
-        gsi = overrideGSI[gsi];
-    }
+    UInt32 gsi;
+    uint8_t flags;
+    sciPin(this, &gsi, &flags);
     if (gsi >= ioapic->count) { IOLog("AnathemaACPI: SCI on GSI %u, which no I/O APIC has\n", (unsigned)gsi); return; }
     ioapic->flags[gsi] = flags;
 

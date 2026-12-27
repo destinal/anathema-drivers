@@ -14,6 +14,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <mach/machine.h>
 #include <kern/thread_call.h>
 #include "storm.h"
+#include "idle_sleep.h"
 
 void     anacpiSetRsdp(uint64_t pa);
 uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width);
@@ -36,6 +37,23 @@ uint64_t anacpiFirmwareMemory(uint64_t pa, uint64_t len);
 uint64_t anacpiWakeVector(void);
 bool anacpiNeverSlept(void);
 void     anacpiEnterLow(uint32_t pm1a, uint32_t pm1b);
+
+// idle_sleep.cpp: sleep on a PC without S3; idle_look.cpp: what its AML says about lid and controller
+class AnathemaPlatform;
+bool     anacpiIdleSleeps(void);       // sleep.cpp
+bool     anacpiIdleReady(AnathemaPlatform *platform);
+void     anacpiIdleBegin(AnathemaPlatform *platform, long alarmIn);
+AnIdleEnd anacpiIdle(const char **device);
+void     anacpiIdleAgain(void);
+uint32_t anacpiIdleEnd(AnathemaPlatform *platform);
+void     anacpiFindLid(void);
+bool     anacpiLidClosed(void);
+const char *anacpiLidName(void);       // "" without one
+bool     anacpiControllerEvent(void);
+const char *anacpiWakeEvent(void);     // sleep.cpp: the device whose wake GPE has come
+void     anacpiClearWakeEvents(void);
+volatile uint32_t *anacpiLocalAPIC(void);                  // interrupts.cpp; NULL in x2APIC mode
+bool     anacpiSCI(AnathemaPlatform *platform, UInt32 *gsi, uint8_t *flags);
 
 // ---- classes the SDK headers do not declare ----
 
@@ -186,6 +204,8 @@ public:
     void lockedRoute(UInt32 gsi, bool masked);
     void save(void);                   // around S3, with interrupts off
     void restore(void);
+    bool taken(UInt32 gsi) { return gsi < count && vectors[gsi].interruptRegistered; }
+    void onlyThese(const UInt32 *gsis, const uint8_t *how, unsigned n);     // and all others closed, until restore
     virtual int      getVectorType(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual bool     vectorCanBeShared(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
     virtual void     initVector(IOInterruptVectorNumber n, IOInterruptVector *v) APPLE_KEXT_OVERRIDE;
@@ -204,6 +224,7 @@ public:
     void startNVRAM(void);        // nvram.cpp
     void startSleep(void);        // sleep.cpp
     void sleepMachine(void);      // S3 and back, on the boot CPU
+    void idleMachine(void);       // the same without an S3
     AnathemaCPUInterruptController *cpuIC;
     AnathemaIOAPIC *ioapic;
     const OSSymbol *ioapicName;
