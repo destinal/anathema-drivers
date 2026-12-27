@@ -326,6 +326,24 @@ static IOReturn sleepBegins(void *, void *, UInt32 message, IOService *, void *,
 }
 void anacpiWatchLid(void) { registerSleepWakeInterest(sleepBegins, NULL); }
 
+static AnIdleClock gClock;
+static uint64_t machNs(void) { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+
+// The kernel asks first thing after a sleep, to set its clock. Without a sleep of idleMachine's this is the RTC, as ever.
+void AnathemaPlatform::getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs) {
+    uint64_t now;
+    if (gClock.good) {
+        long rtc = getGMTTimeOfDay();
+        if (gClock.end(machNs(), rtc, &now)) {
+            *secs = now / NSEC_PER_SEC; *nsecs = (clock_nsec_t)(now % NSEC_PER_SEC);
+            kprintf("AnathemaACPI: the clock ran on: %lu s, the RTC has %ld\n", (unsigned long)*secs, rtc);
+            return;
+        }
+        kprintf("AnathemaACPI: the clock and the RTC disagree on the sleep, the RTC counts\n");
+    }
+    IOACPIPlatformExpert::getUTCTimeOfDay(secs, nsecs);
+}
+
 void AnathemaPlatform::idleMachine(void) {
     static unsigned cycle;
     cycle++;
@@ -340,6 +358,11 @@ void AnathemaPlatform::idleMachine(void) {
     long in;
     int alarm = armAlarm(this, &in);
     kprintf("AnathemaACPI: sleep %u, halting\n", cycle);
+
+    clock_sec_t secs;
+    clock_usec_t us;
+    clock_get_calendar_microtime(&secs, &us);
+    gClock.begin(secs * NSEC_PER_SEC + us * NSEC_PER_USEC, machNs(), getGMTTimeOfDay());
 
     boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
     anacpiIdleBegin(this, in);
@@ -373,6 +396,7 @@ void AnathemaPlatform::idleMachine(void) {
         if (looks) anacpiIdleAgain();
         lid = closed;
         end = anacpiIdle(&device);
+        gClock.halted(anacpiIdleLost(), 0);
     }
     anacpiButtonsWake(false);
     unsigned pm1 = anacpiIdleEnd(this);

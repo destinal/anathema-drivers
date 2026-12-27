@@ -46,6 +46,7 @@ void     anacpiIdleBegin(AnathemaPlatform *platform, long alarmIn);
 AnIdleEnd anacpiIdle(const char **device);
 void     anacpiIdleAgain(void);
 uint64_t anacpiIdleSeconds(void);
+uint64_t anacpiIdleLost(void);
 uint32_t anacpiIdleEnd(AnathemaPlatform *platform);
 void     anacpiFindLid(void);
 bool     anacpiLidClosed(void);
@@ -262,6 +263,7 @@ public:
     virtual int      haltRestart(unsigned int type) APPLE_KEXT_OVERRIDE;
     virtual long     getGMTTimeOfDay(void) APPLE_KEXT_OVERRIDE;
     virtual void     setGMTTimeOfDay(long secs) APPLE_KEXT_OVERRIDE;
+    virtual void     getUTCTimeOfDay(clock_sec_t *secs, clock_nsec_t *nsecs) APPLE_KEXT_OVERRIDE;
     virtual bool     getMachineName(char *name, int max) APPLE_KEXT_OVERRIDE;
     virtual bool     getModelName(char *name, int max) APPLE_KEXT_OVERRIDE;
 

@@ -93,6 +93,22 @@ int main() {
     CHECK(last({0, 10}, {90, 90}, {-1, -1}) == kAnIdleNoStop); CHECK(last({0, 10}, {-1, -1}, {-1, -1}) == kAnIdleNoStop);
     CHECK(last(w, {30, 30}, {10, 10}, false, 60) == kAnIdleEmpty); CHECK(last(w, {30, 30}, {11, 11}) == kAnIdleNoStop); CHECK(last(w, {30, 30}, {0, 0}) == kAnIdleEmpty);
     CHECK(last(w, {30, 30, 30}, {10, 11, 10}) == kAnIdleNoStop); CHECK(last(w, {30, 30}, {-1, -1}) == kAnIdleNoStop); CHECK(last({70, 0}, {30, 30}, {0, 0}) == kAnIdleNoStop);
+    {   // the clock: exact over many halts, whatever part of a second the RTC cuts off
+        const uint64_t S = 1000000000ull, day0 = 1800000000ull * S;
+        uint64_t out = 0;
+        AnIdleClock c = {};
+        CHECK(!c.end(5 * S, 100, &out));                                    // no sleep yet
+        c.begin(day0 + 900000000, 50 * S, 1799999999);                      // the RTC is behind by nearly two seconds
+        for (int i = 0; i < 480; i++) c.halted(60 * S + 7, 0);              // 8 hours; the kernel's own clock ran for 3 s
+        CHECK(c.end(53 * S, 1799999999 + 28803, &out)); CHECK(out == day0 + 900000000 + 28803 * S + 480 * 7);
+        CHECK(!c.end(53 * S, 1799999999 + 28803, &out));                    // once
+        for (long off : {-33L, -32L, -30L, 0L, 30L, 32L, 33L}) { c.begin(day0, 0, 1000); c.halted(30000 * S, 0); CHECK(c.end(0, 31000 + off, &out) == (off >= -32 && off <= 32)); }
+        for (long off : {-3L, -2L, 2L, 3L}) { c.begin(day0, 0, 1000); c.halted(20 * S, 0); CHECK(c.end(0, 1020 + off, &out) == (off >= -2 && off <= 2)); CHECK(!c.good); }
+        c.begin(day0, 0, 1000); c.halted(5 * S, 6 * S); CHECK(c.lost == 0);         // the kernel's clock was not put back
+        c.begin(day0, 9 * S, 1000); CHECK(!c.end(8 * S, 1000, &out));
+        c.begin(day0, 0, 1000); c.halted(S, 0); CHECK(!c.end(0, 999, &out));       // the RTC was set back
+        c.begin(day0, 0, 1000); c.halted(S, 0); c.begin(day0, 0, 1000); CHECK(c.end(0, 1000, &out)); CHECK(out == day0);
+    }
     printf("idle sleep: %d checks, %d bad\n", checks, bad);
     return bad != 0;
 }

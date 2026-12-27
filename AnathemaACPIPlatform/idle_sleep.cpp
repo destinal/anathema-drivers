@@ -82,7 +82,7 @@ static struct {
     UInt32 pins[3];                 // the SCI last
     uint8_t flags[3];
     unsigned npins;
-    uint64_t began, ended;
+    uint64_t began, ended, back;
 } gIdle;
 
 static void closeSCI(void) { gIdle.io->onlyThese(gIdle.pins, gIdle.flags, --gIdle.npins); gIdle.sciVector = 0; }
@@ -221,6 +221,7 @@ AnIdleEnd anacpiIdle(const char **device) {
     gIdle.io->onlyThese(gIdle.pins, gIdle.flags, gIdle.npins);
     gPower[kPMHalt] = halt;
     acpi_idle_kernel(nothing, NULL);
+    gIdle.back = mach_absolute_time();
     gPower[kPMHalt] = NULL;             // the other CPUs go off line the kernel's way
     gIdle.io->onlyThese(NULL, NULL, 0);     // the AML that is asked next runs with interrupts on
     uint64_t slept = gIdle.ended - gIdle.began, ns;
@@ -230,6 +231,12 @@ AnIdleEnd anacpiIdle(const char **device) {
             ns / 1000000, gIdle.halts, gIdle.ticks, gIdle.strange, gIdle.end, gIdle.device);
     *device = gIdle.device;
     return gIdle.end;
+}
+
+uint64_t anacpiIdleLost(void) {         // ns the last halt put the kernel's clock back by
+    uint64_t ns = 0;
+    if (gIdle.ended > gIdle.back) absolutetime_to_nanoseconds(gIdle.ended - gIdle.back, &ns);
+    return ns;
 }
 
 uint64_t anacpiIdleSeconds(void) {        // of the last halt

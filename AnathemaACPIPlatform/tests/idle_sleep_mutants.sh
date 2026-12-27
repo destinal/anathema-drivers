@@ -43,6 +43,13 @@ percent <= low|percent < low
 isHot ? hots + 1 : 0|isHot ? hots + 1 : hots
 isLow ? lows + 1 : 0|isLow ? lows + 1 : lows
 kReadings = 2|kReadings = 1
+rtc = r; lost = 0;|rtc = r;
+if (ended > back) lost|lost
+lost += ended - back|lost = ended - back
+        good = false;|
+now - start + lost|lost
+if (off > 2 + s / 1000) return false;|
+2 + s / 1000|2
 M
 rm "$D/t" "$D/idle_sleep.h" "$D/tests/idle_sleep_test.cpp"; rmdir "$D/tests" "$D"
 echo "$n mutants, $left not caught"; [ $left = 0 ]

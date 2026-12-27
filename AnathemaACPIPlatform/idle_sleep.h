@@ -95,3 +95,23 @@ struct AnIdleWatch {
         return hots >= kReadings ? kAnIdleHot : lows >= kReadings ? kAnIdleEmpty : kAnIdleNoStop;
     }
 };
+
+// The time of day through a sleep without S3. After any sleep the kernel sets its clock to what the RTC says, and that
+// has whole seconds, as has what macOS writes there: every sleep lost up to a second or two (3 in 8 sleeps in a VM). Here
+// the CPU's own clock ran on, so the time is known. The RTC only has to agree on how long it was.
+struct AnIdleClock {
+    uint64_t wall, start, lost;     // ns; lost: by how much the kernel put its clock back, all halts together
+    long rtc;
+    bool good;
+    void begin(uint64_t w, uint64_t now, long r) { wall = w; start = now; rtc = r; lost = 0; good = true; }
+    void halted(uint64_t ended, uint64_t back) { if (ended > back) lost += ended - back; }
+    // once for each sleep: the next one to ask gets the RTC
+    bool end(uint64_t now, long r, uint64_t *out) {
+        if (!good) return false;
+        good = false;
+        uint64_t ran = now - start + lost, s = ran / 1000000000, said = (uint64_t)(r - rtc), off = s > said ? s - said : said - s;
+        if (off > 2 + s / 1000) return false;
+        *out = wall + ran;
+        return true;
+    }
+};
