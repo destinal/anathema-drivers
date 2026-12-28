@@ -24,7 +24,7 @@ void (*host_on_worker_sleep)(void);			/* the same for the driver's own threads *
 static __thread int is_worker;
 unsigned host_logs; char host_last[512];
 const char *host_awaits; unsigned host_heard;		/* lines with this text */
-size_t host_mem; int host_quiet; uint8_t host_cfg[4096];
+size_t host_mem; int host_quiet; uint8_t host_cfg[4096] = { [0x82] = 0x11 /* the link: one lane, 2.5 GT/s */ };
 void rtw_lnx_worker(int wiphy);
 
 void rtw_os_lock(void) { pthread_mutex_lock(&lock); have_lock = 1; }

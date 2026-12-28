@@ -29,7 +29,7 @@ A build that asks for it (`M27_WIFI_QWX=1`, see "Firmware") also has a Qualcomm 
 | WCN6855 ("QCNFA765", Wi-Fi 6E M.2 cards and laptops) | 1103 | `ath11k/WCN6855/hw2.0` |
 | QCA6390 | 1101 | `ath11k/QCA6390/hw2.0` |
 
-The MediaTek MT7921/MT7922 and the Realtek RTL8852CE and RTL8852AE have sections of their own below.
+The MediaTek MT7921/MT7922 and the Realtek RTL8852CE, RTL8852AE and RTL8852BE have sections of their own below.
 
 | kext | bundle id | what macOS sees | how a network is chosen |
 |------|-----------|-----------------|-------------------------|
@@ -224,17 +224,17 @@ Limits, besides those above for all cards:
 - The access point's WMM parameters are not used, and the power constraint it may announce is not applied.
 - Nothing is sent to keep an idle link alive. Whether MediaTek's firmware does that by itself is not known without a card.
 
-## Realtek RTL8852CE and RTL8852AE
+## Realtek RTL8852CE, RTL8852AE and RTL8852BE
 
-A third chip backend, `../AnathemaWiFi/src/rtw89`, drives the RTL8852CE (PCI 10ec:c852, Wi-Fi 6E, up to 160 MHz) and
-the RTL8852AE (10ec:8852 and 10ec:a85a, Wi-Fi 6, up to 80 MHz, no 6 GHz). The chip code is Realtek's rtw89 driver
+A third chip backend, `../AnathemaWiFi/src/rtw89`, drives the RTL8852CE (PCI 10ec:c852, Wi-Fi 6E, up to 160 MHz),
+the RTL8852AE (10ec:8852 and 10ec:a85a) and the RTL8852BE (10ec:b852 and 10ec:b85b), both Wi-Fi 6, up to 80 MHz, no 6 GHz. The chip code is Realtek's rtw89 driver
 from Linux 7.3.8, taken under its BSD-3-Clause option and nearly unchanged; what it expects from Linux around it is written for this
 project. Add `M27_WIFI_RTW89=1` to the stick build. It downloads Realtek's firmware from linux-firmware (`rtw8852c_fw-2.bin`, and
-`rtw8852a_fw-1.bin` where the download has it; pinned,
+`rtw8852a_fw-1.bin` and `rtw8852b_fw-2.bin` where the download has them; pinned,
 hash checked by the download and again by the build), embeds it, and puts Realtek's licence and the driver's next to the stick.
 `build.sh` alone takes `RTW89_FW_DIR=dir`. The driver people get (`WIFI_FW=files`) has the Realtek code but no firmware: it reads
 the card's file from the installed system, where the person's PC puts it after Realtek's licence was accepted. The sister chips
-(8851BE, 8852BE, 8922AE) have no code here, no personality names them, and the hardware check says "not yet".
+(8851BE, 8922AE) have no code here, no personality names them, and the hardware check says "not yet".
 
 **Radio rules.** Channels are always this project's world table (`src/world/world_channels.h`): 1-11 free; 12, 13 and all of 5 GHz only
 where an access point is heard, and never a probe request there; no 14, nothing above 165, no 6 GHz. Power comes from Realtek's own
@@ -247,6 +247,12 @@ yet.** The commands the driver gives the firmware were compared byte by byte wit
 host tests, where Realtek's own code for the chip and the real firmware file meet a made-up card (`test/rtw89`). Three things are different in
 our part: this chip does not make the CCMP header of an encrypted frame, so the driver puts it in; its firmware does not count the access point's
 beacons, so the driver does; and it knows one channel for the whole card instead of channel contexts.
+
+**The RTL8852BE ran in one HP 14 inch laptop** (10ec:b852, macOS 27.3, firmware 0.29.29.19), for one start: it joined a WPA2 network by itself
+after the restart and sent 8.7 GB to a PC on the same network in 271 s, about 32 MB/s, with no interface errors. An earlier run ended after about
+4.5 GB when the network was gone for a moment; a device without this driver lost it too, the cause is not known. Like the RTL8852AE this chip leaves
+the CCMP header to the driver; its firmware counts beacons as the RTL8852CE's does. Not tested: WPA3, sleep, receiving a big file, hours of use,
+taking the driver out by hand, a card with 10ec:b85b.
 
 Limits, besides those above for all cards:
 

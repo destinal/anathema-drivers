@@ -1,5 +1,5 @@
 /*
- * test_rtw89.c: the parts of the RTL8852CE driver, with -DCARD_8852A of the RTL8852AE one, that need no card. Realtek's own
+ * test_rtw89.c: the parts of the RTL8852CE driver, with -DCARD_8852A or -DCARD_8852B of the RTL8852AE or RTL8852BE one, that need no card. Realtek's own
  * code runs here, over a made-up bus that keeps the commands it would send. RTW89_FW=dir with the chip's firmware file adds the
  * tests that need it.
  *
@@ -13,14 +13,22 @@
 #include "../../src/rtw89/linux/efuse.h"
 #include "../../src/rtw89/linux/phy.h"
 #include "../../src/rtw89/linux/rtw8852c.h"
+#ifdef CARD_8852B			/* (it has names in common with the RTL8852A's) */
+#include "../../src/rtw89/linux/rtw8852b_common.h"
+#else
 #include "../../src/rtw89/linux/rtw8852a.h"
+#endif
 #include "../../src/rtw89/linux/reg.h"
 #ifdef CARD_8852A			/* 80 MHz and Wi-Fi 6 without the 6 GHz band; the driver puts the CCMP header into each frame */
-enum { COUNTS_BEACONS = 0, WIDE = 80, IV = 8, FW_MINOR = 13, TXEN = R_AX_CTN_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK };
+enum { DEVICE_NG16 = 0, COUNTS_BEACONS = 0, WIDE = 80, IV = 8, FW_MINOR = 13, TXEN = R_AX_CTN_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK };
 #define EFUSE struct rtw8852a_efuse
 #define DRIVER rtw_pci_driver_rtw89_8852ae_driver
+#elif defined CARD_8852B		/* the same, but its firmware counts the access point's beacons */
+enum { DEVICE_NG16 = 0xc0, COUNTS_BEACONS = 1, WIDE = 80, IV = 8, FW_MINOR = 29, TXEN = R_AX_CTN_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK };
+#define EFUSE struct rtw8852bx_efuse
+#define DRIVER rtw_pci_driver_rtw89_8852be_driver
 #else
-enum { COUNTS_BEACONS = 1, WIDE = 160, IV = 0, FW_MINOR = 27, TXEN = R_AX_CTN_DRV_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK_V1 };
+enum { DEVICE_NG16 = 0xc0, COUNTS_BEACONS = 1, WIDE = 160, IV = 0, FW_MINOR = 27, TXEN = R_AX_CTN_DRV_TXEN, TXEN_ALL = B_AX_CTN_TXEN_ALL_MASK_V1 };
 #define EFUSE struct rtw8852c_efuse
 #define DRIVER rtw_pci_driver_rtw89_8852ce_driver
 #endif
@@ -57,7 +65,7 @@ static void wr32(struct rtw89_dev *d, u32 a, u32 v)
 		v = u32_get_bits(v, B_AX_WL_XTAL_SI_MODE_MASK) != XTAL_SI_NORMAL_READ ? v & 0x7fffffff : (v & 0x7fff00ff) | ((v & 0xff) == XTAL_SI_READ_VAL ? 0xff00 : (v & 0xff) == XTAL_SI_CTRL ? XTAL_SI_RDY << 8 : 0);
 	if (a < sizeof regs)
 		regs[a / 4] = v;
-#ifdef CARD_8852A			/* who may send is asked of the firmware, through the mailbox */
+#if defined CARD_8852A || defined CARD_8852B			/* who may send is asked of the firmware, through the mailbox */
 	if (a == 0x8160 && (v & 0xff) && (regs[0x8140 / 4] & 0x7f) == RTW89_FWCMD_H2CREG_FUNC_SCH_TX_EN) {
 		u32 mask = regs[0x8144 / 4] & 0xffff;
 		regs[TXEN / 4] = (regs[TXEN / 4] & ~mask) | (regs[0x8140 / 4] >> 16 & mask);
@@ -280,8 +288,8 @@ static void test_caps(void)
 	static const u8 want[25] = { 0x01, 0x08, 0x0a, 0x10, 0x60, 0x80, 0x0c, 0x70, 0x1e, 0x1f, 0x6d, 0xc0, 0x27, 0x0e, 0x9d, 0xbd, 0x00,
 		0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff, 0xfa, 0xff };
 	/* 80 MHz: what is about 160 MHz is gone (3; streams above 80 MHz, 37-39; 20 and 80 in 160 MHz, 66 and 67; the second pair of rates), and
-	 * Ng 16 (46, 47), which Realtek takes away for revision B of the RTL8852A, the one of this test */
-	static const u8 want80[21] = { 0x01, 0x08, 0x0a, 0x10, 0x60, 0x80, 0x04, 0x70, 0x1e, 0x1f, 0x0d, 0x00, 0x27, 0x0e, 0x91, 0xbd, 0x00,
+	 * Ng 16 (46, 47), which Realtek takes away for revision B of the RTL8852A, the one of this test, and of the RTL8852B only for revision A */
+	static const u8 want80[21] = { 0x01, 0x08, 0x0a, 0x10, 0x60, 0x80, 0x04, 0x70, 0x1e, 0x1f, 0x0d, DEVICE_NG16, 0x27, 0x0e, 0x91, 0xbd, 0x00,
 		0xfa, 0xff, 0xfa, 0xff };
 	OK(WIDE == 160 ? n == 25 && !memcmp(he, want, 25) : n == 21 && !memcmp(he, want80, 21));
 	OK(get_unaligned_le16(he + 17) == 0xfffa && (WIDE == 80 || get_unaligned_le16(he + 21) == 0xfffa));	/* two streams, MCS 0-11 */

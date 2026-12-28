@@ -1,5 +1,5 @@
 /*
- * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE and RTL8852AE (rtw89_cards.h), behind
+ * The Realtek backend of the Anathema Wi-Fi driver: RTL8852CE, RTL8852AE and RTL8852BE (rtw89_cards.h), behind
  *  include/wifi_backend.h.
  *
  *  - The chip code is Realtek's rtw89 (linux/), driven by rtw89_sta.c, which is the only thing this file talks to.
@@ -1670,7 +1670,7 @@ anxwifi::WiFiBackend *anxwifi_rtw89_create(IOService *, void *pciv, anxwifi::WiF
 	uint16_t dev = pci->configRead16(kIOPCIConfigDeviceID);
 	const struct rtw89_card *card = rtw89_card_find(dev);
 	if (!card) {
-		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE and RTL8852AE only)\n", dev);
+		IOLog("AnathemaWiFi: 10ec:%04x is not supported (RTL8852CE, RTL8852AE and RTL8852BE only)\n", dev);
 		return nullptr;
 	}
 	rtw_xnu_reserve();

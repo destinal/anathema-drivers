@@ -543,7 +543,7 @@ static void set_cb(struct sk_buff *s, struct ieee80211_key_conf *key)
 	i->hw_queue = tid_ac((u8)s->priority);
 	if (key)
 		h->frame_control |= IEEE80211_FCTL_PROTECTED;	/* the card itself appends the MIC ... */
-	if (key && key->flags & IEEE80211_KEY_FLAG_GENERATE_IV) {	/* ... but the 8852A leaves the CCMP header to us (802.11, 12.5.3.2) */
+	if (key && key->flags & IEEE80211_KEY_FLAG_GENERATE_IV) {	/* ... but the 8852A and 8852B leave the CCMP header to us (802.11, 12.5.3.2) */
 		unsigned n = ieee80211_hdrlen(h->frame_control);
 		u64 pn = (u64)atomic64_inc_return(&key->tx_pn);
 		u8 *c = skb_push(s, 8);
@@ -2090,12 +2090,13 @@ static int associated(u16 aid, const u8 *ies, int len)
 #define ENTER() do { rtw_os_lock(); wiphy_lock(rtw_wiphy); } while (0)
 #define LEAVE() do { wiphy_unlock(rtw_wiphy); rtw_os_unlock(); } while (0)
 
-extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const rtw_pci_driver_rtw89_8852ae_driver;
+extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const rtw_pci_driver_rtw89_8852ae_driver,
+	*const rtw_pci_driver_rtw89_8852be_driver;
 
 int rtw_sta_probe(void *os, uint16_t vendor, uint16_t device, uint16_t subvendor, uint16_t subdevice,
     const struct rtw_sta_events *ev, void *ctx)
 {
-	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver, rtw_pci_driver_rtw89_8852ae_driver };
+	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver, rtw_pci_driver_rtw89_8852ae_driver, rtw_pci_driver_rtw89_8852be_driver };
 	const struct pci_device_id *id = NULL;
 	int ret = -ENODEV;
 	rtw_os_lock();

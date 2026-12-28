@@ -10,6 +10,8 @@
 #include "../../src/rtw89/Rtw89Backend.cpp"
 #ifdef CARD_8852A
 enum { DEVICE = 0x8852 };
+#elif defined CARD_8852B
+enum { DEVICE = 0xb852 };
 #else
 enum { DEVICE = 0xc852 };
 #endif

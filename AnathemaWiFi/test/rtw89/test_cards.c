@@ -12,7 +12,8 @@
 #include "../../src/rtw89/linux/pci.h"
 #include "../../src/rtw89/rtw89_cards.h"
 
-extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const rtw_pci_driver_rtw89_8852ae_driver;
+extern const struct pci_driver *const rtw_pci_driver_rtw89_8852ce_driver, *const rtw_pci_driver_rtw89_8852ae_driver,
+	*const rtw_pci_driver_rtw89_8852be_driver;
 static int bad;
 #define T(x, ...) do { if (!(x)) { bad++; printf("FAIL: " __VA_ARGS__); puts(""); } } while (0)
 
@@ -50,7 +51,7 @@ static void plist(const char *path)
 
 int main(void)
 {
-	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver, rtw_pci_driver_rtw89_8852ae_driver };
+	const struct pci_driver *all[] = { rtw_pci_driver_rtw89_8852ce_driver, rtw_pci_driver_rtw89_8852ae_driver, rtw_pci_driver_rtw89_8852be_driver };
 	unsigned n = 0;
 	for (unsigned i = 0; i < ARRAY_SIZE(all); i++)
 		for (const struct pci_device_id *id = all[i]->id_table; id->vendor; id++, n++) {
@@ -64,7 +65,7 @@ int main(void)
 			T(!strcmp(strncmp(want, "rtw89/", 6) ? want : want + 6, c->firmware), "10ec:%04x: Realtek's code asks for %s, the list says %s", id->device, want, c->firmware);
 		}
 	T(n == ARRAY_SIZE(rtw89_cards), "%u cards in Realtek's tables, %zu in ours", n, ARRAY_SIZE(rtw89_cards));
-	T(!rtw89_card_find(0xb852) && !rtw89_card_find(0), "a card that has no code here is found");
+	T(!rtw89_card_find(0xb851) && !rtw89_card_find(0), "a card that has no code here is found");
 	plist("Info.plist"); plist("../AnxWiFi80211/Info.plist");
 	printf("rtw89 cards: %u, %d failed\n", n, bad);
 	return bad != 0;

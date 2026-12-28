@@ -18,6 +18,7 @@ PLACE = b"ANATHEMA-FIRMWARE-GOES-HERE:"
 FILES = {
     "rtw89/rtw8852c_fw-2.bin": ("b370e235c09816cde0ef466729a2c7b89fd8056a2a3fad8d1c1261026a57425f", 2719574),
     "rtw89/rtw8852a_fw-1.bin": ("fdb5513cf7372440d7980a61aa4b753b192b056734a978458ae4a4ef7f4b2c1e", 1958648),
+    "rtw89/rtw8852b_fw-2.bin": ("0b8b054e2e4ac0a5643bb13ad4618d0f1f369a02720602afb9ff0c8ec987aaba", 1594394),
 }
 
 
