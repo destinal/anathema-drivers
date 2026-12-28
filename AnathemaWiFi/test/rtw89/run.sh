@@ -54,7 +54,7 @@ for card in 8852C 8852A; do
 	for f in crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31} wpa/{wpa,sae}; do
 		nice -n 39 clang -g -w -fsanitize=address,undefined -Iinclude -Isrc/crypto -c src/$f.c -o "$O/wpa_${f##*/}.o"; L="$L $O/wpa_${f##*/}.o"; done
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $S test/host/test_secrets.cpp $L -lpthread -o "$O/test_secrets"
-	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"
+	LD_BIND_NOW=1 ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"
 	[ $card != 8852C ] || FLAGS=$S LINK=-lpthread nice -n 39 bash test/mutants_secrets.sh REALTEK rtw89 $L
 	# and the machine going to sleep, or the driver being unloaded, while the card starts
 	nice -n 39 clang $F $D -c test/rtw89/sleeping_card.c -o "$O/sleeping_card.o"
