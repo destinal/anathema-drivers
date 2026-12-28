@@ -1,6 +1,6 @@
 #!/bin/bash
-# host tests of the Realtek driver, for the RTL8852CE and the RTL8852AE. RTW89_FW=directory with linux-firmware's
-# rtw89/rtw8852c_fw-2.bin and rtw8852a_fw-1.bin (unpacked): without a chip's file only our helpers are tested. O=directory for the
+# host tests of the Realtek driver, for the RTL8852CE, the RTL8852AE and the RTL8852BE. RTW89_FW=directory with linux-firmware's
+# rtw89/rtw8852c_fw-2.bin, rtw8852a_fw-1.bin and rtw8852b_fw-2.bin (unpacked): without a chip's file only our helpers are tested. O=directory for the
 # objects (kept, so that a second run is quick)
 cd "$(dirname "$0")/../.." || exit 1
 . test/red.sh; trap 'red_end test/rtw89/run.sh; exit $?' EXIT
@@ -9,7 +9,7 @@ F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=
  -Wall -Wno-pointer-sign -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-address-of-packed-member
  -Wno-gnu-variable-sized-type-not-at-end -Wno-missing-braces -Wno-initializer-overrides"
 OBJ=$O/os_host.o; FW=${RTW89_FW:-}; unset RTW89_FW
-for f in util cam efuse regd sar ps chan ser core mac80211 mac phy fw coex pci rtw8852{c,ce,c_rfk,c_rfk_table,c_table,a,ae,a_rfk,a_rfk_table,a_table}; do
+for f in util cam efuse regd sar ps chan ser core mac80211 mac phy fw coex pci rtw8852{c,ce,c_rfk,c_rfk_table,c_table,a,ae,a_rfk,a_rfk_table,a_table,b,be,b_common,b_rfk,b_rfk_table,b_table}; do
 	[ "$O/$f.o" -nt $R/linux/$f.c ] && [ "$O/$f.o" -nt $R/rtw89_os.h ] && [ "$O/$f.o" -nt $R/rtw89_80211.h ] || nice -n 39 clang $F -c $R/linux/$f.c -o "$O/$f.o"
 	OBJ="$OBJ $O/$f.o"
 done
@@ -36,7 +36,7 @@ nice -n 39 clang -fsanitize=address,undefined ${OBJ/"$O/efuse.o"/} "$O/sta.o" "$
 "$O/test_fuse"
 nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -I"$O/inc" test/rtw89/test_select.cpp -lpthread -o "$O/test_select"
 "$O/test_select"
-for card in 8852C 8852A; do
+for card in 8852C 8852A 8852B; do
 	echo "RTL${card}E:"; D=-DCARD_$card; fw=
 	for f in ${FW:+"$FW/rtw${card,,}_fw"-*.bin}; do [ ! -f "$f" ] || fw=$FW; done
 	for t in rtw89 pci; do
@@ -54,7 +54,7 @@ for card in 8852C 8852A; do
 	for f in crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31} wpa/{wpa,sae}; do
 		nice -n 39 clang -g -w -fsanitize=address,undefined -Iinclude -Isrc/crypto -c src/$f.c -o "$O/wpa_${f##*/}.o"; L="$L $O/wpa_${f##*/}.o"; done
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $S test/host/test_secrets.cpp $L -lpthread -o "$O/test_secrets"
-	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"
+	LD_BIND_NOW=1 ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"
 	[ $card != 8852C ] || FLAGS=$S LINK=-lpthread nice -n 39 bash test/mutants_secrets.sh REALTEK rtw89 $L
 	# and the machine going to sleep, or the driver being unloaded, while the card starts
 	nice -n 39 clang $F $D -c test/rtw89/sleeping_card.c -o "$O/sleeping_card.o"

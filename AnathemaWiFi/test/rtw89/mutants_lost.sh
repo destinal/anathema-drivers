@@ -22,10 +22,10 @@ S=src/rtw89/rtw89_sta.c; B=src/rtw89/Rtw89Backend.cpp
 # nothing taken out: it must pass, or whatever fails below proves nothing
 try $S 'nothing' 'static bool leave(int reason)' 'static bool leave(int reason)' > "$r/control"
 grep -q '^NOT caught: nothing$' "$r/control" && n=0 bad=0 || { echo "mutants_lost: the unchanged driver fails too"; exit 1; }
-if [ $CARD = 8852A ]; then		# this card's own: it leaves the CCMP header to the driver. (The rest is the same code for both cards)
+if [ $CARD != 8852C ]; then		# these cards' own: they leave the CCMP header to the driver. (The rest is the same code for both cards)
 	try $S 'no CCMP header' 'if (key && key->flags & IEEE80211_KEY_FLAG_GENERATE_IV)' 'if (false)'
 	try $S 'the CCMP header without its bit' '0x20 | key->keyidx << 6' 'key->keyidx << 6'
-	[ $bad = 0 ] && echo "rtw89 mutants_lost, RTL8852AE: $n of $n caught"
+	[ $bad = 0 ] && echo "rtw89 mutants_lost, RTL${CARD}E: $n of $n caught"
 	exit $bad
 fi
 try $S 'lost reports are waited for' '++S.wait.idle >= SETTLE / 10' 'false'

@@ -1,7 +1,9 @@
 /*
  * A network's password and key do not stay in memory: not in the driver's object and not on its thread's stack after a join
  * that came to nothing, not in the object after the link is down. One maker per build, as test_keynum.cpp (-DREALTEK here
- * too); each driver's own ctlLoop() runs on a stack that is searched afterwards.
+ * too); each driver's own ctlLoop() runs on a stack that is searched afterwards. Run it with LD_BIND_NOW=1: a function that
+ * is looked up at its first call (the sanitizer's library has such, too) has the loader save every register on that stack, with
+ * the password if a copy just went through them.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */

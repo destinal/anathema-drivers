@@ -17,6 +17,8 @@ static const struct rtw89_card rtw89_cards[] = {
 	{ 0xc852, "Realtek RTL8852CE Wi-Fi 6E", "rtw8852c_fw-2.bin" },
 	{ 0x8852, "Realtek RTL8852AE Wi-Fi 6", "rtw8852a_fw-1.bin" },
 	{ 0xa85a, "Realtek RTL8852AE Wi-Fi 6", "rtw8852a_fw-1.bin" },
+	{ 0xb852, "Realtek RTL8852BE Wi-Fi 6", "rtw8852b_fw-2.bin" },
+	{ 0xb85b, "Realtek RTL8852BE Wi-Fi 6", "rtw8852b_fw-2.bin" },
 };
 
 static inline const struct rtw89_card *rtw89_card_find(uint16_t device)

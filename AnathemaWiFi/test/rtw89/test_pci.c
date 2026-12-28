@@ -1,5 +1,5 @@
 /*
- * test_pci.c: the RTL8852CE driver, and with -DCARD_8852A the RTL8852AE one, over a made-up card at the level of its registers and rings: switching it on, the firmware
+ * test_pci.c: the RTL8852CE driver, and with -DCARD_8852A or -DCARD_8852B the RTL8852AE or RTL8852BE one, over a made-up card at the level of its registers and rings: switching it on, the firmware
  * download, commands, transmission and reception with rings that fill up and wrap, and all of it taken down again. The card
  * is strict: it finds memory by bus address only and complains about every descriptor or register access it can't make sense
  * of. Where a register's place matters it is written here as a number, not taken from the driver.
@@ -16,7 +16,14 @@
 #include "../../src/rtw89/linux/pci.h"
 #include "../../src/rtw89/linux/phy.h"
 #include "../../src/rtw89/linux/rtw8852c.h"
+#ifdef CARD_8852B			/* (it has names in common with the RTL8852A's) */
+#include "../../src/rtw89/linux/rtw8852b_common.h"
+#else
 #include "../../src/rtw89/linux/rtw8852a.h"
+#endif
+#if defined CARD_8852A || defined CARD_8852B
+#define LIKE_8852A		/* the two chips have much in common */
+#endif
 #include "os_host.h"
 int printf(const char *, ...); int fprintf(void *, const char *, ...); void *fopen(const char *, const char *); int fclose(void *); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned);
 int pthread_create(unsigned long *, const void *, void *(*)(void *), void *);
@@ -32,16 +39,22 @@ static unsigned faults;
 static u8 card[1 << 20] __aligned(4);
 static u8 efuse[2048];
 /* the transmit channels 0-12 and the two receive queues: number of descriptors, indexes, address */
-#ifdef CARD_8852A
+#ifdef LIKE_8852A
 static const struct { u16 num, idx, base; } txr[13] = {
 	{ 0x1024, 0x1058, 0x1110 }, { 0x1026, 0x105c, 0x1118 }, { 0x1028, 0x1060, 0x1120 }, { 0x102a, 0x1064, 0x1128 },
 	{ 0x102c, 0x1068, 0x1130 }, { 0x102e, 0x106c, 0x1138 }, { 0x1030, 0x1070, 0x1140 }, { 0x1032, 0x1074, 0x1148 },
 	{ 0x1034, 0x1078, 0x1150 }, { 0x1036, 0x107c, 0x1158 }, { 0x1338, 0x137c, 0x1358 }, { 0x133a, 0x1380, 0x1360 },
 	{ 0x1038, 0x1080, 0x1160 } }, rxr[2] = { { 0x1020, 0x1050, 0x1100 }, { 0x1022, 0x1054, 0x1108 } };
-enum { DEVICE = 0x8852, TX_ON = 1u << 11, RX_ON = 1u << 13, CLEAR_TX2 = 0x1314, CLEAR_RX = 0x1018, MAILBOX = 0x8140, PAGES = 0x8a00,
-	OURS_TO_COUNT = 1, BODY = 24, IV = 8 /* the driver puts the CCMP header into the frame */ };
-static u32 stopped(void) { return *(u32 *)(card + 0x1010) & 1u << 20; }
+#ifdef CARD_8852A
+enum { DEVICE = 0x8852, OURS_TO_COUNT = 1, NO_RING = 0 };
 #define EFUSE struct rtw8852a_efuse
+#else
+enum { DEVICE = 0xb852, OURS_TO_COUNT = 0, NO_RING = 0xf << 4 | 3 << 10 };
+#define EFUSE struct rtw8852bx_efuse
+#endif
+enum { TX_ON = 1u << 11, RX_ON = 1u << 13, CLEAR_TX2 = 0x1314, CLEAR_RX = 0x1018, MAILBOX = 0x8140, PAGES = 0x8a00,
+	BODY = 24, IV = 8 /* the driver puts the CCMP header into the frame */ };
+static u32 stopped(void) { return *(u32 *)(card + 0x1010) & 1u << 20; }
 #else
 static const struct { u16 num, idx, base; } txr[13] = {
 	{ 0x1024, 0x1058, 0x1230 }, { 0x1026, 0x105c, 0x1238 }, { 0x1028, 0x1060, 0x1240 }, { 0x102a, 0x1064, 0x1248 },
@@ -49,7 +62,7 @@ static const struct { u16 num, idx, base; } txr[13] = {
 	{ 0x1034, 0x1078, 0x1270 }, { 0x1036, 0x107c, 0x1278 }, { 0x1438, 0x11d0, 0x1458 }, { 0x143a, 0x11d4, 0x1460 },
 	{ 0x1038, 0x1080, 0x1280 } }, rxr[2] = { { 0x1210, 0x1218, 0x1220 }, { 0x1212, 0x121c, 0x1228 } };
 enum { DEVICE = 0xc852, TX_ON = 1u << 7, RX_ON = 1u << 15, CLEAR_TX2 = 0x11c4, CLEAR_RX = 0x1200, MAILBOX = 0x7140, PAGES = 0x1700,
-	OURS_TO_COUNT = 0, BODY = 32, IV = 0 /* the card makes the CCMP header */ };
+	OURS_TO_COUNT = 0, NO_RING = 0, BODY = 32, IV = 0 /* the card makes the CCMP header */ };
 static u32 stopped(void) { return *(u32 *)(card + 0x1000) & 1u << 17; }
 #define EFUSE struct rtw8852c_efuse
 #endif
@@ -67,7 +80,7 @@ static u16 num(u32 a) { return *(u16 *)(card + a); }
 static void irq_raise(u32 haxi) { R(0x10b4) |= haxi; }
 static bool irq_line(void)
 {
-#ifdef CARD_8852A
+#ifdef LIKE_8852A
 	return R(0x10b4) & R(0x10b0) || R(0x1a4) & R(0x1a0) || R(0x13b4) & R(0x13b0);
 #endif
 	u32 top = (R(0x10b4) & R(0x10b0) ? 1u << 29 : 0) | (R(0x1a4) & R(0x1a0) ? 1u << 24 : 0) | (R(0x1ac) & R(0x1a8) ? 1u << 25 : 0);
@@ -168,7 +181,7 @@ static void rekey_later(bool now) { if (rk.due && (now || rtw_os_now_ns() > rk.d
 
 static void card_command(const u8 *b, u32 len)
 {
-#ifdef CARD_8852A			/* the same descriptor as a frame's: channel 12, bit 20 for a piece of the firmware file */
+#ifdef LIKE_8852A			/* the same descriptor as a frame's: channel 12, bit 20 for a piece of the firmware file */
 	u32 dw0 = get_unaligned_le32(b), type = dw0 >> 20 & 1 ? 14 : 13, size = get_unaligned_le32(b + 8) & 0x3fff, desc = 24;
 	if ((dw0 >> 16 & 15) != 12 || dw0 & (1u << 22 | 1u << 7))
 		FAULT("command: descriptor %x", dw0);
@@ -261,7 +274,7 @@ static void card_tx(int ch)
 		u32 at = nsent % 2048;
 		sentLook("frame's page", b, len);
 		for (u32 i = 0; i < np; i++) {
-#ifdef CARD_8852A			/* one piece: length, 0x8000 | 1 | upper address bits, address */
+#ifdef LIKE_8852A			/* one piece: length, 0x8000 | 1 | upper address bits, address */
 			const u8 *a = b + off + 8;
 			u16 opt = get_unaligned_le16(a + 2), lo = opt & 0x8000; u32 l = get_unaligned_le16(a);
 			const u8 *p = host_dma((u64)(opt >> 6 & 0xff) << 32 | get_unaligned_le32(a + 4), l);
@@ -313,7 +326,7 @@ static void card_wrote(u32 a, u32 old)
 		}
 	switch (a) {
 	case 0x04: R(a) &= ~(1u << 8 | 1u << 9); R(a) |= 1u << 17; break;	/* on, or off, at once */
-#ifdef CARD_8852A			/* the registers of its PCIe transceiver, and those of its configuration space, one behind the other */
+#ifdef LIKE_8852A			/* the registers of its PCIe transceiver, and those of its configuration space, one behind the other */
 	case 0x10a0: {
 		static u16 phy[4][32];
 		u16 *r = &phy[R(a) >> 12 & 3][R(a) & 31];
@@ -586,6 +599,10 @@ static void on_master(int on)
 	on ? master_on++ : master_off++;
 	for (int i = 0; i < 15 && (on || R(rxr[0].base)); i++) {
 		u32 base = i < 13 ? txr[i].base : rxr[i - 13].base;
+		if (NO_RING >> i & 1) {					/* a queue this card has not got: nothing may be set up there */
+			if (R(base) || R(base + 4)) { bad++; printf("FAIL: ring 0x%x is set up, the card has none there\n", base); }
+			continue;
+		}
 		if (!host_dma((u64)R(base + 4) << 32 | R(base), 8)) {
 			bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", on ? "on" : "off too late", base);
 		}
@@ -775,7 +792,7 @@ static void test_transmit(void)
 				/* the packet number, in words 4 and 5, is one more each time; encrypt: key found by the station's entry, CCMP */
 				const u32 *w = sent[from % 2048].w;
 				u64 pn = (w[4] >> 16 & 0xff) | (w[4] >> 24) << 8 | (u64)w[5] << 16;
-#ifdef CARD_8852A			/* it is in the frame, as the standard has it; the descriptor's second half says encrypt, and how */
+#ifdef LIKE_8852A			/* it is in the frame, as the standard has it; the descriptor's second half says encrypt, and how */
 				pn = d[26] | (u64)d[27] << 8 | (u64)get_unaligned_le32(d + 30) << 16;
 				ok &= pn > last_pn && pn <= last_pn + 3 && !d[28] && d[29] == 0x20 && (d[1] & 0x40) && (w[0] >> 22 & 1) && !(w[0] >> 24) &&
 				    (w[8] >> 8 & 1) && (w[8] >> 9 & 15) == RTW89_SEC_KEY_TYPE_CCMP128 && !memcmp(d + 34, "\xaa\xaa\x03\0\0\0\x08", 7);

@@ -232,10 +232,13 @@ static u8 *blk_new(size_t n, u64 *bus)
 		return NULL;
 	for (i = 0; i < nspare && spare[i].n != n; i++)
 		;
+	if (i == nspare && n > 4096)		/* the rings of a card with fewer queues (RTL8852B): the piece kept for the largest will do */
+		for (i = 0; i < nspare && !(spare[i].n > n && spare[i].n < 65536); i++)
+			;
 	if (i < nspare) {
 		b = spare[i];
 		spare[i] = spare[--nspare];
-		memset(b.va, 0, n);
+		memset(b.va, 0, b.n);
 	} else if (!(b.va = rtw_os_dma_alloc(n, &b.bus, &b.handle))) {
 		return NULL;
 	}

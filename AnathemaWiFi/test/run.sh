@@ -178,7 +178,7 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
 	# no password and no key stays in memory
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_secrets.cpp "$@" -o "$t/test_secrets"
-	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$t/test_secrets"
+	LD_BIND_NOW=1 ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$t/test_secrets"
 	bash test/mutants_secrets.sh $def $dir "$@"
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"

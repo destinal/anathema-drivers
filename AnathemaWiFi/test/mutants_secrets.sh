@@ -12,7 +12,7 @@ try() {         # WHAT, the line taken out
 	cmp -s "$F" "$t/$F" && { echo "mutants_secrets: nothing taken out: $1"; bad=1; }     # (grep looks at single lines)
 	n=$((n + 1))
 	if ! clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -D$def -I"$d/inc" $FLAGS -I"$t/src/crypto" -I"$t/src/iwl" -I"$t/src/$dir" "$t/test/host/test_secrets.cpp" "${@:3}" $LINK -o "$t/m"; then echo "does not compile: $1"; bad=1
-	elif ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 timeout 100 "$t/m" > /dev/null 2>&1; then echo "NOT caught, $def: $1"; bad=1; fi
+	elif LD_BIND_NOW=1 ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 timeout 100 "$t/m" > /dev/null 2>&1; then echo "NOT caught, $def: $1"; bad=1; fi
 	cp "$F" "$t/$F"
 }
 try 'the request keeps it' '		dropSecret();
@@ -33,7 +33,7 @@ c_file() {      # WHAT "FILE..." OBJECT...
 		cp "$f" "$t/$f"
 	done
 	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -D$def -I"$d/inc" -Isrc/crypto -Isrc/iwl test/host/test_secrets.cpp "${o[@]}" "${m[@]}" -o "$t/m" || { echo "does not compile: $w"; bad=1; return; }
-	if ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 timeout 100 "$t/m" > /dev/null 2>&1; then echo "NOT caught, $def: $w"; bad=1; fi
+	if LD_BIND_NOW=1 ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 timeout 100 "$t/m" > /dev/null 2>&1; then echo "NOT caught, $def: $w"; bad=1; fi
 }
 if [ $def = INTEL ]; then
 	c_file "the network's element stays on the stack" src/wpa/sae.c "$@"

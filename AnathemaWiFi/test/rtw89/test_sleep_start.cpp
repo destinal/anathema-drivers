@@ -171,6 +171,8 @@ int main()
 	pci.cfg[0] = 0xec; pci.cfg[1] = 0x10; pci.cfg[2] = 0x52; pci.cfg[3] = 0xc8;
 #ifdef CARD_8852A
 	pci.cfg[3] = 0x88;
+#elif defined CARD_8852B
+	pci.cfg[3] = 0xb8;
 #endif
 	kitOnSleep = twoSlept; card_on_sleep(cardSlept);
 	fresh();
