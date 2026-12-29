@@ -44,6 +44,9 @@ agent keeps the log stream|s/\t\t\tanx_IO80211RNGAgent_freeResources\(rng\);\n//
 no wait before the family's pipes end|s/\t\tanxSleepOpen\(wq, kPipeNotifyMs \+ 200\);\n(\t\tterminatePipes)/$1/
 no wait before our log pipe ends|s/\tif \(logStarted\)[^\n]*\n\t\tanxSleepOpen\(wq, kPipeNotifyMs \+ 200\);\n//
 the wait is shorter than the timer|s/kPipeNotifyMs \+ 200/kPipeNotifyMs - 200/g
+does not wait for the interface to be freed|s/\tif \(logStarted && bus->ifaces\) \{/\tif (false) {/
+the interface does not say that it is freed|I:s/\t\tOSDecrementAtomic\(&b->ifaces\);\n//
+says it before the family's part is done|I:s/(\tsuper::free\(\);\n)(\tif \(b\) \{\n.*?\n\t\}\n)/$2$1/s
 glue left alone|I:s/\t\twl->runAction\(emptyGlue, glue\);/\t\t(void)0;/
 glue emptied with the gate open|I:s/wl->runAction\(emptyGlue, glue\)/emptyGlue(glue, 0, 0, 0, 0)/
 glue taken apart before its queued stop|I:s/!anxLoopTurn\(wl\)/false/
@@ -57,6 +60,7 @@ M
 fi
 grep -v '^#' "$osrc" > "$t/sleep_open.inc"
 { grep '^enum { kPipeNotifyMs' "$src" || true; body "$isrc" 'static IOReturn emptyGlue(' || true; body "$isrc" 'static void endGlue(' || true; body "$isrc" 'void AnxStaInterface::stop('
+  body "$isrc" 'void AnxStaInterface::free('; grep '^enum { kIfaceGoneMs' "$src" || true
   body "$src" 'static void terminatePipes(' || true
   for f in 'bool AnxWiFiBus::handleOpen(' 'void AnxWiFiBus::handleClose(' 'bool AnxWiFiBus::handleIsOpen(' 'static void holdPipe(' 'static void letPipeGo('; do body "$src" "$f"; done
   body "$src" 'void AnxWiFiController::free('; body "$src" 'bool AnxWiFiController::createWorkQueue('; body "$src" 'bool AnxWiFiController::createCoreCapture('

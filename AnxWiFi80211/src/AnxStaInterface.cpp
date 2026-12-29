@@ -18,6 +18,10 @@ bool AnxStaInterface::startWith(AnxWiFiController *c, const uint8_t m[6])
 {
 	ctl = c;
 	memcpy(mac, m, 6);
+	if (!home && (home = OSDynamicCast(AnxWiFiBus, c->getProvider()))) {
+		home->retain();
+		OSIncrementAtomic(&home->ifaces);
+	}
 	return start(c);
 }
 
@@ -179,7 +183,13 @@ void AnxStaInterface::free()
 	OSSafeReleaseNULL(txComp);
 	OSSafeReleaseNULL(rxComp);
 	OSSafeReleaseNULL(pool);
+	AnxWiFiBus *b = home;                    /* told last: the family's part logs until its end */
+	home = nullptr;
 	super::free();
+	if (b) {
+		OSDecrementAtomic(&b->ifaces);
+		b->release();
+	}
 }
 
 /*

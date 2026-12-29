@@ -41,6 +41,7 @@ public:
 	bool handleIsOpen(const IOService *forClient) const override;
 	IOPCIDevice *pci = nullptr;
 	IO80211WorkQueue *wq = nullptr;
+	volatile SInt32 ifaces = 0;                     /* interfaces not freed yet: see stopCoreCapture() */
 private:
 	IOService *user[2] = {};
 };

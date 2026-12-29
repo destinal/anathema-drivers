@@ -60,6 +60,7 @@ private:
 	uint32_t transmit(IOSkywalkPacket *const *pkts, uint32_t count);
 
 	AnxWiFiController *ctl = nullptr;
+	AnxWiFiBus *home = nullptr;              /* counts us until we are freed */
 	uint8_t mac[6] = {};
 	IOSkywalkPacketBufferPool *pool = nullptr;
 	IOSkywalkTxSubmissionQueue *txSub[kNumTx] = {};

@@ -201,8 +201,10 @@ struct CCFaultReporter : Obj {
 	void free() override { freeResources(); Obj::free(); }
 };
 std::vector<CCFaultReporter *> CCFaultReporter::all;
+static uint64_t lateAt; static Obj *lateUser; static bool holdLate;     /* one more user of the interface, who lets go a while after the family's stop */
 static void reportsDue(IOWorkLoop *wl)
 {
+	if (lateAt && lateAt <= clockMs) { lateAt = 0; Obj *u = lateUser; lateUser = nullptr; u->release(); }
 	if (wl && wl->inGate()) return;
 	for (auto *r : CCFaultReporter::all)
 		if (r->writeAt && r->writeAt <= clockMs) {
@@ -236,6 +238,7 @@ struct AnxWiFiBus : IOService {
 		CHECK(!handleIsOpen(nullptr));                           /* a pipe that is gone but never closed: the next start finds no place */
 		OSSafeReleaseNULL(wq); OSSafeReleaseNULL(pci); IOService::free();
 	}
+	int ifaces = 0;
 	IOService *user[2] = {};
 	bool handleOpen(IOService *, IOOptionBits, void *) override;
 	void handleClose(IOService *, IOOptionBits) override;
@@ -255,18 +258,25 @@ struct Glue : Obj {
 };
 static void anx_IO80211Glue_freeResources(OSObject *g) { static_cast<Glue *>(g)->freeResources(); }
 struct AnxWiFiController;
+static int *counted;                                                     /* the bus's count of interfaces */
 struct Family : IOService {
 	Glue *glue = nullptr; IOWorkLoop *loop = nullptr;
 	Family() : IOService("interface") {}
 	void stop(IOService *) override { CHECK(glue); if (Glue *g = glue) { g->loop = loop; g->retain(); loop->queued.push_back([g] { g->stop(); g->release(); }); } }
-	void free() override { OSSafeReleaseNULL(glue); IOService::free(); }
+	void free() override                                             /* and it logs meanwhile */
+	{
+		CHECK(*counted > 0);
+		for (auto *p : CCPipe::all) if (!strcmp(p->cls, "log pipe")) p->written();
+		OSSafeReleaseNULL(glue); IOService::free();
+	}
 };
+static void OSDecrementAtomic(int *n) { --*n; }
 struct AnxStaInterface : Family {
 	typedef Family super;
 	enum { kNumTx = 4 };
-	AnxWiFiController *ctl = nullptr; void *txSub[kNumTx] = {}, *txComp = nullptr, *rxComp = nullptr;
+	AnxWiFiController *ctl = nullptr; Source *txSub[kNumTx] = {}, *txComp = nullptr, *rxComp = nullptr, *pool = nullptr; AnxWiFiBus *home = nullptr;
 	bool queuesOnLoop = false, baseStarted = true;
-	void stop(IOService *provider) override;
+	void stop(IOService *provider) override; void free() override;
 };
 typedef AnxStaInterface Iface;
 static OSObject *takeGlue(AnxStaInterface *i) { if (i->glue) i->glue->retain(); return i->glue; }
@@ -295,7 +305,7 @@ struct IO80211Controller : IOService {
 	{
 		for (auto *&p : own) { if (p->provider) p->detach(p->provider); OSSafeReleaseNULL(p); }
 		if (logger) logger->pipe->written();
-		agent = nullptr;
+		agent = nullptr; if (lateUser) lateAt = clockMs + 700;
 	}
 	void free() override                                             /* the family lets go of both only here */
 	{
@@ -339,9 +349,9 @@ static bool match(AnxWiFiBus *bus, bool lateFailure)
 	auto *c = new AnxWiFiController; c->attach(bus);
 	bool ok = c->start(bus);
 	if (ok) {                                                        /* the interface, as start() goes on */
-		auto *i = new AnxStaInterface; i->ctl = c; i->loop = c->wq; i->attach(c); c->iface = i;
+		auto *i = new AnxStaInterface; i->ctl = c; i->loop = c->wq; i->home = bus; bus->retain(); bus->ifaces++; counted = &bus->ifaces; i->attach(c); c->iface = i;
 		auto *p = new CCPipe(c, "interface pipe"); p->started = true; auto *s = new CCStream(p, "interface stream");
-		i->glue = new Glue(s); s->release(); p->release(); i->registerService();
+		i->glue = new Glue(s); s->release(); p->release(); i->registerService(); if (holdLate) { i->retain(); lateUser = i; }
 		c->ifaceAttached = c->ifaceInFamily = c->ifaceStarted = true;
 	}
 	if (ok && lateFailure) { c->teardown(bus); ok = false; }         /* start()'s own way out after the base start */
@@ -360,7 +370,9 @@ static void round(const char *name, int failed, bool base, bool late, int make, 
 	if (thenGood) CHECK(match(bus, false));
 	theLoop = bus->wq; theLoop->retain();
 	IOSleep(2000);                                                   /* quiet: the family's own pipes are stopped by IOKit, and a write to one just before is NOT covered */
+	uint64_t began = clockMs;
 	bus->terminate(); bus->release();                                /* unloaded, or the card pulled */
+	CHECK(clockMs - began < 5000);                                   /* 2.4 s, and what a late user of the interface takes */
 	IOSleep(2000); OSSafeReleaseNULL(theLoop);
 	if (left()) { CHECK(!"the kext could not be unloaded"); show(); live.clear(); }
 	pci->release();
@@ -386,6 +398,7 @@ int main()
 {
 	pulled("pulled while joined");
 	for (int i = 0; i < 5; i++) round("start, unload", 0, false, false, 0, true);
+	holdLate = true; round("unload, macOS lets go of the interface late", 0, false, false, 0, true); holdLate = false;
 	round("base start fails", 3, true, false, 0, false);
 	round("base start fails, then a good start", 1, true, false, 0, true);
 	round("hardware fails", 3, false, true, 0, false);

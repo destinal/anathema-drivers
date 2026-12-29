@@ -250,8 +250,24 @@ static void terminatePipes(IOService *owner)
 	it->release();
 }
 
+/*
+ * macOS frees the interface when its last user lets go, which can be after our stop() began, and the family logs then: the
+ * log pipe's notify timer starts anew and outlives a wait that began before (page fault in CoreCapture just after an
+ * unload, RTL8852CE that read all ones). So the wait below begins when the interface is gone.
+ */
+enum { kIfaceGoneMs = 5000 };
+
 void AnxWiFiController::stopCoreCapture()
 {
+	if (logStarted && bus->ifaces) {
+		uint32_t ms = 0;
+		for (; bus->ifaces && ms < kIfaceGoneMs; ms += 50)
+			anxSleepOpen(wq, 50);
+		if (bus->ifaces)
+			ALOG("macOS still holds the interface after %u ms", ms);
+		else
+			ALOG("macOS let go of the interface after %u ms", ms);
+	}
 	if (logStarted)                          /* its notify timer must not find it taken apart, see teardown() */
 		anxSleepOpen(wq, kPipeNotifyMs + 200);
 	if (dataStarted) {
