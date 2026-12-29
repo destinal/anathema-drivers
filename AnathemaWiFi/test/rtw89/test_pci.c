@@ -179,6 +179,8 @@ static void rekey_done(u32 w)
 }
 static void rekey_later(bool now) { if (rk.due && (now || rtw_os_now_ns() > rk.due)) { rk.due = 0; rekey_done(0); } }
 
+static struct { u32 cnt, quiet; } watch;	/* how many beacons may be missing before the firmware says so; 0: it isn't watching */
+
 static void card_command(const u8 *b, u32 len)
 {
 #ifdef LIKE_8852A			/* the same descriptor as a frame's: channel 12, bit 20 for a piece of the firmware file */
@@ -202,6 +204,10 @@ static void card_command(const u8 *b, u32 len)
 		if (!hung && get_unaligned_le32(b + 4) >> 14 & 1) {	/* "received", with the command's first word */
 			u32 c[3] = { 1, 12, get_unaligned_le32(b) };
 			card_rx(0, 10, 0, 0, c, 12);
+		}
+		if ((get_unaligned_le32(b) & 0xffff) == (1 | 9 << 2 | 0x1e << 8)) {	/* watch the beacons: bits 0 to 2, and the number in two pieces */
+			u32 w = get_unaligned_le32(b + 8);
+			watch.cnt = (w & 7) == 7 ? (w >> 5 & 7) << 4 | (w >> 8 & 15) : 0; watch.quiet = 0;
 		}
 		rekey_later(true);					/* one after the other */
 		rekey_command(get_unaligned_le32(b) & 0xffff);
@@ -978,6 +984,37 @@ static void test_ap_silent(void)
 	firmware_missed(me, RTW89_BCN_FLTR_BEACON_LOSS); OK(lost == 2);
 	printf("  an access point without power: the firmware's report passed on %u of 2 times\n", lost);
 }
+/* The same by the clock, for every chip: the access point is away for 1, 3 and 10 seconds. Where the firmware counts, the made-up card does
+ * it with the number it was given. The first two are nothing (a scan of macOS takes longer), the third has to be said */
+static u32 silent_for(u32 tenths)			/* when it was said, in tenths of a second; 0: not at all */
+{
+	u32 at = 0, me, was = lost;
+	rtw_os_lock(); me = S_MACID(dev); rtw_os_unlock();
+	for (u32 i = 1; i <= tenths; i++) {
+		rtw_os_lock(); rtw_os_delay_us(100000); rtw_os_unlock();
+		if (!OURS_TO_COUNT && watch.cnt && ++watch.quiet >= watch.cnt) { watch.cnt = 0; firmware_missed(me, RTW89_BCN_FLTR_BEACON_LOSS); }
+		if (i % 10 == 0) { all_heard(); rtw_sta_poll(); }
+		if (lost != was && !at) at = i;
+	}
+	return at;
+}
+static void test_lost_beacons(struct rtw_sta_bss *b)
+{
+	static const u8 key[16] = { 7, 7 };
+	u32 at[3];
+	OK(rtw_sta_start(NULL) == 0);
+	a_beacon();
+	OK(rtw_sta_join(b) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
+	OK(OURS_TO_COUNT || watch.cnt);
+	lost = 0;
+	for (int i = 0; i < 3; i++) {
+		seconds(2, true, false); watch.quiet = 0;
+		at[i] = silent_for((const u32[]){ 10, 30, 100 }[i]);
+	}
+	OK(!at[0]); OK(!at[1]); OK(at[2] >= 40 && at[2] <= 80); OK(lost == (OURS_TO_COUNT ? 2 : 1));	/* (ours says it every 5 seconds) */
+	printf("  beacons lost for 1, 3 and 10 s: said %u times, after %u.%u s\n", lost, at[2] / 10, at[2] % 10);
+	rtw_sta_stop(); rtw_os_bus_master(NULL, false);
+}
 
 /* a block ack session is asked for with frames on their way: not before they are out, else the access point drops them */
 static u32 requests(u32 from) { u32 k = 0; for (; from != nsent; from++) k += sent[from % 2048].d[0] == 0xd0 && sent[from % 2048].d[24] == 3 && !sent[from % 2048].d[25]; return k; }
@@ -1310,7 +1347,7 @@ int main(void)
 	}
 	test_download();
 	if (getenv("STAND_ONLY")) {			/* mutants_stand.sh */
-		memcpy(b.bssid, ap, 6); give_up_joined(&b, 0);
+		memcpy(b.bssid, ap, 6); test_lost_beacons(&b); give_up_joined(&b, 0);
 		printf("rtw89 stand: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 		exit(bad || faults);
 	}
@@ -1345,6 +1382,7 @@ int main(void)
 		rtw_sta_stop(); rtw_os_bus_master(NULL, false);		/* as rtw_xnu_run(false) */
 		hold = false;
 	}
+	test_lost_beacons(&b);
 	give_up_joined(&b, 0); give_up_joined(&b, 1); give_up_scanning();
 	/* the card vanishes in the middle of a transfer. What it had read as an index into a ring was all ones, far behind the ring's end */
 	OK(rtw_sta_start(NULL) == 0);

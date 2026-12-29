@@ -22,7 +22,7 @@ try() {         # FILE, WHAT, the text, what it becomes, [what has to notice it]
 	  elif grep -aqE "^FAIL (${5:-test_stand|silent})" "$r/$i/log"; then touch "$r/ok$i"; [ -z "${WHY:-}" ] || echo "$2: $(grep -a -m 1 ^FAIL "$r/$i/log")"
 	  else echo "NOT caught: $2 ($e)"; fi; } &
 }
-S=src/rtw89/rtw89_sta.c L=src/rtw89/rtw89_lnx.c H=src/rtw89/rtw89_watch.c
+S=src/rtw89/rtw89_sta.c L=src/rtw89/rtw89_lnx.c H=src/rtw89/rtw89_watch.c W=src/rtw89/linux/fw.c
 try $S 'nothing' 'static bool silent_twice(void)' 'static bool silent_twice(void)'
 try $L 'an answer that a stand cut off is lost' 'if (now - end < STOOD_NS)' 'if (true)'
 try $L 'every wait is made twice' 'if (now - end < STOOD_NS)' 'if (false)'
@@ -31,5 +31,13 @@ try $S 'a silent firmware is never given up' 'now - S.silent_at >= NSEC_PER_SEC 
 try $H 'the stand counts as how long this firmware takes' 'W.longest = min_t(u64, max(W.longest, rtw_os_now_ns() - W.since), SILENT_NS)' 'W.longest = max(W.longest, rtw_os_now_ns() - W.since)'
 # (its rings are shorter than those of the other two, and the memory kept for them is the same)
 [ $CARD != 8852B ] || try $L 'the memory kept for the rings does not fit this card' 'if (i == nspare && n > 4096)' 'if (false)' test_download
+# an access point away for 1, 3 and 10 seconds: who counts its beacons, and how far
+if [ $CARD = 8852A ]; then
+	try $S 'the link ends after two seconds without beacons' '#define QUIET 5' '#define QUIET 2' test_lost_beacons
+	try $S 'nobody counts the beacons' '++S.ap.quiet >= (fw ? QUIET_FW : QUIET)' '++S.ap.quiet >= QUIET_FW' test_lost_beacons
+else
+	try $W 'the firmware is told to wait for 15 beacons only' 'cnt = min(RTW89_BCN_LOSS_CNT, max_cnt)' 'cnt = 15' test_lost_beacons
+	try $W 'the firmware is not told to watch the beacons' 'le32_encode_bits(connect, RTW89_H2C_BCNFLTR_W0_MON_EN)' '0' test_lost_beacons
+fi
 wait; ok=$(ls "$r" | grep -c '^ok')
 echo "rtw89 mutants_stand, RTL${CARD}E: $((ok - 1)) of $((n - 1)) caught"; [ "$ok" = "$n" ]
