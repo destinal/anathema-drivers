@@ -24,6 +24,35 @@ static inline unsigned anFunctions(unsigned answer, const char *id) {
     return low && answer > 3 ? answer << 1 | 1 : answer;
 }
 
+// What the firmware wants to hear around the halt, in this order. Each identifier has numbers of its own for it; a function
+// is called only where the answer to function 0 names it. Microsoft's extra steps (7, 9, 8) stand inside the vendor's.
+// Its "screen on" may be missing while the vendor's is there (an HP of 2024): then the vendor's is the one, or whatever
+// "screen off" and "entry" set stays set.
+struct AnCall { bool microsoft; uint8_t function; };
+static inline size_t anFirmwareCalls(bool down, bool amd, unsigned vendor, unsigned microsoft, AnCall *out) {      // at most 6
+    size_t n = 0;
+    auto call = [&](bool ms, unsigned f) {
+        if (!((ms ? microsoft : vendor) >> f & 1)) return false;
+        out[n++] = { ms, (uint8_t)f };
+        return true;
+    };
+    if (down) {
+        call(false, amd ? 4 : 3);           // screen off
+        call(true, 3);
+        if (amd) call(false, 2);            // entry
+        call(true, 7);
+        call(true, 5);
+        if (!amd) call(false, 5);
+    } else {
+        call(false, amd ? 3 : 6);           // exit
+        call(true, 6);
+        call(true, 9);
+        call(true, 8);
+        if (!call(true, 4)) call(false, amd ? 5 : 4);       // screen on
+    }
+    return n;
+}
+
 template <class O> size_t anNeeds(const O &answer, bool amd, AnNeed *out, size_t max) {
     if (answer.Type != ACPI_TYPE_PACKAGE) return 0;
     const O *list = &answer;

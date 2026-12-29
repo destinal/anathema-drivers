@@ -55,6 +55,7 @@ int      anacpiHottest(void);
 int      anacpiBatteryLeft(void);
 void     anacpiFindNeeds(void);        // lps0.cpp
 void     anacpiSayNeeds(void);
+void     anacpiTellFirmware(bool down);
 const char *anacpiLidName(void);       // "" without one
 bool     anacpiControllerEvent(void);
 void     anacpiFindController(void);

@@ -12,7 +12,7 @@ open(sys.argv[4], "w").write(s.replace(sys.argv[1], sys.argv[2]))
 P
     n=$((n + 1)); if try; then left=$((left + 1)); echo "NOT CAUGHT: $old -> $new"; fi
 done <<'M'
-arg && !hasS3|arg
+arg && (!hasS3 || arg == 3)|arg
 && !reduced && ports|&& ports
 && ports &&|&&
 arg >= 2|arg >= 1

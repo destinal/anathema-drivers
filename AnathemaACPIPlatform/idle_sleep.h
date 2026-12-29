@@ -3,9 +3,10 @@
 #include <stdint.h>
 
 /* Boot-arg anacpi_s0: 0 off (the default), 1 on for a PC whose firmware says it idles well (FADT, "low power S0 idle
- * capable"), 2 on for any without S3. Where there is an S3 this never has a say. */
+ * capable"), 2 on for any without S3. Where there is an S3 neither has a say; 3 is for a PC whose
+ * S3 does not work (one that wakes by itself at once): it sleeps this way in spite of it. */
 static inline bool anIdleSleeps(uint32_t arg, bool hasS3, bool reduced, bool ports, bool lowPowerIdle) {
-    return arg && !hasS3 && !reduced && ports && (lowPowerIdle || arg >= 2);
+    return arg && (!hasS3 || arg == 3) && !reduced && ports && (lowPowerIdle || arg >= 2);
 }
 
 enum AnIdleEnd {

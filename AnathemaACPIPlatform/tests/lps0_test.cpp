@@ -47,6 +47,17 @@ int main() {
     // the shifted answers of three AMD parts
     for (const char *id : { "AMD0004", "AMD0005", "AMDI0005" }) { CHECK(anFunctions(0x1f, id) == 0x3f); CHECK(anFunctions(4, id) == 9); CHECK(anFunctions(3, id) == 3); CHECK(anFunctions(0, id) == 0); }
     for (const char *id : { "AMDI0006", "PNP0D80", "", (const char *)nullptr }) { CHECK(anFunctions(0x1f, id) == 0x1f); CHECK(anFunctions(3, id) == 3); }
+    // the calls: an HP of 2024 (Microsoft's identifier with 7 and 8 only), Intel alone, all of Microsoft's, AMD, nothing
+    auto calls = [](bool down, bool amd, unsigned v, unsigned m) {
+        AnCall c[6]; std::string s; size_t n = anFirmwareCalls(down, amd, v, m, c);
+        for (size_t i = 0; i < n; i++) s += (c[i].microsoft ? "m" : "v") + std::to_string(c[i].function) + " ";
+        return s;
+    };
+    CHECK(calls(true, false, 0x7f, 0x181) == "v3 m7 v5 "); CHECK(calls(false, false, 0x7f, 0x181) == "v6 m8 v4 ");
+    CHECK(calls(true, false, 0x7f, 0) == "v3 v5 "); CHECK(calls(false, false, 0x7f, 0) == "v6 v4 ");
+    CHECK(calls(true, false, 0x7f, 0x3f9) == "v3 m3 m7 m5 v5 "); CHECK(calls(false, false, 0x7f, 0x3f9) == "v6 m6 m9 m8 m4 ");
+    CHECK(calls(true, true, 0x3f, 0x1f9) == "v4 m3 v2 m7 m5 "); CHECK(calls(false, true, 0x3f, 0) == "v3 v5 ");
+    CHECK(calls(true, false, 0, 0) == ""); CHECK(calls(false, false, 1, 1) == "");
     printf("low-power list: %d checks, %d bad\n", checks, bad);
     return bad != 0;
 }

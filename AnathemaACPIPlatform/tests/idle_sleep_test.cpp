@@ -27,7 +27,7 @@ static bool keys(std::initializer_list<int> bytes, int status = 1) {
 int main() {
     // S3 has the last word, always; nothing without the boot-arg
     for (uint32_t arg : {0u, 1u, 2u, 9u}) for (int reduced = 0; reduced < 2; reduced++) for (int ports = 0; ports < 2; ports++) for (int low = 0; low < 2; low++) {
-        CHECK(!anIdleSleeps(arg, true, reduced, ports, low));
+        CHECK(anIdleSleeps(arg, true, reduced, ports, low) == (arg == 3 && !reduced && ports));
         CHECK(anIdleSleeps(arg, false, reduced, ports, low) == (arg != 0 && !reduced && ports && (low || arg >= 2)));
     }
 

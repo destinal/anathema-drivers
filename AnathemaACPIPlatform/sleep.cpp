@@ -32,6 +32,7 @@ struct WakeDevice {
 enum { kMaxWakeDevices = 48 };
 static WakeDevice gWake[kMaxWakeDevices];
 static unsigned gWakeCount;
+static uint32_t gTellFirmware;  // boot-arg anacpi_dsm
 static bool gIdleSleep;         // this PC has no S3 and is to sleep all the same
 
 const char *anacpiWakeEvent(void) {
@@ -266,6 +267,7 @@ void AnathemaPlatform::startSleep(void) {
     if (gIdleSleep && (gCanSleep = anacpiIdleReady(this))) {
         anacpiFindLid();
         anacpiFindNeeds();
+        PE_parse_boot_argn("anacpi_dsm", &gTellFirmware, sizeof(gTellFirmware));
         // The defaults are the owner's to decide. Without a gauge to trust (anbat_empty=0) the battery is not watched.
         uint32_t hot = 70, low = 10, may = 1;
         PE_parse_boot_argn("anacpi_s0_hot", &hot, sizeof(hot));
@@ -274,7 +276,7 @@ void AnathemaPlatform::startSleep(void) {
         gStopCall = thread_call_allocate(stopLook, NULL);
         gWatch.hot = gStopCall ? (int)hot : 0; gWatch.low = gStopCall && may ? (int)low : 0;
         IOLog("AnathemaACPI: asleep with the lid closed it shuts down from %d C on, and with %d %% of battery left (0: never); now %d C\n", gWatch.hot, gWatch.low, anacpiHottest());
-        IOLog("AnathemaACPI: no S3 on this machine, sleep keeps it on with everything halted\n");
+        IOLog("AnathemaACPI: no S3 is used on this machine, sleep keeps it on with everything halted\n");
     }
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
     gStayAwake = thread_call_allocate(stayAwake, NULL);
@@ -387,7 +389,7 @@ void AnathemaPlatform::idleMachine(void) {
             stop = gWatch.step(asleep, closed, celsius, left);
             kprintf("AnathemaACPI: asleep for %llu s, %d C, battery %d %%, lid %s\n", asleep, celsius, left, closed ? "closed" : "open");
         }
-        else if (!looks) anacpiSayNeeds();
+        else if (!looks) { anacpiSayNeeds(); if (gTellFirmware) anacpiTellFirmware(true); }
         ml_set_interrupts_enabled(FALSE);
         if (!looks && !lid) lid = closed || gClosedAtStart;
         verdict = anIdleVerdict(end, *device && !strcmp(device, anacpiLidName()), lid, closed, button);
@@ -397,6 +399,11 @@ void AnathemaPlatform::idleMachine(void) {
         lid = closed;
         end = anacpiIdle(&device);
         gClock.halted(anacpiIdleLost(), 0);
+    }
+    if (gTellFirmware) {        // every way out comes by here. Its AML may sleep; the pins are still closed.
+        ml_set_interrupts_enabled(TRUE);
+        anacpiTellFirmware(false);
+        ml_set_interrupts_enabled(FALSE);
     }
     anacpiButtonsWake(false);
     unsigned pm1 = anacpiIdleEnd(this);
