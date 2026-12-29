@@ -216,6 +216,10 @@ three times). The model does all three on request.
 **Trying it on a real card.** `tools/m27/kext/wifi-report.sh` (macOS, `sudo sh`) writes what a tester can send: chip, firmware, number of
 networks, joins, rate and errors, never a name, an address or a password. It works for every card these drivers support.
 
+**When the Wi-Fi drops or does not join.** `tools/m27/kext/wifi-joins.sh` (macOS, `sudo sh`, started before it goes wrong) writes each join and
+each end of one: who ended it and with which reason, status and reason codes of the access point, channel, signal, how many access points have
+the same name, seconds until traffic, and what macOS says about it at the same time. Only fixed sentences and numbers (`test/test_joins.sh`).
+
 Limits, besides those above for all cards:
 
 - 2.4 and 5 GHz, 20 MHz, no 6 GHz.

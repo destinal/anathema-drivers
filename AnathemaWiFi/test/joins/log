@@ -1,0 +1,33 @@
+2026-12-28 23:59:10.000 Df airportd[216:d7a] [com.apple.WiFiManager:] [corewifi] AUTO-JOIN: Auto-join COMPLETED (uuid=EEB80, duration=94ms, result=0, error=((null)), wasCancelled=0)
+2026-12-28 23:59:10.000 Df airportd[216:d7a] [com.apple.WiFiManager:] [corewifi] AUTO-JOIN: Found matching network (PLANTED-home - ssid=PLANTED-home (930627591), bssid=c0:ff:ee:12:34:a7, security=wpa2-personal
+2026-12-28 23:59:10.010 Df airportd[216:d7a] [com.apple.WiFiManager:] Assoc: <airport[216]> Will associate to [ssid=PLANTED-home, bssid=c0:ff:ee:12:34:a7, channel=(channel=36, width=80), ibss=no, cc=(null), rssi=-61, rsn=(mcast=aes_ccm
+2026-12-28 23:59:10.020 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: WCL_ASSOCIATE name 12 bytes, ch 36 auth_upper 0x8 rsn_ie 22 bytes, access point ..:a7 of 3
+2026-12-28 23:59:10.021 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 1: channel 36, -61 dBm; macOS offers 3 access points, 2 known with this name: channel 36 -61 dBm, channel 6 -48 dBm
+2026-12-28 23:59:10.021 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 1: our list holds 37 of 128 networks, 0 thrown out since the start; this one had fallen out of it
+2026-12-28 23:59:10.021 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 1: our list holds 37 of 128 networks, 0 thrown out since the start; this one is in it PLANTED-home
+2026-12-28 23:59:10.022 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: joining a network on channel 36 (WPA2-PSK)
+2026-12-28 23:59:10.100 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: association refused (status 17)
+2026-12-28 23:59:10.200 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: associated, AID 3
+2026-12-28 23:59:10.300 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: deauthenticated, reason 7
+2026-12-28 23:59:10.432 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: WCL_LEAVE_NETWORK (phase 2), macOS's reason 8
+2026-12-28 23:59:10.433 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 1: ended by macOS, which calls the join off, reason 8, 412 ms after it began: associated, no keys yet
+2026-12-28 23:59:10.500 Df airportd[216:d7a] [com.apple.WiFiManager:] Info: <airport[216]> <en1> Failed to associate to Wi-Fi network PLANTED-home, returned error code -3900, retrying
+2026-12-28 23:59:10.600 Df airportd[216:d7a] [com.apple.WiFiManager:] Info: <airport[216]> [DISASSOC] Disassociate succeeded (intf=en1, reason=1, info={
+2026-12-28 23:59:11.000 Df airportd[216:d7a] [com.apple.WiFiManager:] [corewifi] AUTO-JOIN: Join candidate 'PLANTED-home' is not allowed (error=(1 'Already failed to auto-join known network profile'), reason=RecentlyFailedToJoin, network
+2026-12-28 23:59:11.100 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: scan: 5 networks, 2 of them on 5 GHz, strongest -48 dBm
+2026-12-28 23:59:11.200 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: scan: 6 networks, 2 of them on 5 GHz, strongest -48 dBm
+2026-12-28 23:59:11.300 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: scan: 7 networks, 2 of them on 5 GHz, strongest -48 dBm
+2026-12-28 23:59:12.000 Df airportd[216:d7a] [com.apple.WiFiManager:] Info: <airport[216]> ASSOC request received from pid 740 (System Settings) for WiFi network PLANTED-home, security 128
+2026-12-28 23:59:12.100 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: WCL_ASSOCIATE name 12 bytes, ch 36 auth_upper 0x8 rsn_ie 22 bytes
+2026-12-28 23:59:12.101 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 2: channel 36, -62 dBm; macOS offers 1 access points, 1 known with this name: channel 36 -62 dBm
+2026-12-28 23:59:12.900 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 2: associated after 800 ms
+2026-12-28 23:59:13.100 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 2: link up after 1000 ms
+2026-12-28 23:59:13.912 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 2: first traffic 812 ms after the link came up
+2026-12-28 23:59:13.912 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: after 30 s: channel 36, 80 MHz wide, -61 dBm, sending at 433.3 Mbit/s; since its start 12 frames sent, 0 of them without an answer; 9 received, 0 dropped, 0 replayed; 310 beacons
+2026-12-28 23:59:14.000 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: SET_MAC_ADDRESS c0:ff:ee:12:34:a7
+2026-12-28 23:59:14.001 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: joining "PLANTED-home" (c0:ff:ee:12:34:a7) on channel 36
+2026-12-28 23:59:14.002 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: deauthenticated, reason 7 PLANTED-home
+2026-12-28 23:59:14.003 Df kernel[0:2ab] (AnxWiFi80211) AnathemaWiFi: serial C02XX1234567
+2026-12-28 23:59:14.004 Df airportd[216:d7a] [com.apple.WiFiManager:] [corewifi] AUTO-JOIN: Something new (930627591) PLANTED kernel[0:1] AnxWiFi80211: joined (open)
+2026-12-28 00:00:47.113 Df kernel[0:2ab] (AnxWiFi80211) AnxWiFi80211: join 2: ended by the card, reason 4, 95012 ms after it began: link was up for 94000 ms, with traffic, -83 dBm
+2026-12-28 23:59:59.100 Df airportd[216:d7a] [com.apple.WiFiManager:] [corewifi] Received link change event - linkDown (1), debounce (0)
