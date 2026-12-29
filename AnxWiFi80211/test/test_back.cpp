@@ -7,12 +7,14 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <string>
 #include <vector>
 #include "apple80211_types.h"
 #include "wifi_backend.h"
 #include "join_key.h"
 #include "anx_scan_plan.h"
 #include "anx_back_to_strong.h"
+#include "anx_join_trace.h"
 #include "fatal.inc"
 using namespace anxwifi;
 
@@ -82,6 +84,8 @@ struct AnxWiFiController {
 	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0, curChannel = 0, lastChannel = 6;
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
 	AnxScanPlan scanPlan{}; WiFiScanRequest scanReq{}; AnxBackToStrong back;
+	AnxJoinTrace trace; std::vector<std::string> said; void say(const char *line) { if (line) { said.push_back(line); ALOG("%s", line); } }
+	struct Bss { bool valid; WiFiScanResult r; } bss[1] = {}; static const int kMaxBss = 1;
 	void stopScan(); void onScanDone(int); void backLook(); void backMove(); void postJoinFailure(uint16_t, int); void onLink(uint32_t, int);
 	void lqmStart(); void lqmTick(IOTimerEventSource *);
 	IOReturn reqScan(const uint8_t *); IOReturn reqScanAbort(); IOReturn reqAssociate(const uint8_t *); IOReturn reqLeave(const uint8_t *, bool);
@@ -201,6 +205,9 @@ int main()
 	const uint64_t min = 60000, hour = 60 * min;
 	{ Flat f("-80 and -40", -40, -80); f.onB(); run(20000); CHECK(f.m.in == A); CHECK(f.m.lost == 1); CHECK(f.m.reason == 4); CHECK(f.m.gap < 6000);
 	  run(8 * hour); CHECK(f.m.in == A); CHECK(f.m.lost == 1); CHECK(f.m.refused == 0); CHECK(f.c.card.scans < 8); }
+	{ Flat f("every join is told, and who ended it", -40, -80); auto told = [&](const char *w) { int n = 0; for (auto &l : f.c.said) n += l.find(w) != std::string::npos; return n; };
+	  f.c.back.off = true; f.onB(); run(min); CHECK(told("macOS offers") == f.m.joins); CHECK(told("link up after") == 1); CHECK(told("ended by") == f.m.joins - 1);
+	  static uint8_t d[64]; d[kLN_IEEEReason] = 8; f.m.autoJoin = false; f.c.reqLeave(d, false); run(1000); CHECK(told("ended by macOS, reason 8") == 1); CHECK(told("ended by") == f.m.joins); CHECK(told("-80 dBm") >= 1); }
 	{ Flat f("switched off", -40, -80); f.c.back.off = true; f.onB(); int n = f.c.card.scans; run(hour); CHECK(f.m.in == B); CHECK(f.c.card.scans == n); }
 	{ Flat f("-73: good enough", -40, -73); f.onB(); int n = f.c.card.scans; run(2 * hour); CHECK(f.m.in == B); CHECK(f.c.card.scans == n); }
 	for (uint32_t t = 0; t <= 45000; t += 2500) {

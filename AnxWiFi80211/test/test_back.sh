@@ -54,6 +54,9 @@ a waiting scan waits for ever for a lost look|S|s/\t\tif \(scanActive && scanWai
 a lost look blocks all others|S|s/if \(iface && looking && uptimeMs\(\)/if (false && uptimeMs()/
 a join gives up at a look not yet begun|S|s/i < 20 && r == kWiFiErrBusy/i < 0 \&\& r == kWiFiErrBusy/
 a loss leaves the look running|S|s/\t\tif \(looking\)\n\t\t\tbe->abortScan\(\);[^\n]*\n//
+a leave of macOS is not told|S|s/\tsay\(trace.ends\(abort[^\n]*\n//
+a lost link is not told|S|s/\t\tsay\(trace.ends\("the card"[^\n]*\n//
+the strength is that of the join|S|s/\ttrace.rssi = rssi;\n//
 the scans of macOS never count|S|s/if \(back.ended\(false, uptimeMs\(\)\)\)/if (false)/
 M
 	[ $bad = 0 ] && echo "back: $n of $n mutants caught"; exit $bad

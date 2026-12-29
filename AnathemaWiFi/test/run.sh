@@ -41,6 +41,8 @@ clang++ -std=gnu++17 $CF -Iinclude ../AnxWiFi80211/test/test_join_key.cpp -o "$t
 "$t/test_join_key"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_scan_plan.cpp -o "$t/test_scan_plan"
 clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon"
+clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_join_trace.cpp -o "$t/test_join_trace"
+"$t/test_join_trace"
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_unload.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined

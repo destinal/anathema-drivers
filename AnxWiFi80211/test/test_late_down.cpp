@@ -6,6 +6,7 @@
 #include <vector>
 #include "../../AnathemaWiFi/include/wifi_backend.h"
 #include "../include/apple80211_types.h"
+#include "../include/anx_join_trace.h"
 
 static int bad;
 #define CHECK(c) do { if (!(c)) { printf("late down: line %d: %s\n", __LINE__, #c); bad++; } } while (0)
@@ -23,7 +24,7 @@ struct Interface { std::vector<int> got; void post(int e, const void *, size_t) 
 struct Timer { bool on = false; void setTimeoutMS(unsigned) { on = true; } void cancelTimeout() { on = false; } };
 struct Back { bool wpa3; void gone() {} template<class... A> void joined(A...) {} };
 struct AnxWiFiController {
-	Backend card, *be = &card; Interface i, *iface = &i; Timer t, *joinTimer = &t; Back back;
+	Backend card, *be = &card; Interface i, *iface = &i; Timer t, *joinTimer = &t; Back back; AnxJoinTrace trace; void say(const char *) {}
 	int phase = kIdle; uint8_t curChannel = 0, lastChannel = 0, joinBssid[6] = { 2 }, joinName[32] = {}; uint32_t joinNameLen = 0;
 	bool moving = false, looking = false, joinSecured = false, joinSAE = false, sent211 = false, leaving = false, testJoined = false, oldLink = false;
 	uint32_t backendLink = 0; thread_call_t testCall = nullptr;

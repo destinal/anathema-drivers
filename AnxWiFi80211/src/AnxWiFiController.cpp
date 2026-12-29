@@ -702,7 +702,11 @@ IOReturn AnxWiFiController::drainGated()
 		case kEvqScanResult: onScanResult(s->sr, s->data, s->len); break;
 		case kEvqScanDone: onScanDone(s->a); break;
 		case kEvqLink: onLink(s->b, s->a); break;
-		case kEvqRx: if (iface) iface->deliverRx(s->data, s->len); break;
+		case kEvqRx:
+			if (trace.isTraffic(s->data, s->len))
+				say(trace.firstTraffic(uptimeMs()));
+			if (iface) iface->deliverRx(s->data, s->len);
+			break;
 		case kEvqBeacon: if (phase != kIdle) beacon.heard(s->data, s->len, joinBssid); break;
 		case kEvqFatal: looking = false; back.left(); ALOG("backend fatal error %d", s->a); onLink(kLinkDown, s->a); restartLater(s->a != kWiFiErrSlept); break;
 		case kEvqBlocked:
@@ -738,6 +742,12 @@ AnxWiFiController::Bss *AnxWiFiController::findBss(const uint8_t *bssid)
 		if (bss[i].valid && !memcmp(bss[i].r.bssid, bssid, 6))
 			return &bss[i];
 	return nullptr;
+}
+
+void AnxWiFiController::say(const char *line)
+{
+	if (line)
+		ALOG("%s", line);
 }
 
 static void fillBeaconMeta(BeaconMetaData *m, const WiFiScanResult &r, size_t iesLen)
@@ -897,6 +907,8 @@ void AnxWiFiController::onLink(uint32_t state, int reason)
 {
 	ALOG("backend link state %u reason %d (phase %d)", state, reason, phase);
 	const bool old = oldLink;
+	if (state == kLinkKeying || state == kLinkUp)
+		say(trace.up(state == kLinkUp, uptimeMs()));
 	backendLink = state;
 	oldLink = false;
 	if (!iface)
@@ -906,6 +918,7 @@ void AnxWiFiController::onLink(uint32_t state, int reason)
 		return;
 	}
 	if (state == kLinkDown) {
+		say(trace.ends("the card", reason, uptimeMs()));
 		if (moving && phase == kConnected)
 			reason = 4;     /* 802.11: inactivity, what the card reports for lost beacons */
 		moving = false;
@@ -1011,6 +1024,7 @@ IOReturn AnxWiFiController::joinTimeoutGated()
 {
 	if (phase == kJoining || phase == kAssociated) {
 		ALOG("join timed out");
+		say(trace.ends("the front end's time limit", -1, uptimeMs()));
 		leaving = true;
 		be->disconnect(15);
 		postJoinFailure(1, 4);
@@ -1082,6 +1096,7 @@ void AnxWiFiController::lqmTick(IOTimerEventSource *)
 	e[kLQM_CountersNew] = 1;
 	iface->post(kEvLinkQuality, e, kLQM_Size);
 	lqmCount++;
+	trace.rssi = rssi;
 	if (back.tick(rssi, uptimeMs()) && !looking && !scanActive && !moving && be->isPoweredOn())
 		backLook();
 	ALOG("LQM 39 #%u: rssi %d bcn %u rx %u tx %u txfail %u rxdrop %u", lqmCount, rssi, bcn, rx, tx, txFail, rxDrop);
@@ -1525,6 +1540,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 		be->abortScan();
 	back.cut();
 	leaving = false;
+	say(trace.begins(bss, kMaxBss, p, ncand, uptimeMs()));
 	int r = be->join(p);
 	for (int i = 0; i < 20 && r == kWiFiErrBusy && looking; i++) {  /* the card has not even begun our look yet */
 		IOSleep(5);
@@ -1534,6 +1550,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	anxWipe(p.pmk, sizeof p.pmk);
 	if (r) {
 		ALOG("backend join refused (%d)", r);
+		say(trace.ends("the driver", r, uptimeMs()));
 		return r == kWiFiErrBusy ? kAnxBusy : kAnxError;
 	}
 	memcpy(joinBssid, p.bssid, 6);
@@ -1554,6 +1571,7 @@ IOReturn AnxWiFiController::reqLeave(const uint8_t *d, bool abort)
 		ALOG("test hook: keeping the link despite WCL_LEAVE_NETWORK");
 		return kIOReturnSuccess;
 	}
+	say(trace.ends(abort ? "macOS, which calls the join off" : "macOS", d && !abort ? *(const uint16_t *)(d + kLN_IEEEReason) : -1, uptimeMs()));
 	if (phase == kConnected)
 		back.left();
 	if (phase != kIdle) {
