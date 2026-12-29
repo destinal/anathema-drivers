@@ -10,9 +10,10 @@ import sys
 s = open(sys.argv[3]).read(); assert s.count(sys.argv[1]) == 1, "not once: " + sys.argv[1]
 open(sys.argv[4], "w").write(s.replace(sys.argv[1], sys.argv[2]))
 P
+    ${CXX:-clang++} -std=c++17 -w -fsyntax-only "$D/tests/idle_sleep_test.cpp" 2>/dev/null || { echo "does not compile, so it proves nothing: $old -> $new"; left=$((left + 1)); }
     n=$((n + 1)); if try; then left=$((left + 1)); echo "NOT CAUGHT: $old -> $new"; fi
 done <<'M'
-arg && (!hasS3 || arg == 3)|arg
+arg && (!hasS3 \|\| arg == 3)|arg
 && !reduced && ports|&& ports
 && ports &&|&&
 arg >= 2|arg >= 1
