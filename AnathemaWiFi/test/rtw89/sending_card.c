@@ -11,7 +11,7 @@
 void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h);	/* rtw89_watch.c */
 #define ROOM 512
 static struct { struct sk_buff *s; bool enc; } has[2 * ROOM]; static unsigned from, to;
-struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;	/* EARLY: new keys before the old one was told gone */
+struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans, open; } card_seen;	/* EARLY: new keys before the old one was told gone */
 int card_lose, card_dumb;	/* LOSE: one report in so many gets lost, -1: the last before the card has nothing left. DUMB: it always says it has some */
 int card_stuck, card_has_key, card_slow;		/* SLOW: so many rounds of card_time() until a change of keys is done and told */
 static struct { int left; bool key, gone; u8 number; } change;
@@ -80,6 +80,7 @@ static void out(unsigned n, bool sent)
 		if (sent && ieee80211_is_data(h->frame_control)) {
 			if (s->len > at + 8 && s->data[at + 6] == 0x88 && s->data[at + 7] == 0x8e) {
 				card_seen.eapol++;
+				card_seen.open += !enc && !(h->frame_control & IEEE80211_FCTL_PROTECTED);	/* readable without the key */
 			} else {
 				card_seen.data++;
 				card_seen.clear += !enc || !(h->frame_control & IEEE80211_FCTL_PROTECTED);
@@ -160,3 +161,36 @@ int card_associate(uint8_t bssid[6])
 		return r;
 	return rtw_sta_associated(0xc005, ies80, sizeof ies80);
 }
+
+/* A data frame from the air, body as it is (with SEALED behind the CCMP header the card leaves on it, packet number PN); what it brings
+ * goes to card_data */
+void (*card_data)(const u8 *eth, unsigned len);
+static void ev_told(void *c, const u8 eth[14], const u8 *p, size_t n)
+{
+	u8 b[2048];
+	memcpy(b, eth, 14); memcpy(b + 14, p, n);
+	card_data(b, (unsigned)(14 + n));
+}
+void card_hears(const u8 *to, const u8 *from_, const u8 *net, unsigned qos, bool sealed, unsigned pn, const u8 *body, unsigned n)
+{
+	static u16 sn = 100;
+	u8 b[600] = { (u8)qos, (u8)(qos >> 8) };
+	unsigned at = 2;
+	if (sealed) {
+		b[at] = (u8)pn; b[at + 1] = (u8)(pn >> 8); b[at + 3] = 0x20;
+		at += 8;
+	}
+	memcpy(b + at, body, n);
+	at += n + (sealed ? 8 : 0);					/* (and its MIC) */
+	S.ev.data = ev_told;
+	rx(air(sealed ? 0x4288 : 0x0288, to, from_, net, sn++, b, at, sealed ? RX_FLAG_DECRYPTED : 0, 5180));
+}
+/* the pairwise key: which one it is, and how far its packet numbers are, ours and the access point's */
+void card_numbers(const void **key, unsigned long long *ours, unsigned long long *its, bool set)
+{
+	rtw_os_lock();
+	if (set) { atomic64_set(&S.ptk->tx_pn, 1000); S.rx_ptk.last[0] = *its; }
+	*key = S.ptk; *ours = (unsigned long long)READ_ONCE(S.ptk->tx_pn.v); *its = S.rx_ptk.last[0];
+	rtw_os_unlock();
+}
+void card_hold(bool on) { rtw_os_lock(); S.hold = on; if (!on) send_held(); rtw_os_unlock(); }

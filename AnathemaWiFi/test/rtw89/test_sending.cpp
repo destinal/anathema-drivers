@@ -29,12 +29,15 @@ enum { DEVICE = 0xc852 };
 #endif
 
 extern "C" {
-extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;
+extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans, open; } card_seen;
 extern unsigned card_asked, card_answers;
 extern void (*card_on_mgmt)(void), card_pull(bool out), (*card_answer)(const uint8_t *f, unsigned len);
 extern int card_lose, card_dumb, card_stuck, card_has_key, card_slow;
 uint64_t rtw_os_now_ns(void); void host_settle(void); extern void (*host_on_worker_sleep)(void); int card_begin(void); int card_associate(uint8_t bssid[6]); void card_time(unsigned); unsigned card_keeps(void); unsigned card_unreported(void); void card_anew(void);
 void card_second(void); unsigned card_limit(unsigned set); bool card_given_up(void); extern uint64_t (*host_clock)(void); void card_on_sleep(void (*)(void)); void card_commands(unsigned);
+extern void (*card_data)(const uint8_t *eth, unsigned len); void card_hold(bool);
+void card_hears(const uint8_t *to, const uint8_t *from, const uint8_t *net, unsigned qos, bool sealed, unsigned pn, const uint8_t *body, unsigned n);
+void card_numbers(const void **key, unsigned long long *ours, unsigned long long *its, bool set);
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
@@ -218,6 +221,71 @@ static void leavesInHandshake()
 	printf("left after message 1: over after %llu ms, the next join began after %llu ms\n", (unsigned long long)t / 1000000, (unsigned long long)next / 1000000);
 }
 
+/* Our message 4 got lost: the access point has not put the key in and repeats message 3 in clear. That is answered, in clear as the first time,
+ * with the keys and their packet numbers as they were. Nothing else in clear gets through, and this neither once the access point has used the key */
+static unsigned dataSeen;
+static void message4Lost()
+{
+	static const uint8_t me[6] = { 0, 0xe0, 0x4c, 0x12, 0x34, 0x56 }, other[6] = { 2, 9, 9, 9, 9, 9 }, all[6] = { 255, 255, 255, 255, 255, 255 };
+	uint8_t ap[6], m3[8 + 99 + 40] = { 0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 2, 3, 0, 135, 2, 0x13, 0xca, 0, 16 }, x[sizeof m3];
+	const void *k0, *k; unsigned long long ours, its = 77, o, i;
+	unsigned seen = 0;
+	joined(false);
+	WiFiKey first = {}; first.pairwise = 1; first.cipher = kCipherCCMP; first.keyLen = 16; first.key[0] = 0x31;
+	T(b->setKey(first) == kWiFiOK && b->linkState == kLinkUp, "first key");
+	load = false; while (card_keeps()) IOSleep(1);
+	memcpy(ap, b->cur->r.bssid, 6);
+	card_numbers(&k0, &ours, &its, true);
+	card_data = [](const uint8_t *eth, unsigned n) { dataSeen++; b->handleData(eth, n); };
+	wpaSays = ANX_WPA_EV_SEND | ANX_WPA_EV_DONE;
+	auto came = [&] { bool e = dataSeen != seen; seen = dataSeen; if (b->events & EV_EAPOL) { b->events = 0; b->rekey(); } return e; };
+	auto sent = [&](unsigned long n, unsigned long open, const char *what) {
+		for (int j = 0; j < 50 && card_keeps(); j++) IOSleep(1);
+		T(card_seen.eapol == n && card_seen.open == open, "%s: %lu answers, %lu of them in clear", what, card_seen.eapol, card_seen.open);
+		card_seen.eapol = card_seen.open = 0;
+	};
+	memset(&card_seen, 0, sizeof card_seen);
+	for (int j = 0; j < 3; j++) {
+		card_hears(me, ap, ap, 7, false, 0, m3, sizeof m3);
+		T(came(), "message 3, repeated in clear (%d), is dropped", j + 1);
+		sent(1, 1, "message 3 repeated in clear");
+	}
+	card_hold(true);                                        /* the answer waits for the end of a scan */
+	card_hears(me, ap, ap, 7, false, 0, m3, sizeof m3); came();
+	card_hold(false); sent(1, 1, "the answer behind a scan");
+	T(b->setKey(first) == kWiFiOK, "the key once more");    /* macOS's own handshake puts it in again */
+	card_numbers(&k, &o, &i, false);
+	T(k == k0 && o == ours && i == 77, "the key was put in again: packet numbers %llu (was %llu), %llu (was 77)", o, ours, i);
+	auto refused = [&](const char *what, const uint8_t *to, const uint8_t *from, const uint8_t *net, unsigned qos, const uint8_t *body, unsigned n) {
+		card_hears(to, from, net, qos, false, 0, body, n);
+		T(!came(), "in clear, and let through: %s", what);
+		sent(0, 0, what);
+	};
+	refused("a key message from another sender", me, other, ap, 7, m3, sizeof m3);
+	refused("one from another network", me, ap, other, 7, m3, sizeof m3);
+	refused("one to all", all, ap, ap, 7, m3, sizeof m3);
+	refused("one in an A-MSDU", me, ap, ap, 0x87, m3, sizeof m3);
+	refused("a short one", me, ap, ap, 7, m3, 8 + 98);
+	memcpy(x, m3, sizeof x); x[6] = 8; x[7] = 0;
+	refused("a data frame", me, ap, ap, 0, x, sizeof x);
+	memcpy(x, m3, sizeof x); x[13] = 0; x[14] = 0x8a;
+	refused("message 1", me, ap, ap, 7, x, sizeof x);
+	memcpy(x, m3, sizeof x); x[9] = 0;
+	refused("EAP", me, ap, ap, 7, x, sizeof x);
+	card_hears(me, ap, ap, 7, false, 0, m3, sizeof m3); seen = dataSeen; b->events = 0;     /* (this one is not answered) */
+	card_hears(me, ap, ap, 7, true, 78, m3, sizeof m3);
+	T(came(), "message 3 under the key is dropped"); sent(1, 0, "message 3 under the key");
+	refused("message 3 when the access point has used the key", me, ap, ap, 7, m3, sizeof m3);
+	b->doDisconnect(3, false); IOSleep(1);
+	joined(); load = false; while (card_keeps()) IOSleep(1);
+	memset(&card_seen, 0, sizeof card_seen);
+	card_hears(me, ap, ap, 7, false, 0, m3, sizeof m3);
+	T(came(), "message 3 again, on the next link, is dropped"); sent(1, 1, "the next link");
+	b->doDisconnect(3, false); IOSleep(1); b->events = 0;
+	memset(&card_seen, 0, sizeof card_seen);
+	puts("message 4 lost: looked at");
+}
+
 static void newKey() { wpaSays = ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_PTK | ANX_WPA_EV_DONE; b->eapolLen = 99; b->rekey(); }
 
 int main()
@@ -230,6 +298,8 @@ int main()
 	kitOnSleep = tick; card_on_sleep(tick); host_on_worker_sleep = slowCard; host_clock = [] { return kitNs; };
 	memcpy(b->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
 	leavesInHandshake();
+	message4Lost();
+	if (getenv("MESSAGE4")) { printf("%d FAILED\n", bad); fflush(stdout); _exit(bad != 0); }
 	joined();
 
 	settled = false;

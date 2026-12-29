@@ -1353,7 +1353,7 @@ void Rtw89Backend::checkAp()
 }
 
 /* EAPOL while the link is up: the AP's group key handshake, or a new 4-way handshake. The answers go out under the
- * pairwise key in place */
+ * pairwise key in place, that to a message 3 repeated in clear goes in clear (rtw89_sta.c, message3_again()) */
 void Rtw89Backend::rekey()
 {
 	uint8_t in[512], out[256];

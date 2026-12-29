@@ -52,6 +52,7 @@ static struct sta_ctx {
 	struct ieee80211_key_conf *ptk, *gtk[4];
 	bool secure, keyless;				/* had a pairwise key since it joined; it is gone or going: no data frame is sent */
 	struct anx_ccmp_replay rx_ptk, rx_gtk[4];
+	bool ap_keyed, clear_answer; u8 repeats;	/* it has sent to us under the pairwise key; message3_again() */
 	/* reception */
 	struct rx_ba rx_ba[NTIDS]; struct wiphy_delayed_work reorder_work; u16 last_sc[NTIDS + 1];
 	struct mlme mlme;
@@ -728,7 +729,7 @@ static void send_held(void)
 	if (S.hold)
 		return;
 	while ((s = skb_dequeue(&S.held)))
-		tx_now(s, IEEE80211_SKB_CB(s)->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO ? S.ptk : NULL);
+		tx_now(s, (IEEE80211_SKB_CB(s)->control.flags & (IEEE80211_TX_CTRL_PORT_CTRL_PROTO | RTW_TX_CTRL_IN_CLEAR)) == IEEE80211_TX_CTRL_PORT_CTRL_PROTO ? S.ptk : NULL);
 	if (!S.stopped)
 		ieee80211_wake_queues(S.hw);
 }
@@ -805,8 +806,10 @@ static int tx_eth(const u8 *eth, size_t len)
 	s->protocol = get_unaligned_le16(eth + 12);
 	s->priority = tid;
 	if (eapol) {
-		IEEE80211_SKB_CB(s)->control.flags = IEEE80211_TX_CTRL_PORT_CTRL_PROTO;
-		return tx_now(s, S.ptk);
+		bool clear = S.clear_answer;			/* message 4 once more, as it went out the first time */
+		S.clear_answer = false;
+		IEEE80211_SKB_CB(s)->control.flags = IEEE80211_TX_CTRL_PORT_CTRL_PROTO | (clear ? RTW_TX_CTRL_IN_CLEAR : 0);
+		return tx_now(s, clear ? NULL : S.ptk);
 	}
 	skb_queue_tail(&S.sta->txq[tid]->q, s);
 	S.queued++;
@@ -1047,6 +1050,24 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	return false;
 }
 
+/* With a pairwise key in, nothing is taken in clear text but this: message 3 of the 4-way handshake, to us alone, from our access point,
+ * which has not sent anything under that key yet. Our message 4 did not reach it then, so it has not put the key in and repeats message 3
+ * in clear [802.11, 12.7.6.4]; unanswered it ends the link after some seconds. Message 4 goes back the same way, in clear, for it could
+ * not read it under the key. Whether the message is genuine its MIC and its replay counter say (anx_wpa_input(), or macOS); neither key
+ * is put in again, and no packet number changes */
+static bool message3_again(const struct sk_buff *s)
+{
+	const struct ieee80211_hdr *h = (const void *)s->data;
+	u32 hl = ieee80211_hdrlen(h->frame_control);
+	const u8 *p = s->data + hl;
+	if (!S.secure || S.ap_keyed || ieee80211_has_protected(h->frame_control) || (h->addr1[0] & 1) ||
+	    !ether_addr_equal(h->addr3, S.sta->addr) || (ieee80211_is_data_qos(h->frame_control) && (s->data[24] & 0x80)))
+		return false;
+	/* LLC/SNAP and the EAPOL type; an EAPOL-Key frame with its fixed part whole; pairwise, install, ack, MIC */
+	return s->len >= hl + 8 + 99 && !memcmp(p, rfc1042_header, 6) && get_unaligned_be16(p + 6) == ETH_P_PAE &&
+	    p[8 + 1] == 3 && (get_unaligned_be16(p + 8 + 5) & 0x01c8) == 0x01c8;
+}
+
 /* everything that is next goes on */
 static void drain(struct rx_ba *b)
 {
@@ -1268,11 +1289,24 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struc
 		drop(s);
 		return;
 	}
+	if (message3_again(s)) {			/* (past the window and the numbers: nothing proves yet who sent it) */
+		u32 hl = ieee80211_hdrlen(fc);
+		if (S.repeats < 8 && ++S.repeats)
+			rtw_os_log(RTW_LOG_NAME ": message 3 again, in clear: message 4 was lost, it is answered in clear\n");
+		S.clear_answer = true;
+		to_host(h->addr1, h->addr3, s->data + hl, s->len - hl);
+		kfree_skb(s);
+		return;
+	}
 	if (!genuine(s, &pn)) {
 		kfree_skb(s);
 		return;
 	}
 	if (!(h->addr1[0] & 1)) {
+		if (pn) {
+			S.ap_keyed = true;
+			S.clear_answer = false;
+		}
 		/* (before the port is open only key messages get through, from whomever: they stay out of the window) */
 		if (tid < NTIDS && S.rx_ba[tid].r.on && S.authorized) {
 			reorder(tid, s, pn);
@@ -1935,7 +1969,8 @@ static bool leave(int reason)
 	key_off(&S.ptk, true);
 	for (int i = 0; i < 4; i++)
 		key_off(&S.gtk[i], false);
-	S.secure = S.keyless = false;
+	S.secure = S.keyless = S.ap_keyed = S.clear_answer = false;
+	S.repeats = 0;
 	if (!S.dead) {
 		if (S.sta)
 			sta_to(IEEE80211_STA_NOTEXIST);

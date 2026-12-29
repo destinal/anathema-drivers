@@ -432,6 +432,7 @@ enum { IEEE80211_TX_CTL_AMPDU = 1, IEEE80211_TX_CTL_NO_ACK = 2, IEEE80211_TX_CTL
 	IEEE80211_TX_CTL_INJECTED = 0x20, IEEE80211_TX_CTL_NO_CCK_RATE = 0x40, IEEE80211_TX_STAT_ACK = 0x80, IEEE80211_TX_STAT_NOACK_TRANSMITTED = 0x100, IEEE80211_TX_STAT_AMPDU = 0x200 };
 enum mac80211_rate_control_flags { IEEE80211_TX_RC_MCS = 1, IEEE80211_TX_RC_40_MHZ_WIDTH = 2, IEEE80211_TX_RC_80_MHZ_WIDTH = 4, IEEE80211_TX_RC_160_MHZ_WIDTH = 8, IEEE80211_TX_RC_SHORT_GI = 16, IEEE80211_TX_RC_VHT_MCS = 32 };
 #define IEEE80211_TX_CTRL_PORT_CTRL_PROTO 1
+#define RTW_TX_CTRL_IN_CLEAR 0x80000000u		/* (ours) a key message for an access point that has not put the key in */
 struct ieee80211_tx_rate { s8 idx; u16 count, flags; };
 struct ieee80211_tx_info { u32 flags; u8 band, hw_queue; u16 tx_time_est;
 	union { struct { struct ieee80211_tx_rate rates[4]; struct ieee80211_vif *vif; struct ieee80211_key_conf *hw_key; u32 flags; } control;
