@@ -94,7 +94,7 @@ class AnathemaFB : public IOFramebuffer {
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
 	// does the picture come back after a system sleep
-	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep); }
+	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep) || hw.idleSleep; }
 	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
@@ -120,6 +120,9 @@ class AnathemaFB : public IOFramebuffer {
 	bool managed;                  // the family manages our power: from the first open (WindowServer) on
 	IONotifier *sleepWake;
 	static IOReturn systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t);
+	uintptr_t powerAsked;          // the last state asked for
+	static const uint32_t kIdleLookMs = 2000;
+	static void idleLook(OSObject *owner, IOTimerEventSource *t);     // Intel, newer sleep: the chip didn't answer at the wake
 	void hardwareSleep();
 	void hardwareWake();
 	bool initHead(AnathemaFB *primary, uint32_t index);
@@ -147,6 +150,10 @@ public:
 	void free() override;
 
 	IOReturn enableController() override;
+	// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the
+	// function belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
+	IOReturn setPowerState(unsigned long state, IOService *who) override { return IOFramebuffer::setPowerState(state, who); }
+	bool cardAnswers() { return hw.kind == kFBBochs ? bochsAnswers(&hw) : hw.kind == kFBSvga ? svgaAnswers(&hw) : !(hw.idleSleep && intelIdleLate(&hw)); }
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -291,20 +298,30 @@ bool AnathemaFB::start(IOService *provider)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
 		setProperty("IOFBDependentIndex", hw.head, 32);
 	}
+	// AnathemaACPIPlatform sets it before the first PCI device exists
+	hw.idleSleep = hw.intel && getPlatform() && getPlatform()->getProperty("AnathemaIdleSleep") == kOSBooleanTrue;
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
 		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
 		if (hw.intel) intelStop(&hw);
 		if (hw.kind == kFBSvga) svgaStop(&hw);
+		if (hw.kind == kFBBochs) bochsStop(&hw);
 		return false;
 	}
-	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {
+	if (hw.kind == kFBVirtio || hw.kind == kFBSvga || hw.kind == kFBBochs) {
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
 			refreshTimer->setTimeoutUS(FBRefreshPace::kStillUS);
 		else
 			FB_LOG("virtio: no refresh timer, the host will not see updates");
+	}
+	if (hw.idleSleep) {
+		refreshLoop = IOWorkLoop::workLoop();
+		refreshTimer = IOTimerEventSource::timerEventSource(this, idleLook);
+		const bool ok = refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess;
+		FB_LOG("intel: this PC sleeps by idling: the screen goes dark for it, %s%s", intelSetsModes(&hw) ? "output off" : "plane off",
+		       ok ? "" : "; no timer: a chip that is late at the wake stays dark");
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
 	setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
@@ -322,6 +339,23 @@ bool AnathemaFB::start(IOService *provider)
 	return true;
 }
 
+void AnathemaFB::idleLook(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	bool again = false;
+	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
+		AnathemaFB *fb = (AnathemaFB *)o;
+		if (fb->poweredOff || !intelIdleLate(&fb->hw)) return kIOReturnSuccess;
+		// with modes of our own the output stays off as long as the display sleeps
+		*(bool *)res = (intelSetsModes(&fb->hw) && fb->managed && fb->powerAsked < 2) || !intelIdleLook(&fb->hw);
+		if (!*(bool *)res) FB_LOG("wake: the chip answers now, the screen is on");
+		return kIOReturnSuccess;
+	};
+	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &again);     // no mode set at the same time
+	else look(fb, &again, nullptr, nullptr, nullptr);
+	if (again) t->setTimeoutMS(kIdleLookMs);
+}
+
 void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
@@ -330,6 +364,11 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		FB_LOG("virtio: output %u: cursor image %u: %ux%u, hot spot %u,%u: %s", fb->hw.head, l.frame, l.w, l.h, l.hx,
 		       l.hy, l.ok ? "cursor plane" : "refused (plane hidden)");
 		fb->curLogDone++;
+	}
+	if (fb->hw.kind == kFBBochs) {
+		bochsLook(&fb->hw);
+		t->setTimeoutMS(kBochsLookMs);
+		return;
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
 	bool sent = false;
@@ -370,7 +409,8 @@ void AnathemaFB::stop(IOService *provider)
 	}
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
 	else if (hw.kind == kFBSvga) svgaStop(&hw);
-	else if (hw.kind != kFBBochs) intelStop(&hw);
+	else if (hw.kind == kFBBochs) bochsStop(&hw);
+	else intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
 
@@ -501,7 +541,8 @@ IOReturn AnathemaFB::enableController()
 	// registered power driver the framebuffer and the AppleDisplay under it stay at power state 0, so no display
 	// comes online. It runs from enableController, as in IONDRVFramebuffer: the family's shared state does not exist before the first open. The three states are IONDRVSupport's table for a boot display: off, doze, usable and on.
 	// Its flag kIOPMPreventSystemSleep (the kernel then names us under "System sleep preventers") is for a display that
-	// does not come back after a sleep, which is Intel's here: there only bit 4 of anfb lets the machine sleep.
+	// does not come back after an S3, which is Intel's here: there only bit 4 of anfb lets the machine sleep. A PC without S3
+	// keeps the chip's power and mode while it sleeps (hw.idleSleep): there Intel's comes back, too.
 	static IOPMPowerState canSleep[3] = {
 		{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 		{kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -799,9 +840,12 @@ void AnathemaFB::hardwareSleep()
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
-	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
+	if (hw.kind == kFBBochs) bochsSleep(&hw);
+	bool ok = true;
+	if (hw.idleSleep) ok = intelIdleSleep(&hw);
+	else if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
-	FB_LOG("sleep: output %u off", hw.head);
+	FB_LOG("sleep: output %u %s", hw.head, ok ? "off" : "NOT off");
 }
 
 void AnathemaFB::hardwareWake()
@@ -810,9 +854,10 @@ void AnathemaFB::hardwareWake()
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
 	// unless it sets modes itself (idisp); otherwise the picture does not come back
 	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : hw.kind == kFBSvga ? svgaWake(&hw) :
-	          intelSetsModes(&hw) && intelPower(&hw, true);
-	if (hw.intel) intelIrqEnable(&hw, true);
+	          hw.idleSleep ? intelIdleWake(&hw) : intelSetsModes(&hw) && intelPower(&hw, true);
+	if (hw.intel && !hw.idleSleep) intelIrqEnable(&hw, true);
 	poweredOff = false;
+	if (hw.idleSleep && intelIdleLate(&hw) && refreshTimer) refreshTimer->setTimeoutMS(kIdleLookMs);
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
 
@@ -885,7 +930,9 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		if (hw.kind == kFBVirtio && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) virtioPipeRelease(&hw);
 		return kIOReturnSuccess;
 	}
-	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.intel && intelSetsModes(&hw)) {
+	if (attribute == kIOPowerAttribute) powerAsked = value;
+	// not while the wake is owed: idleLook makes good for it
+	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.intel && intelSetsModes(&hw) && !(hw.idleSleep && intelIdleLate(&hw))) {
 		// 1 is display sleep: the output goes off so the monitor sleeps too, 2 is on
 		if (value >= 2) displayOn = true;
 		if (displayOn) {
@@ -906,7 +953,14 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 	}
 	handleEvent(kIOFBNotifyWillWake);
 	hardwareWake();
+	// The family now writes the whole picture into the card's memory. With no card at that address every write of a VM ends in
+	// the host: 40 s with the controller's gate held, and past 45 s a panic. Without the pointer it leaves the picture out
+	// (restoreFramebuffer). Everybody else asks for null first, and waits for the gate this thread holds.
+	volatile unsigned char *const picture = fFrameBuffer;
+	const bool there = cardAnswers();
+	if (!there) { FB_LOG("wake: output %u: no card, no picture written", hw.head); fFrameBuffer = nullptr; }
 	handleEvent(kIOFBNotifyDidWake, (void *)true);
+	if (!there && !fFrameBuffer) fFrameBuffer = picture;
 	return kIOReturnSuccess;
 }
 

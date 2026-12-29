@@ -29,7 +29,8 @@ static void IOLog(const char *, ...) {}
 #define bzero(p, n) memset((void *)(p), 0, n)
 #define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
 #define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
-static void IODelay(unsigned) {}
+static uint64_t delayed;                    // microseconds waited with the processor held
+static void IODelay(unsigned us) { delayed += us; }
 static void IOSleep(unsigned) {}
 static void OSSynchronizeIO() {}
 static uint64_t mach_absolute_time() { static uint64_t t; return t += 1000; }
@@ -52,9 +53,26 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	void *getBytesNoCopy() { return b.data(); }
 };
 struct IOMemoryMap : OSObject { uint64_t getLength() { return 0; } uint64_t getVirtualAddress() { return 0; } };
+typedef uint32_t IOOptionBits;
+struct IOWorkLoop { template <class F> void runAction(F, OSObject *, void *) {} };
+enum { kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2, kIOPCIConfigVendorID = 0, kIOPCIConfigCommand = 4, kIOPCIConfigSubSystemVendorID = 0x2c,
+       kIOPCIMSICapability = 5, kIOPCIPCIExpressCapability = 0x10, kIOPCIMSIXCapability = 0x11 };
+static uint32_t cfg[64];                   // the card's config space, and whether anything answers there
+static bool cfgGone;
+static int cfgUsed;
 struct IODeviceMemory : OSObject { uint64_t pa = 0xd0000000, len = 256u << 20; uint64_t getPhysicalAddress() { return pa; } uint64_t getLength() { return len; } };
-struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } void setMemoryEnable(bool) {}
-	void setIOEnable(bool) {} uint32_t configRead32(int) { return 0; } IOMemoryMap *mapDeviceMemoryWithRegister(int, int) { return nullptr; } };
+struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } 
+	void bit(uint32_t b, bool on) { if (!cfgGone) cfg[1] = on ? cfg[1] | b : cfg[1] & ~b; }
+	void setMemoryEnable(bool on) { bit(2, on); }
+	void setIOEnable(bool on) { bit(1, on); }
+	void setBusMasterEnable(bool on) { bit(4, on); }
+	uint32_t configRead32(int at) { cfgUsed++; return cfgGone ? ~0u : cfg[at / 4]; }
+	uint16_t configRead16(int at) { return (uint16_t)(configRead32(at & ~3) >> (at & 2) * 8); }
+	void configWrite32(int at, uint32_t v) { if (!cfgGone) cfg[at / 4] = v; }
+	void configWrite16(int at, uint16_t v) { const int s = (at & 2) * 8; configWrite32(at, (cfg[at / 4] & ~(0xffffu << s)) | (uint32_t)v << s); }
+	void configWrite8(int at, uint8_t v) { const int s = (at & 3) * 8; configWrite32(at, (cfg[at / 4] & ~(0xffu << s)) | (uint32_t)v << s); }
+	uint32_t findPCICapability(uint8_t, uint8_t *) { return 0; }
+	IOMemoryMap *mapDeviceMemoryWithRegister(int, int = 0) { return nullptr; } };
 
 struct IOLock {};
 static IOLock aLock;
@@ -70,24 +88,66 @@ static void IOSimpleLockFree(IOSimpleLock *) {}
 static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { CHECK(!l->held); l->held = true; return 0; }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = false; if (otherCPU) otherCPU(); }
 
+#include "../shared/pci_back.h"
+#include "hw.h"
+// the chip as hw_intel.cpp sees it: every write to a display register is noted, and it may be silent, odd or lose a write
+#include <vector>
+#include <utility>
+typedef std::vector<std::pair<uint32_t, uint32_t>> Writes;
+static Writes wrote;
+static bool chipGone;
+static int oddRead = -1, lostWrite = -1;       // the n-th from now on
+static uint32_t chipRead(FBHW *h, uint32_t r)
+{
+	if (chipGone) return ~0u;
+	return oddRead >= 0 && !oddRead-- ? 0x5a5a5a5a : rd32(h, r);
+}
+static void chipWrite(FBHW *h, uint32_t r, uint32_t v)
+{
+	if (r < 0x100000) wrote.push_back({r, v});
+	if (!chipGone && !(lostWrite >= 0 && !lostWrite--)) wr32(h, r, v);
+}
+#define rd32 chipRead
+#define wr32 chipWrite
 #include "hw_intel.cpp"
+#undef rd32
+#undef wr32
 namespace vga {                      // its register names are Intel's too
+static void cardWrite(FBHW *h, uint32_t off, uint16_t v);
+static void (*bus)();                // before each read: is the card there again?
+static uint16_t cardRead(FBHW *h, uint32_t off) { if (bus) bus(); return rd16(h, off); }
+#define wr16 cardWrite
+#define rd16 cardRead
 #include "hw_bochs.cpp"
+#undef wr16
+#undef rd16
+// the card fits a mode into its memory when it is switched on, and clears the picture unless told not to
+static uint32_t cleared;
+static void cardWrite(FBHW *h, uint32_t off, uint16_t v)
+{
+	uint16_t *r = (uint16_t *)&h->mmio[DISPI];
+	r[(off - DISPI) / 2] = v;
+	if (off != DISPI + ENABLE * 2 || !(v & EN_ON)) return;
+	const uint32_t rows = r[VIRT_W] ? r[VMEM64K] * 65536u / (r[VIRT_W] * 4u) : 0;
+	if (r[YRES] > rows) r[YRES] = (uint16_t)rows;
+	if (!(v & EN_NOCLEAR)) cleared++;
+}
 }
 #include "edid_make.h"
 #include "svga_core.h"
 #include <new>
 struct PE_Video { uint64_t v_baseAddr, v_width, v_height; };
 struct IOPlatformExpert { int getConsoleInfo(PE_Video *) { return 1; } };
-struct IOService { static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
+class IOService { public: static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
 #define IOMallocPageable(n, a) malloc(n)
 #define IOFreePageable(p, n) free(p)
-static const int page_size = 4096;
+enum { page_size = 4096 };
 // a VMware card behind its two ports; away: it answers with ones, as one that has no power yet
 static uint32_t cardReg[1024], cardAt;
-static bool cardAway;
-static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!cardAway) cardReg[cardAt] = v; } else cardAt = v; }
-static uint32_t in32(uint16_t) { return cardAway ? ~0u : cardAt == kSvgaRegStride ? cardReg[kSvgaRegWidth] * 4 : cardReg[cardAt]; }
+static bool cardAway, needsAddresses;       // the second: it answers once its config space is filled in again
+static bool away() { return cardAway && !(needsAddresses && cfg[4] == 0xc0000008 && (cfg[1] & 1)); }
+static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!away()) cardReg[cardAt] = v; } else cardAt = v; }
+static uint32_t in32(uint16_t) { return away() ? ~0u : cardAt == kSvgaRegStride ? cardReg[kSvgaRegWidth] * 4 : cardReg[cardAt]; }
 #define SVGA_TEST_PORTS
 namespace vmw {
 #include "hw_svga.cpp"
@@ -106,7 +166,8 @@ bool fbMapBar(FBHW *h, uint32_t, IOMemoryMap **, volatile uint8_t **va, IOPhysic
 	(void)h;
 	return true;
 }
-void fbClearSurface(FBHW *h, uint64_t bytes) { CHECK(bytes <= h->surfMax); }
+static int clears;
+void fbClearSurface(FBHW *h, uint64_t bytes) { CHECK(bytes && bytes <= h->surfMax); clears++; }
 bool edidValid(const uint8_t *) { return false; }
 uint32_t edidModes(const uint8_t *, uint32_t, FBMode *, uint32_t, FBMode *) { return 0; }
 void addStdModes(FBHW *, const FBMode &, bool, uint32_t, uint32_t, uint64_t) {}
@@ -119,11 +180,12 @@ uint32_t idEdidModes(const uint8_t *, uint32_t, FBMode *m, uint32_t) { memcpy((v
 bool idModeOK(const IDisp *, const FBMode &) { return true; }
 bool idCompute(const IDisp *, const FBMode &, const IDSurface &, IDState *) { return true; }
 bool idSetMode(IDisp *, IDState *) { return true; }
-bool idSetPower(IDisp *, bool) { return true; }
+static std::vector<int> powers;             // 1/0: output on/off, 3/2: its interrupts
+bool idSetPower(IDisp *d, bool on) { powers.push_back(on); d->on = on; return true; }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
-void idIrqEnable(IDisp *, bool, bool) {}
-void idIrqDisable(IDisp *) {}
+void idIrqEnable(IDisp *, bool, bool) { powers.push_back(3); }
+void idIrqDisable(IDisp *) { powers.push_back(2); }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
 
@@ -253,13 +315,146 @@ static void testBochs()
 	CHECK(!vga::bochsProbe(&h));
 	bochs(&h, 1280, 65535, 1280);                           // 320 MB of picture in 16 MB
 	CHECK(!vga::bochsProbe(&h));
+
+	// a refused mode: the old one is back with its row length, and its picture was never cleared
+	using namespace vga;
+	for (uint32_t virt : {1280u, 1344u}) {
+		bochs(&h, 1280, 800, virt);
+		CHECK(vga::bochsProbe(&h) && h.stride == virt * 4);
+		h.modes[0] = h.native; h.modeCount = 3;
+		h.modes[1].srcW = 4096; h.modes[1].srcH = 2160;
+		h.modes[2].srcW = 1024; h.modes[2].srcH = 768;
+		cleared = 0;
+		const uint16_t *r = (const uint16_t *)&regs[0x500 / 4];
+		CHECK(!vga::bochsSetMode(&h, 1));
+		CHECK(!cleared && h.curMode == 0 && h.stride == virt * 4);
+		CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41);
+		CHECK(vga::bochsSetMode(&h, 2) && cleared == 1 && h.curMode == 2 && h.stride == 4096 && r[XRES] == 1024);
+		CHECK(vga::bochsWake(&h) && cleared == 1);
+
+		// after a sleep the row length stays the one macOS draws with, also in the firmware's mode
+		bochs(&h, 1280, 800, virt);
+		CHECK(vga::bochsProbe(&h) && vga::bochsStart(&h));
+		regs[0x500 / 4 + vga::ENABLE / 2] = 0;
+		vga::bochsSleep(&h);
+		vga::bochsLook(&h);
+		CHECK(!r[XRES] || !(r[vga::ENABLE] & 1));           // nothing is touched while it sleeps
+		CHECK(vga::bochsWake(&h) && r[VIRT_W] == virt && h.stride == virt * 4 && (r[vga::ENABLE] & 0x41) == 0x41);
+		// a card without power at the wake, and one that lost its registers while running: the next look brings the picture back
+		for (bool asleep : {true, false}) {
+			cleared = 0;
+			if (asleep) vga::bochsSleep(&h);
+			regs.assign(0x1000 / 4, 0xffffffff);
+			if (asleep) vga::bochsWake(&h);
+			vga::bochsLook(&h);
+			CHECK(h.curMode == 0 && h.stride == virt * 4);
+			regs.assign(0x1000 / 4, 0);
+			((uint16_t *)r)[ID] = 0xB0C5; ((uint16_t *)r)[VMEM64K] = 256;
+			vga::bochsLook(&h);
+			CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41 && cleared == asleep);      // the desktop is not shown on a locked screen
+		}
+		vga::bochsStop(&h);
+	}
 }
 
-// a card that answers only some time after the wake gets its mode then; one that never answers is left alone after ten tries
+// config space as macOS sets it up, and as it is after the card had no power
+static void config(uint32_t id, bool addresses)
+{
+	memset(cfg, 0, sizeof(cfg));
+	cfg[0] = id; cfg[0x2c / 4] = 0x11001af4;
+	if (addresses) { cfg[1] = 7; cfg[4] = 0xc0000008; cfg[5] = 0xd0000008; cfg[6] = 0xe0000000; }
+}
+
+// The card is off the bus, asleep or not, and comes back without addresses, which nobody but the driver writes back.
+static void testBochsAddresses()
+{
+	using namespace vga;
+	for (bool asleep : {true, false}) for (bool late : {false, true}) {
+		FBHW h;
+		config(0x11111234, true);
+		bochs(&h, 1280, 800, 1280);
+		uint16_t *r = (uint16_t *)&regs[0x500 / 4];
+		CHECK(vga::bochsProbe(&h) && vga::bochsStart(&h) && vga::bochsAnswers(&h));
+		cfgUsed = 0;
+		vga::bochsLook(&h);
+		CHECK(!cfgUsed);                                    // all is well: nothing in config space
+		if (asleep) vga::bochsSleep(&h);
+		regs.assign(0x1000 / 4, 0xffffffff);
+		cfgGone = true;
+		cfgUsed = 0;
+		if (asleep) { vga::bochsLook(&h); CHECK(!cfgUsed); }     // nor while the machine sleeps
+		if (late) {
+			if (asleep) CHECK(!vga::bochsWake(&h));
+			CHECK(!vga::bochsAnswers(&h));
+			vga::bochsLook(&h);
+			CHECK(!vga::bochsAnswers(&h));
+		}
+		cfgGone = false;
+		cleared = 0;
+		config(0x11111234, false);
+		// the registers are there once the addresses are
+		struct Bus { static void on() { if (cfg[6] == 0xe0000000 && (cfg[1] & 2) && regs[0x500 / 4] == ~0u) {
+			regs.assign(0x1000 / 4, 0); uint16_t *q = (uint16_t *)&regs[0x500 / 4]; q[ID] = 0xB0C5; q[VMEM64K] = 256; } } };
+		bus = Bus::on;
+		if (asleep && !late) CHECK(vga::bochsWake(&h)); else vga::bochsLook(&h);
+		bus = nullptr;
+		CHECK(cfg[4] == 0xc0000008 && cfg[6] == 0xe0000000 && (cfg[1] & 3) == 3);
+		CHECK(vga::bochsAnswers(&h) && r[XRES] == 1280 && (r[vga::ENABLE] & 0x41) == 0x41);
+		CHECK(cleared == (asleep && late));                 // no desktop on a locked screen, no black one on a running desktop
+		// another card in its place gets nothing
+		regs.assign(0x1000 / 4, 0xffffffff);
+		config(0x22222222, false);
+		vga::bochsLook(&h);
+		CHECK(!cfg[4] && !cfg[6] && !cfg[1]);
+		vga::bochsStop(&h);
+	}
+}
+
+static void testSvgaAddresses()
+{
+	static uint32_t ring[65536 / 4];
+	for (bool asleep : {true, false}) for (uint32_t late : {0u, 200u, 5000u}) {
+		FBHW h = FBHW{};
+		vmw::Svga s;
+		config(0x040515ad, true);
+		memset(cardReg, 0, sizeof(cardReg));
+		cardReg[kSvgaRegMaxWidth] = 2560; cardReg[kSvgaRegMaxHeight] = 1600; cardReg[kSvgaRegVramSize] = 16 << 20;
+		cardReg[kSvgaRegMemSize] = sizeof(ring); cardReg[kSvgaRegMemRegs] = 293;
+		s.io.port = 0x10; s.io.fifo = ring; s.io.fifoBytes = sizeof(ring); s.lock = &aLock; s.card.vram = 16 << 20;
+		h.kind = kFBSvga; h.pci = &pci; h.svga = &s; h.native.srcW = 640; h.native.srcH = 480; h.surfMax = 16 << 20;
+		CHECK(vmw::svgaStart(&h) && vmw::svgaAnswers(&h));
+		bool sent = false;
+		static uint8_t picture[640 * 480 * 4];
+		memset(picture, 0x55, sizeof(picture));
+		s.vram = picture;
+		if (asleep) vmw::svgaSleep(&h);
+		cardReg[kSvgaRegEnable] = cardReg[kSvgaRegWidth] = 0;
+		cardAway = cfgGone = true;
+		cfgUsed = 0;
+		if (asleep) { for (int i = 0; i < 100; i++) vmw::svgaRefresh(&h, &sent); CHECK(!cfgUsed); }
+		if (late) {
+			if (asleep) CHECK(!vmw::svgaWake(&h) && !vmw::svgaAnswers(&h));
+			for (uint32_t i = 0; i < late; i++) vmw::svgaRefresh(&h, &sent);
+			CHECK(!s.card.up);
+		}
+		cfgGone = false;
+		config(0x040515ad, false);
+		needsAddresses = true;
+		if (asleep && !late) CHECK(vmw::svgaWake(&h));
+		for (uint32_t i = 0; i < 130; i++) vmw::svgaRefresh(&h, &sent);        // about 2 s
+		needsAddresses = cardAway = false;
+		CHECK(cfg[4] == 0xc0000008 && cfg[5] == 0xd0000008 && (cfg[1] & 7) == 7);
+		CHECK(s.card.up && cardReg[kSvgaRegWidth] == 640 && cardReg[kSvgaRegEnable] & 1 && !s.wakes && !s.away);
+		CHECK(picture[0] == (asleep && late ? 0 : 0x55) && picture[sizeof(picture) - 1] == picture[0]);
+		if (s.shadow) free(s.shadow);
+	}
+}
+
+// a card that answers only some time after the wake gets its mode then; one that never answers is asked on, seldom
 static void testSvgaWake()
 {
 	static uint32_t ring[65536 / 4];
-	for (uint32_t late : {0u, 200u, 100000u}) {
+	for (uint32_t late : {0u, 200u, 5000u, 100000u}) {
 		FBHW h = FBHW{};
 		vmw::Svga s;
 		memset(cardReg, 0, sizeof(cardReg));
@@ -274,12 +469,223 @@ static void testSvgaWake()
 		cardAway = late;
 		CHECK(vmw::svgaWake(&h) == !late);
 		bool sent = false;
-		for (uint32_t i = 0; i < 1000; i++) { if (i == late) cardAway = false; vmw::svgaRefresh(&h, &sent); }
-		CHECK(s.card.up == (late < 1000) && s.card.vram == 16u << 20);
-		CHECK(late > 1000 || (cardReg[kSvgaRegWidth] == 1280 && cardReg[kSvgaRegEnable] & 1));
-		CHECK(!s.again && !s.wakes);
+		for (uint32_t i = 0; i < 10000; i++) { if (i == late) cardAway = false; vmw::svgaRefresh(&h, &sent); }
+		CHECK(s.card.up == (late < 10000) && s.card.vram == 16u << 20);
+		CHECK(late > 10000 || (cardReg[kSvgaRegWidth] == 1280 && cardReg[kSvgaRegEnable] & 1));
+		CHECK(late > 10000 ? s.again && s.again <= 3600 : !s.again && !s.wakes);
 		cardAway = false;
 	}
+}
+
+// A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
+// is back soon after the card works again, however long that took.
+static void testSvgaBusy()
+{
+	static uint32_t ring[65536 / 4];
+	for (uint32_t back : {20000u, 400000u}) {
+		FBHW h = FBHW{};
+		vmw::Svga s;
+		memset(cardReg, 0, sizeof(cardReg));
+		cardReg[kSvgaRegMaxWidth] = 2560; cardReg[kSvgaRegMaxHeight] = 1600; cardReg[kSvgaRegVramSize] = 16 << 20;
+		cardReg[kSvgaRegMemSize] = sizeof(ring); cardReg[kSvgaRegMemRegs] = 293; cardReg[kSvgaRegBusy] = 1;
+		s.io.port = 0x10; s.io.fifo = ring; s.io.fifoBytes = sizeof(ring); s.lock = &aLock; s.card.vram = 16 << 20;
+		h.kind = kFBSvga; h.pci = &pci; h.svga = &s;
+		h.modes[0].srcW = 1280; h.modes[0].srcH = 800; h.modeCount = 1;
+		CHECK(vmw::svgaSetMode(&h, 0));                     // no shadow here: the whole screen at every look
+		uint64_t longest = 0, all = 0;
+		uint32_t sentLate = 0;
+		for (uint32_t i = 0; i < back + 10000; i++) {
+			if (i >= back) { cardReg[kSvgaRegBusy] = 0; if (s.card.up) ring[kSvgaFifoStop] = ring[kSvgaFifoNext]; }
+			bool sent = false;
+			delayed = 0;
+			vmw::svgaRefresh(&h, &sent);
+			if (delayed > longest) longest = delayed;
+			all += delayed;
+			if (i >= back + 3700) sentLate += sent;
+		}
+		CHECK(longest && longest <= 20000 && all / (back + 10000) < 100);
+		CHECK(sentLate == 10000 - 3700);
+	}
+}
+
+// ---- the newer sleep. A laptop on the firmware's timing (Gen9), and the same on Haswell, where a cursor and frames of ours run
+static const uint32_t SURF = 0x123001, PIPE = 0x70008;         // the plane's address with a flag in its low bits
+static void laptop(FBHW *h, bool gen9)
+{
+	firmware(h, 1920, 1080, gen9 ? 120 : 7680);
+	h->kind = gen9 ? kFBIntelGen9 : kFBIntelHSW;
+	h->flags = kANFBEnable;
+	h->idleSleep = true;
+	if (gen9) reg(PLANE_CTL) = ENABLE | 4u << 24;
+	reg(PLANE_CTL) |= 0x4001;                          // bits the driver has no name for: they stay
+	reg(PLANE_SURF) = gen9 ? SURF : SURF & ~0xfffu;
+	reg(PIPE) = 3u << 30 | 0x20;
+	chipGone = false;
+	oddRead = lostWrite = -1;
+	CHECK(intelProbe(h) && intelStart(h) && !intelSetsModes(h));
+	wrote.clear();
+	powers.clear();
+	clears = 0;
+}
+static void done(FBHW *h) { intelStop(h); intelFree(h); }
+static bool same(const Writes &want)
+{
+	const bool ok = wrote == want;
+	if (!ok) for (auto &w : wrote) printf("  wrote 0x%x = 0x%x\n", w.first, w.second);
+	wrote.clear();
+	return ok;
+}
+
+static void testIdle(bool gen9)
+{
+	FBHW h;
+	laptop(&h, gen9);
+	const uint32_t on = reg(PLANE_CTL), off = on & ~ENABLE, surf = reg(PLANE_SURF);
+	const std::vector<uint32_t> before = regs;
+	Writes down, up = {{PLANE_CTL, on}, {PLANE_SURF, surf}, {PLANE_SURF, surf}};
+	if (h.hwCursor) down = {{CUR_CTL, 0}, {CUR_POS, 0}, {CUR_BASE, h.curGGTT}};
+	down.push_back({PLANE_CTL, off});
+	down.push_back({PLANE_SURF, surf});
+	CHECK(h.hwCursor == !gen9);
+	for (int i = 0; i < 10; i++) {
+		CHECK(intelIdleSleep(&h) && same(down) && reg(PLANE_CTL) == off);
+		CHECK(intelIdleSleep(&h) && same({}));                  // told twice
+		CHECK(intelIdleWake(&h) && same(up) && !intelIdleLate(&h));
+		CHECK(intelIdleWake(&h) && same({}));
+		CHECK(intelIdleLook(&h) && same({}));
+	}
+	reg(CUR_BASE) = before[CUR_BASE / 4];
+	CHECK(regs == before && !clears && powers.empty());
+	// what macOS still asks for while it is dark doesn't light it
+	CHECK(intelIdleSleep(&h));
+	wrote.clear();
+	intelCursorState(&h, 5, 5, true);
+	intelFlipHome(&h, true);
+	CHECK(same({}) && !h.curVisible);
+	CHECK(intelSetMode(&h, 0) && reg(PLANE_CTL) == off);
+	CHECK(intelIdleWake(&h) && reg(PLANE_CTL) == on);
+	intelCursorState(&h, 5, 5, true);
+	CHECK(h.curVisible == h.hwCursor);
+	if (!gen9) {                                       // the pipe's frames: software's screen before the sleep, none in it, and again after it
+		IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+		surface->b.resize(1920 * 1080 * 4);
+		AnaScanoutFrame f = {};
+		f.md = surface;
+		f.w = 1920;
+		f.h = 1080;
+		f.stride = 1920 * 4;
+		CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && f.seq == 1 && reg(PLANE_SURF) != surf);
+		CHECK(intelIdleSleep(&h) && reg(PLANE_SURF) == surf);
+		wrote.clear();
+		CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && !f.seq && same({}));
+		CHECK(intelIdleWake(&h) && reg(PLANE_SURF) == surf);
+		CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && f.seq && reg(PLANE_SURF) != surf);
+		surface->release();
+	}
+	// unloaded while dark: whoever comes next finds the picture
+	CHECK(intelIdleSleep(&h));
+	done(&h);
+	CHECK(reg(PLANE_CTL) == on);
+}
+
+// The chip doesn't answer
+static void testIdleSilent(bool gen9)
+{
+	FBHW h;
+	laptop(&h, gen9);
+	const uint32_t on = reg(PLANE_CTL), off = on & ~ENABLE;
+	chipGone = true;                                   // from before the sleep on
+	CHECK(!intelIdleSleep(&h) && same({}));
+	CHECK(!intelIdleWake(&h) && intelIdleLate(&h) && same({}));
+	CHECK(!intelIdleLook(&h) && same({}) && !clears);
+	chipGone = false;
+	CHECK(intelIdleLook(&h) && same({}) && clears == 1 && !intelIdleLate(&h));     // never went off: only the old picture goes
+	CHECK(intelIdleSleep(&h) && reg(PLANE_CTL) == off);
+	chipGone = true;                                   // at the wake
+	wrote.clear();
+	clears = 0;
+	CHECK(!intelIdleWake(&h) && !intelIdleLook(&h) && intelIdleLate(&h) && same({}) && !clears);
+	CHECK(intelIdleSleep(&h) && !intelIdleLate(&h));      // asleep again before it came back
+	CHECK(!intelIdleWake(&h) && same({}));
+	chipGone = false;
+	CHECK(intelIdleLook(&h) && reg(PLANE_CTL) == on && clears == 1 && !intelIdleLate(&h));
+	// it answers, but the firmware's mode is gone: no plane on a pipe that stands still
+	for (uint32_t r : {PIPE, HTOTAL}) {
+		CHECK(intelIdleSleep(&h));
+		const uint32_t was = reg(r);
+		reg(r) = 0;
+		wrote.clear();
+		clears = 0;
+		CHECK(!intelIdleWake(&h) && !intelIdleLook(&h) && intelIdleLate(&h) && same({}) && !clears);
+		reg(r) = was;
+		CHECK(intelIdleLook(&h) && reg(PLANE_CTL) == on);
+	}
+	reg(PIPE) = 0;                                     // gone already when the sleep comes
+	wrote.clear();
+	CHECK(!intelIdleSleep(&h) && same({}));
+	reg(PIPE) = 3u << 30 | 0x20;
+	CHECK(intelIdleWake(&h) && same({}));
+	for (int i = 0; i < 3; i++) {                      // one odd answer doesn't put anything off, whichever it is
+		oddRead = i;
+		CHECK(intelIdleSleep(&h) && oddRead < 0);
+		oddRead = i;
+		CHECK(intelIdleWake(&h) && oddRead < 0 && reg(PLANE_CTL) == on);
+	}
+	// a plane that isn't the firmware's any more
+	reg(PLANE_CTL) = on | 1u << 10;
+	wrote.clear();
+	CHECK(!intelIdleSleep(&h) && same({}) && !intelIdleWake(&h));
+	reg(PLANE_CTL) = on;
+	CHECK(intelIdleLook(&h));
+	done(&h);
+	// one odd answer or one lost write anywhere, down or up: at the end the screen is on, with the firmware's values
+	for (int n = 0; n < 24; n++)
+		for (int what = 0; what < 4; what++) {
+			laptop(&h, gen9);
+			int &fault = what & 1 ? lostWrite : oddRead;
+			if (what < 2) fault = n;
+			intelIdleSleep(&h);
+			if (what >= 2) fault = n;
+			intelIdleWake(&h);
+			oddRead = lostWrite = -1;
+			if (intelIdleLate(&h)) CHECK(intelIdleLook(&h));
+			CHECK(reg(PLANE_CTL) == on);
+			for (auto &w : wrote) {
+				CHECK(w.first == PLANE_CTL ? w.second == on || w.second == off : w.first == PLANE_SURF ? w.second == h.surfOffset || w.second == SURF :
+				      w.first >= CUR_CTL && w.first <= CUR_POS);
+			}
+			// the last word on the plane's address came after the one that turned it on, both arrived
+			CHECK(wrote.empty() || wrote.back().first == PLANE_SURF);
+			done(&h);
+		}
+}
+
+// With modes of its own the output goes off and on as for display sleep
+static void testIdleOwn()
+{
+	FBHW h;
+	firmware(&h, 1024, 768, 4096);
+	h.idleSleep = true;
+	offered[0] = mode(1920, 1080);
+	offeredN = 1;
+	reg(0x46100) = 1;
+	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && intelSetMode(&h, 0));
+	typedef std::vector<int> P;
+	powers.clear();
+	CHECK(intelIdleSleep(&h) && powers == (P{2, 0}));
+	CHECK(intelIdleWake(&h) && powers == (P{2, 0, 1, 3}));
+	CHECK(intelIdleSleep(&h));
+	powers.clear();
+	wrote.clear();
+	clears = 0;
+	chipGone = true;
+	CHECK(!intelIdleWake(&h) && !intelIdleLook(&h) && intelIdleLate(&h) && powers.empty() && wrote.empty() && !clears);
+	CHECK(intelIdleSleep(&h) && powers.empty() && !intelIdleLate(&h));
+	CHECK(!intelIdleWake(&h));
+	chipGone = false;
+	CHECK(intelIdleLook(&h) && powers == (P{1, 3}) && clears == 1 && !intelIdleLate(&h));
+	CHECK(intelIdleLook(&h) && powers.size() == 2);
+	done(&h);
 }
 
 int main(int argc, char **argv)
@@ -291,5 +697,11 @@ int main(int argc, char **argv)
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
+	if (!only || only == 7) testSvgaBusy();
+	if (!only || only == 8) testBochsAddresses();
+	if (!only || only == 9) testSvgaAddresses();
+	if (!only || only == 10) { testIdle(false); testIdle(true); }
+	if (!only || only == 11) { testIdleSilent(false); testIdleSilent(true); }
+	if (!only || only == 12) testIdleOwn();
 	printf("hw: ok\n");
 }

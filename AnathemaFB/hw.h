@@ -64,8 +64,14 @@ struct FBHW {
 
 	uint32_t flags;                // anfb boot-arg bits
 	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
+	bool idleSleep;                // Intel, on a PC that sleeps without S3 (AnathemaIdleSleep): the screen goes dark by itself
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
+	IOLock *bochsLock;             // Bochs: the mode registers, between a mode set, sleep and the look every 2 s
+	bool bochsUp;                  // not asleep
+	uint32_t bochsLost;            // how often the card had lost its mode
+	bool bochsDark;                // woke without the card: what its memory still shows is from before the screen was locked
+	struct AnaPCIBack *bochsBack;  // its config space as it was while the card ran (shared/pci_back.h), may be missing
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
 	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
@@ -93,6 +99,11 @@ bool bochsProbe(FBHW *h);
 bool bochsStart(FBHW *h);
 bool bochsSetMode(FBHW *h, uint32_t idx);
 bool bochsWake(FBHW *h);
+void bochsSleep(FBHW *h);
+void bochsLook(FBHW *h);        // every kBochsLookMs, from the refresh timer
+bool bochsAnswers(FBHW *h);     // the card is on the bus, with its addresses
+void bochsStop(FBHW *h);
+enum { kBochsLookMs = 2000 };
 
 // hw_virtio.cpp
 bool svgaProbe(FBHW *h);
@@ -100,6 +111,7 @@ bool svgaStart(FBHW *h);
 bool svgaSetMode(FBHW *h, uint32_t idx);
 void svgaSleep(FBHW *h);
 bool svgaWake(FBHW *h);
+bool svgaAnswers(FBHW *h);      // the card is on the bus, with its addresses
 void svgaRefresh(FBHW *h, bool *sent);
 bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
 bool svgaOwnWatch(FBHW *h, bool on);
@@ -145,6 +157,11 @@ void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
 bool intelPower(FBHW *h, bool on);
+// the newer sleep (FBHW::idleSleep)
+bool intelIdleSleep(FBHW *h);      // dark. false: the chip or its plane is not as it was found, nothing written
+bool intelIdleWake(FBHW *h);       // light again. false: the chip doesn't answer, still dark
+bool intelIdleLate(FBHW *h);       // that wake is still owed
+bool intelIdleLook(FBHW *h);       // is the chip there now? true: nothing is owed any more
 void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
