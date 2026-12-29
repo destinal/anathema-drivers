@@ -100,6 +100,7 @@
 #else	/* (IOKit has methods of these names) */
 #define rtw_pci_driver_rtw89_8852ce_driver rtw88_pci_driver_any
 #define rtw_pci_driver_rtw89_8852ae_driver rtw88_pci_driver_any
+#define rtw_pci_driver_rtw89_8852be_driver rtw88_pci_driver_any
 #define alloc_workqueue r88_alloc_workqueue
 #define bitmap_fill r88_bitmap_fill
 #define bitmap_or r88_bitmap_or
