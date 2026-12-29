@@ -10,7 +10,7 @@
 #include <unistd.h>
 #undef printf
 int printf(const char *, ...); void *calloc(size_t, size_t);
-extern const struct rtw89_chip_info rtw8852c_chip_info;
+extern const struct rtw89_chip_info rtw8852a_chip_info, rtw8852b_chip_info, rtw8852c_chip_info;
 static struct rtw89_dev *dev;
 
 static struct sk_buff *event(const void *p, u32 len, u32 room)	/* received bytes; behind them only room bytes may be touched */
@@ -84,19 +84,25 @@ int main(int argc, char **argv)
 		{ "log piece of 65536 bytes", c_event_loop }, { "whole log piece", c_event_good }, { "users of a report", c_users },
 		{ "empty report", c_no_status }, { "second header of a report", c_second_header }, { "count of a history", c_history },
 	};
+	/* each chip reads its descriptors and reports with functions of its own */
+	static const struct { const char *name; const struct rtw89_chip_info *info; } c[] = {
+		{ "RTL8852AE", &rtw8852a_chip_info }, { "RTL8852BE", &rtw8852b_chip_info }, { "RTL8852CE", &rtw8852c_chip_info },
+	};
 	static const struct rtw89_pci_info info;
 	int bad = 0;
 	struct ieee80211_hw *hw = calloc(1, sizeof(*hw)); struct wiphy *wiphy = calloc(1, sizeof(*wiphy));
-	dev = calloc(1, sizeof(*dev)); hw->wiphy = wiphy; dev->hw = hw; dev->chip = &rtw8852c_chip_info; dev->pci_info = &info;
+	dev = calloc(1, sizeof(*dev)); hw->wiphy = wiphy; dev->hw = hw; dev->pci_info = &info;
 	skb_queue_head_init(&dev->c2h_queue);
 	for (int i = 0; i < RTW89_PHY_NUM; i++) skb_queue_head_init(&dev->ppdu_sts.rx_queue[i]);
 	set_bit(RTW89_FLAG_RUNNING, dev->flags);
-	for (unsigned i = 0; i < ARRAY_SIZE(t); i++) {
+	for (unsigned n = 0; n < ARRAY_SIZE(c) * ARRAY_SIZE(t); n++) {
+		unsigned i = n % ARRAY_SIZE(t), k = n / ARRAY_SIZE(t);
+		dev->chip = c[k].info;
 		int st; pid_t p = fork();
 		if (!p) { alarm(10); if (argc < 2) { close(2); } _exit(t[i].run() ? 0 : 3); }
 		waitpid(p, &st, 0);
-		if (st) { bad++; printf("FAILED: %s: %s\n", t[i].name, WIFSIGNALED(st) ? "no end" : WEXITSTATUS(st) == 3 ? "wrong answer" : "outside its memory"); }
+		if (st) { bad++; printf("FAILED: %s: %s: %s\n", c[k].name, t[i].name, WIFSIGNALED(st) ? "no end" : WEXITSTATUS(st) == 3 ? "wrong answer" : "outside its memory"); }
 	}
-	printf("%s: %d cases of what a card can say, %d bad\n", bad ? "FAILED" : "ok", (int)ARRAY_SIZE(t), bad);
+	printf("%s: %d cases of what a card can say on %d chips, %d bad\n", bad ? "FAILED" : "ok", (int)ARRAY_SIZE(t), (int)ARRAY_SIZE(c), bad);
 	return bad != 0;
 }
