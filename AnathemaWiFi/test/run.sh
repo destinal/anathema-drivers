@@ -48,6 +48,8 @@ bash ../AnxWiFi80211/test/test_unload.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_late_down.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_back.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_saved_names.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_saved_names.sh "$t" mutants
 MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_offer_again.sh "$t"
