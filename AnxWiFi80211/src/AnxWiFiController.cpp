@@ -1534,7 +1534,8 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 
 IOReturn AnxWiFiController::reqLeave(const uint8_t *d, bool abort)
 {
-	ALOG("%s (phase %d)", abort ? "WCL_JOIN_ABORT" : "WCL_LEAVE_NETWORK", phase);
+	ALOG("%s (phase %d), macOS's reason %d", abort ? "WCL_JOIN_ABORT" : "WCL_LEAVE_NETWORK", phase,
+	    d && !abort ? *(const uint16_t *)(d + kLN_IEEEReason) : -1);
 	if (testJoined && !abort) {
 		/* WCL leaves a link it didn't make (run clean-t1); keep the test hook's link so the data path can be tested */
 		ALOG("test hook: keeping the link despite WCL_LEAVE_NETWORK");

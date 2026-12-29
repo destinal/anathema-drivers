@@ -7,6 +7,9 @@
 #include "../host/kit.h"
 #define anx_wpa_input testWpaInput                      /* the handshake says what the test wants */
 #define anx_wpa_wants_snonce testWpaWants
+#define anx_wpa_default_ie testWpaIe
+#define anx_wpa_reset testWpaReset
+#define anx_wpa_pmk_from_passphrase testWpaPmk
 #include "../../src/rtw89/Rtw89Backend.cpp"
 #ifdef CARD_8852A
 enum { DEVICE = 0x8852 };
@@ -46,12 +49,17 @@ int testWpaInput(struct anx_wpa *w, const uint8_t *, size_t, uint8_t *out, size_
 	return wpaSays;
 }
 int testWpaWants(const struct anx_wpa *, const uint8_t *, size_t) { return 0; }
+/* (no join of this test comes as far as these) */
+void testWpaIe(struct anx_wpa *) {}
+void testWpaReset(struct anx_wpa *, const uint8_t *, const uint8_t *, size_t) {}
+int testWpaPmk(uint8_t *, const char *, const uint8_t *, size_t) { return -1; }
 
 struct Client : WiFiBackendClient {
 	unsigned fatal = 0, space = 0;
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
-	void wifiLinkChanged(uint32_t, int) override {}
+	unsigned downs = 0; int why = 0; void (*onDown)() = nullptr;
+	void wifiLinkChanged(uint32_t s, int r) override { if (s == kLinkDown) { downs++; why = r; if (onDown) onDown(); } }
 	void wifiRxPacket(const uint8_t *, size_t) override {}
 	void wifiTxSpace() override { space++; }
 	void wifiFatalError(int) override { fatal++; }
@@ -105,7 +113,7 @@ static int key(uint8_t n)
 	WiFiKey k = {}; k.pairwise = 1; k.cipher = kCipherCCMP; k.keyLen = 16; k.key[0] = n; k.key[1] = (uint8_t)rand(); k.key[2] = (uint8_t)rand();
 	return b->setKey(k);
 }
-static void joined()
+static void joined(bool keyed = true)
 {
 	load = false;
 	card_anew();
@@ -120,6 +128,7 @@ static void joined()
 	load = true;
 	unsigned long was = offered; fill();
 	T(offered == was, "data taken before the key");
+	if (!keyed) return;
 	r = key(1);
 	T(!r && b->linkState == kLinkUp, "first key: %d", r);
 }
@@ -156,6 +165,55 @@ static unsigned fillCard()
 	load = false;
 	return kept;
 }
+/* macOS leaves after message 1 and asks for the next network at once: that join is taken, the link before it is no news by then, and the next one
+ * begins within a second. (The join meant here is one the backend refuses as soon as it begins, which ends the test) */
+static uint64_t leftAt, begunAt; static int nextJoin;
+static void leaves()
+{
+	tick();
+	if (leftAt && kitNs - leftAt > 300000000000ull) b->quitting = true;      /* (nothing begins any more: a fault) */
+	if (leftAt || (b->events & EV_EAPOL)) return;           /* (message 1 is not read yet) */
+	leftAt = kitNs;
+	b->disconnect(8);
+	WiFiJoinParams p = {}; p.ssidLen = 1; p.ssid[0] = 'n'; p.security = 0x7f;
+	nextJoin = b->join(p);
+	cl.downs = 0;
+	cl.onDown = [] { begunAt = kitNs; b->quitting = true; };
+}
+static void leavesInHandshake()
+{
+	joined(false);
+	load = false; leftAt = begunAt = 0; nextJoin = -1; b->quitting = false;
+	wpaSays = ANX_WPA_EV_SEND; b->eapolLen = 99; b->events = EV_EAPOL;
+	auto was = kitOnSleep; kitOnSleep = leaves;
+	unsigned long bye = card_seen.bye;
+	int r = b->shake();
+	uint64_t t = kitNs - leftAt;
+	T(leftAt && r == kWiFiErrTimeout && t < 1000000000ull, "left after message 1: the handshake went on for %llu ms (%d)", (unsigned long long)t / 1000000, r);
+	T(nextJoin == kWiFiOK, "the join behind a leave was refused: %d", nextJoin);
+	T(b->linkState == kLinkDown && !cl.downs, "the end of the old link was told as the new join's (%u)", cl.downs);
+	if (nextJoin == kWiFiOK) b->ctlLoop();
+	T(begunAt && begunAt - leftAt < 1000000000ull && cl.downs == 1 && cl.why == kWiFiErrUnsupported, "the next join did not begin within 1 s (%u, %d)", cl.downs, cl.why);
+	T(card_seen.bye == bye + 1, "%lu goodbyes to the access point", card_seen.bye - bye);
+	uint64_t next = begunAt - leftAt;
+	/* the same with the link up and the driver's thread not awake yet */
+	cl.onDown = nullptr; b->quitting = false; b->ctlBusy = false;
+	joined(); load = false; b->events = 0; bye = card_seen.bye;
+	kitOnSleep = tick; while (card_keeps()) IOSleep(1);
+	kitOnSleep = leaves; leftAt = 0; b->events = 0;
+	leaves(); b->ctlLoop();
+	T(nextJoin == kWiFiOK && cl.downs == 1 && cl.why == kWiFiErrUnsupported && card_seen.bye == bye + 1, "leave and join with the link up: %d, %u, %d, %lu goodbyes", nextJoin, cl.downs, cl.why, card_seen.bye - bye);
+	/* and while the join before still looks for its network: that it was not found is no news either */
+	cl.onDown = nullptr; b->quitting = false; b->ctlBusy = false; leftAt = 0; b->events = 0;
+	WiFiJoinParams p = {}; p.ssidLen = 1; p.ssid[0] = 'x'; p.channel = 36;
+	T(b->join(p) == kWiFiOK, "join");
+	b->ctlLoop();
+	T(nextJoin == kWiFiOK && cl.downs == 1 && cl.why == kWiFiErrUnsupported, "leave and join while the first one looks for its network: %d, %u, %d", nextJoin, cl.downs, cl.why);
+	cl.onDown = nullptr; b->quitting = false; b->ctlBusy = false; kitOnSleep = was; b->events = 0;
+	memset(&card_seen, 0, sizeof card_seen);
+	printf("left after message 1: over after %llu ms, the next join began after %llu ms\n", (unsigned long long)t / 1000000, (unsigned long long)next / 1000000);
+}
+
 static void newKey() { wpaSays = ANX_WPA_EV_SEND | ANX_WPA_EV_INSTALL_PTK | ANX_WPA_EV_DONE; b->eapolLen = 99; b->rekey(); }
 
 int main()
@@ -167,6 +225,7 @@ int main()
 	KIT_CHECK(b->attach(), "attach");
 	kitOnSleep = tick; card_on_sleep(tick); host_on_worker_sleep = slowCard; host_clock = [] { return kitNs; };
 	memcpy(b->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
+	leavesInHandshake();
 	joined();
 
 	settled = false;

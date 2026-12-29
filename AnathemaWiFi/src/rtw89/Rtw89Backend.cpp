@@ -228,6 +228,7 @@ private:
 	/* under evLock */
 	uint32_t events = 0;
 	Req req = REQ_NONE;
+	bool leaveFirst = false;        /* the join that waits took the place of a leave */
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
 	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
@@ -282,8 +283,10 @@ private:
 	int restartIfNeeded();
 	int doScan(const WiFiScanRequest &q);
 	bool joinCancelled();
+	bool joinWaits();
 	int doJoin(const WiFiJoinParams &p);
 	int shake();
+	int shakeHands();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int changePairwise(const uint8_t *key, uint32_t len);
 	void doDisconnect(uint16_t reason, bool sendDeauth);
@@ -971,7 +974,8 @@ void Rtw89Backend::setLink(uint32_t state, int reason)
 		keyingSince = nowMs();
 	sayAt = state == kLinkUp ? nowMs() + 30000 : 0;
 	txGateFor(state, openNet, keysSet);
-	client->wifiLinkChanged(state, reason);
+	if (state != kLinkDown || !joinWaits())
+		client->wifiLinkChanged(state, reason);
 }
 
 /* the caller has sent what still goes out under the keys before */
@@ -1005,6 +1009,15 @@ bool Rtw89Backend::joinCancelled()
 	return r || !up;
 }
 
+/* the next join is accepted already: the end of the link before it is no news, the front end would take it for the new join's */
+bool Rtw89Backend::joinWaits()
+{
+	IOLockLock(evLock);
+	bool r = req == REQ_JOIN;
+	IOLockUnlock(evLock);
+	return r;
+}
+
 int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 {
 	if (linkState != kLinkDown)
@@ -1024,7 +1037,7 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 	}
 	/* (one channel takes a tenth of a second, and a beacon can be missed) */
 	int scanned = -1;
-	for (int i = 0; !b && i < (ch ? 3 : 1); i++) {
+	for (int i = 0; !b && i < (ch ? 3 : 1) && !joinCancelled(); i++) {
 		WiFiScanRequest q;
 		bzero(&q, sizeof q);
 		memcpy(q.ssid, p.ssid, p.ssidLen);
@@ -1190,9 +1203,19 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 /* the 4-way handshake: as long as wpa_supplicant gives it, since an AP says each of its messages again for seconds */
 int Rtw89Backend::shake()
 {
+	int r = shakeHands();
+	IOLockLock(evLock);
+	if (req != REQ_NONE)            /* its event was taken in there: ctlLoop() still has to see it */
+		events |= EV_REQUEST;
+	IOLockUnlock(evLock);
+	return r;
+}
+
+int Rtw89Backend::shakeHands()
+{
 	uint64_t deadline = nowMs() + kKeyingMs;
 	while (nowMs() < deadline && !wpa.done) {
-		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_FW_ERROR | EV_CSA | EV_QUIT, 500);
+		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_FW_ERROR | EV_CSA | EV_QUIT | EV_REQUEST, 500);
 		if (got & (EV_FW_ERROR | EV_QUIT)) {
 			post(got & (EV_FW_ERROR | EV_QUIT));
 			doDisconnect(1, false);
@@ -1201,6 +1224,11 @@ int Rtw89Backend::shake()
 		if (got & (EV_DEAUTH | EV_CSA)) {
 			doDisconnect(got & EV_DEAUTH ? deauthReason : 4, false);
 			return kWiFiErrAuth;
+		}
+		if (joinCancelled()) {          /* ctlLoop() carries out what was asked instead */
+			LOG("join: called off during the 4-way handshake");
+			doDisconnect(3 /* leaving */, true);
+			return kWiFiErrTimeout;
 		}
 		if (!(got & EV_EAPOL))
 			continue;
@@ -1515,6 +1543,14 @@ void Rtw89Backend::ctlLoop()
 			continue;
 		}
 		IOLockLock(evLock);
+		if (req == REQ_JOIN && leaveFirst) {
+			uint16_t why = discReason;
+			leaveFirst = false;
+			IOLockUnlock(evLock);
+			if (linkState != kLinkDown)
+				doDisconnect(why, true);
+			IOLockLock(evLock);
+		}
 		Req r = req;
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
@@ -1535,7 +1571,7 @@ void Rtw89Backend::ctlLoop()
 			int e = doJoin(jp);
 			if (e && linkState != kLinkDown)
 				setLink(kLinkDown, e);
-			else if (e)
+			else if (e && !joinWaits())
 				client->wifiLinkChanged(kLinkDown, e);
 			if (e)
 				anxWipe(&wpa, sizeof wpa);
@@ -1602,7 +1638,9 @@ int Rtw89Backend::join(const WiFiJoinParams &p)
 	if (!up) return kWiFiErrNotUp;
 	if (p.ssidLen == 0 || p.ssidLen > kWiFiMaxSSID) return kWiFiErrInval;
 	IOLockLock(evLock);
-	if (req != REQ_NONE) { IOLockUnlock(evLock); return kWiFiErrBusy; }
+	/* (macOS asks for the next network right behind its leave) */
+	if (req != REQ_NONE && req != REQ_DISCONNECT) { IOLockUnlock(evLock); return kWiFiErrBusy; }
+	leaveFirst = req == REQ_DISCONNECT;
 	joinReq = p;
 	joinReq.extraIEs = nullptr;
 	joinReq.extraIEsLen = 0;

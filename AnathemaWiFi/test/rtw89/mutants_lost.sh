@@ -1,5 +1,5 @@
 #!/bin/bash
-# mutants_lost.sh: each rule about lost release reports and slow links taken out once; test_sending must notice every time
+# mutants_lost.sh: each rule about lost release reports, slow links and a leave in the middle of a join taken out once; test_sending must notice every time
 # (or test_radio, for the rules about a new start).
 # Called by run.sh: O and OBJ, its objects, CARD, RTW89_FW
 cd "$(dirname "$0")/../.." || exit 1
@@ -41,5 +41,11 @@ try $S 'nobody goes on once there is room' 'if (S.capped && S.in_flight < S.mete
 try $S 'what waits goes out under the old key' 'S.changing = S.joined;' ''
 try $B 'a new start waits for the end of a scan' 'if (!got && rightAgain())' 'if (false)' radio
 try $B 'a new start whenever the driver wants one' '|| !deaf.restartRight(nowMs())' '' radio
+try $B 'the handshake goes on after a leave' 'if (joinCancelled()) {          /* ctlLoop()' 'if (false) {          /* ctlLoop()'
+try $B 'a join right behind a leave is refused' 'req != REQ_NONE && req != REQ_DISCONNECT' 'req != REQ_NONE'
+try $B 'the old link ends in the name of the new join' 'state != kLinkDown || !joinWaits()' 'true'
+try $B 'the old join fails in the name of the new one' 'else if (e && !joinWaits())' 'else if (e)'
+try $B 'the leave before the join is forgotten' 'leaveFirst = req == REQ_DISCONNECT' 'leaveFirst = false'
+try $B 'the handshake swallows the next request' 'if (req != REQ_NONE)            /* its event' 'if (false)            /* its event'
 [ $bad = 0 ] && echo "rtw89 mutants_lost: $n of $n caught"
 exit $bad
