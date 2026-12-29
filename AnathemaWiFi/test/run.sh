@@ -86,7 +86,7 @@ clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -
 ASAN_OPTIONS=detect_leaks=0 "$t/test_bounds"
 # the tester report: no names, no addresses
 sh test/test_report.sh
-# Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
+# Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin and its like runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
 # its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)
 bash test/rtw88/run.sh || { [ $? = 2 ] && [ -z "${RTW88_FW:-}" ]; }	# 2: only compiled, for want of the firmware; it has said so
