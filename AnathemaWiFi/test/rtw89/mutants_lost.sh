@@ -39,6 +39,9 @@ try $S 'any EAPOL frame in clear' 'p[8 + 1] == 3 &&' '' $A
 try $S 'a short one' 's->len >= hl + 8 + 99' 's->len >= hl + 8 + 90' $A
 try $S 'in clear when the access point has the key' '!S.secure || S.ap_keyed ||' '!S.secure ||' $A
 try $S 'an answer in clear when the access point has the key' $'\t\t\tS.clear_answer = false;' ';' $A
+L='LOG("EAPOL-Key from the AP while up (%zu bytes): events 0x%x", inLen, ev);'
+try $B 'one with a wrong MIC is answered' "$L" 'if (ev & ANX_WPA_EV_BAD_MIC) ev |= ANX_WPA_EV_SEND;' $A
+try $B 'one with a wrong MIC ends the link' "$L" 'if (ev & ANX_WPA_EV_BAD_MIC) ev |= ANX_WPA_EV_BAD_IE;' $A
 try $S 'the next link has the last one'"'"'s key' 'S.secure = S.keyless = S.ap_keyed =' 'S.secure = S.keyless =' $A
 [ -z "${MESSAGE4:-}" ] || { [ $bad = 0 ] && echo "rtw89 mutants_lost, message 4, RTL${CARD}E: $n of $n caught"; exit $bad; }
 if [ $CARD != 8852C ]; then		# these cards' own: they leave the CCMP header to the driver. (The rest is the same code for all cards)

@@ -250,6 +250,12 @@ static void message4Lost()
 		T(came(), "message 3, repeated in clear (%d), is dropped", j + 1);
 		sent(1, 1, "message 3 repeated in clear");
 	}
+	wpaSays = ANX_WPA_EV_BAD_MIC;                           /* a stranger's: handed on, for only its MIC tells, and not answered */
+	card_hears(me, ap, ap, 7, false, 0, m3, sizeof m3); came();
+	sent(0, 0, "message 3 with a wrong MIC");
+	T(b->linkState == kLinkUp, "a stranger's message 3 ends the link");
+	if (b->linkState != kLinkUp) return;
+	wpaSays = ANX_WPA_EV_SEND | ANX_WPA_EV_DONE;
 	card_hold(true);                                        /* the answer waits for the end of a scan */
 	card_hears(me, ap, ap, 7, false, 0, m3, sizeof m3); came();
 	card_hold(false); sent(1, 1, "the answer behind a scan");

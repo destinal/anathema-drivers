@@ -158,6 +158,13 @@ int main(void)
 		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
 		check(ev == ANX_WPA_EV_IGNORED, "replayed message 3 ignored", ev);
 
+		/* somebody else's message 3, a key message in clear with a made-up counter: no answer, and nothing is remembered of it */
+		len = ap_packet(pkt, ptk, INFO_MSG3, 9, anonce, kd, n);
+		pkt[90] ^= 1;
+		rlen = 0;
+		ev = anx_wpa_input(&w, pkt, len, reply, &rlen);
+		check(ev == ANX_WPA_EV_BAD_MIC && !rlen && w.replay == 2, "message 3 with a wrong MIC changes nothing and gets no answer", ev);
+
 		/* CVE-2017-13077/13080: message 4 was lost, the AP sends message 3 again with the next replay counter. It is
 		 * answered, and neither key is installed a second time */
 		len = ap_packet(pkt, ptk, INFO_MSG3, 3, anonce, kd, n);
