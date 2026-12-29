@@ -1321,6 +1321,25 @@ static void dies_leaving(struct rtw_sta_bss *b)
 	rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); gone(__LINE__); walk();
 }
 
+/* a request without a piece of its size takes the smallest one that will do, whichever was given back first: else the largest is gone when it is asked for */
+static void smallest_piece(void)
+{
+	static const size_t kept[2][3] = { { 26624, 16384, 8192 }, { 8192, 16384, 26624 } };
+	for (int o = 0; o < 2; o++) {
+		void *p[3]; dma_addr_t a[3], x, y; size_t big = 26624;
+		gone(__LINE__);
+		host_dma_fail = 0;
+		for (int i = 0; i < 3; i++) OK((p[i] = dma_alloc_coherent(NULL, kept[o][i], &a[i], 0)) != NULL);
+		for (int i = 0; i < 3; i++) dma_free_coherent(NULL, kept[o][i], p[i], a[i]);
+		host_dma_fail = -1;					/* nothing new to be had from here */
+		void *small = dma_alloc_coherent(NULL, 4104, &x, 0), *large = dma_alloc_coherent(NULL, big, &y, 0);
+		OK(small && x == a[o ? 0 : 2]);
+		OK(large && y == a[o ? 2 : 0]);
+		dma_free_coherent(NULL, 4104, small, x); dma_free_coherent(NULL, big, large, y);
+		host_dma_fail = 0; gone(__LINE__);
+	}
+}
+
 #include "nomem.h"
 int main(void)
 {
@@ -1396,10 +1415,11 @@ int main(void)
 	rtw_sta_remove(); gone(__LINE__); walk(); OK(master_on >= 3 && master_off >= 3);
 	vanished = false; last_irqs = 0;
 	if (!getenv("WORKS")) test_nomem(&b);
-	{ int only = getenv("WORKS") ? *getenv("WORKS") - 48 : 0;	/* 1, 2, 3: one of them */
+	{ int only = getenv("WORKS") ? *getenv("WORKS") - 48 : 0;	/* 1 to 4: one of them */
 	if (!only || only == 1) crash_sending(&b);
 	if (!only || only == 2) works_left(&b);
-	if (!only || only == 3) dies_leaving(&b); }
+	if (!only || only == 3) dies_leaving(&b);
+	if (!only || only == 4) smallest_piece(); }
 	printf("rtw89 pci: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 	exit(sentEnd("rtw89 unset", 500) || bad || faults);
 }

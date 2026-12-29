@@ -232,9 +232,10 @@ static u8 *blk_new(size_t n, u64 *bus)
 		return NULL;
 	for (i = 0; i < nspare && spare[i].n != n; i++)
 		;
-	if (i == nspare && n > 4096)		/* the rings of a card with fewer queues (RTL8852B): the piece kept for the largest will do */
-		for (i = 0; i < nspare && !(spare[i].n > n && spare[i].n < 65536); i++)
-			;
+	if (i == nspare && n > 4096)		/* the rings of a card with fewer queues (RTL8852B): the smallest larger piece, the largest one is wanted too */
+		for (unsigned k = 0; k < nspare; k++)
+			if (spare[k].n > n && spare[k].n < 65536 && (i == nspare || spare[k].n < spare[i].n))
+				i = k;
 	if (i < nspare) {
 		b = spare[i];
 		spare[i] = spare[--nspare];

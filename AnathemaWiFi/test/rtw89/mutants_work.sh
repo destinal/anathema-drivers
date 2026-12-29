@@ -1,5 +1,5 @@
 #!/bin/bash
-# mutants_work.sh: each rule that keeps a work from outliving the driver's memory taken out once, and the one that keeps the card from going deaf; test_pci must notice every time.
+# mutants_work.sh: each rule that keeps a work from outliving the driver's memory taken out once, the one that keeps the card from going deaf, and the one that picks a piece of memory; test_pci must notice every time.
 # Called by run.sh: O and OBJ, its objects, CARD, RTW89_FW
 cd "$(dirname "$0")/../.." || exit 1
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; d=$r/AnathemaWiFi; bad=0; n=0
@@ -16,7 +16,7 @@ try() {         # FILE, WHAT, the text, what it becomes
 	esac
 	nice -n 39 clang $F -DCARD_$CARD -c "$d/test/rtw89/test_pci.c" -o "$d/t.o" &&
 	nice -n 39 clang -fsanitize=address,undefined $objs "$d/t.o" -lpthread -o "$d/m" || { echo "does not build: $2"; bad=1; }
-	for w in 1 2 3; do
+	for w in 1 2 3 4; do
 		WORKS=$w ASAN_OPTIONS=detect_leaks=0 timeout 200 "$d/m" > "$d/log" 2>&1 || { seen="part $w: $(grep -aEm1 'AddressSan|^FAIL|runtime error' "$d/log" | cut -c1-110)"; break; }
 	done
 	[ -n "$seen" ] && echo "  caught: $2, $seen" || { echo "NOT caught: $2"; bad=1; }
@@ -41,5 +41,6 @@ try $L 'a running work is not waited for' '(void)WAIT(&q->running, q->running !=
 			i = -1;' 'break;'
 try $L 'what queued itself meanwhile stays' 'i = -1;				/* it may' '/* it may'
 try $L 'nothing is forgotten at all' '(uintptr_t)w - (uintptr_t)mem < size' 'false'
+try $L 'a small request takes the first larger piece, not the smallest' '(i == nspare || spare[k].n < spare[i].n)' 'i == nspare'
 [ $bad = 0 ] && echo "rtw89 mutants_work, $CARD: $n of $n caught"
 exit $bad
