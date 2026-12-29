@@ -581,7 +581,8 @@ static inline struct sk_buff *skb_dequeue(struct sk_buff_head *q)
 #define skb_queue_len(q) ((q)->qlen)
 #define skb_queue_empty(q) ((q)->qlen == 0)
 static inline void skb_queue_purge(struct sk_buff_head *q) { struct sk_buff *s; while ((s = skb_dequeue(q))) kfree_skb(s); }
-static inline void rtw_skb_splice(struct sk_buff_head *l, struct sk_buff_head *h, struct sk_buff *after)
+/* (the head of a list stands in for a buffer, as everywhere here; the sanitizer's complaint about its size hid what a test really found) */
+__attribute__((no_sanitize("object-size"))) static inline void rtw_skb_splice(struct sk_buff_head *l, struct sk_buff_head *h, struct sk_buff *after)
 { if (l->qlen) { struct sk_buff *n = after->next; l->next->prev = after; after->next = l->next; l->prev->next = n;
 	n->prev = l->prev; h->qlen += l->qlen; skb_queue_head_init(l); } }
 #define skb_queue_splice_init(l, h) rtw_skb_splice(l, h, RTW_SKB(h))
