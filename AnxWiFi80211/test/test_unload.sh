@@ -20,8 +20,10 @@ if [ "$1" = mutants ]; then
 log pipe owned by the controller|s/(logPipe = anx_CCPipe_withOwnerNameCapacity\()pipeHome/${1}this/
 data pipe owned by the controller|s/(dataPipe = anx_CCPipe_withOwnerNameCapacity\()pipeHome/${1}this/
 the timers on the queue the family uses|s/withOwnerNameCapacity\(pipeHome, owner, "StateSnapshots"/withOwnerNameCapacity(bus, owner, "StateSnapshots"/
-pipes stopped by hand after terminate(), as before|s/\tterminate\(\); [^\n]*\n/\tIOService *u[2] = { user[0], user[1] };\n\tterminate();\n\tfor (auto *s : u)\n\t\tif (s)\n\t\t\tanx_CCPipe_stopPipe(OSDynamicCast(CCPipe, s));\n/; s/(\tfor \(auto &u : user\)\n\t\tif \(IOService \*s = u\)\n\t\t\tclose\(s\);\n)(.*?\tterminate\(\);\n)/$2$1/s
+pipes stopped by hand after terminate(), as before|s/\tterminate\(\); [^\n]*\n/\tIOService *u[2] = { user[0], user[1] };\n\tterminate();\n\tfor (auto *s : u)\n\t\tif (s)\n\t\t\tanx_CCPipe_stopPipe(OSDynamicCast(CCPipe, s));\n/; s/(\tfor \(auto &u : user\)\n\t\tif \(IOService \*s = u\) \{\n.*?\t\t\}\n)(.*?\tterminate\(\);\n)/$2$1/s
 pipes stopped by hand instead of closed|s/\t\t\tclose\(s\);/\t\t\tanx_CCPipe_stopPipe(OSDynamicCast(CCPipe, s));/
+capture of a waiting report left|s/\t\t\tanx_CCPipe_releaseCapture\(\(CCPipe \*\)s\);\n//
+capture taken from the first pipe only|s/\t\t\tanx_CCPipe_releaseCapture\(\(CCPipe \*\)s\);\n/\t\t\tif (s == user[0])\n\t\t\t\tanx_CCPipe_releaseCapture((CCPipe *)s);\n/
 pipes never closed|s/\t\t\tclose\(s\);/\t\t\t(void)s;/
 only one pipe closed|s/\t\t\tclose\(s\);/\t\t\t{ close(s); break; }/
 pipes not kept open|s/if \(!open\(s\)\)/if (false)/

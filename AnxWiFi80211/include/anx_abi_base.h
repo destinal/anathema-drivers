@@ -67,6 +67,7 @@ extern "C++" void anx_CCFaultReporter_freeResources(CCFaultReporter *self) __asm
  * that is never started has no notify timer, and the first fault report panics in enqueueBlob (06 §3.4). */
 extern "C++" bool anx_CCPipe_startPipe(CCPipe *self) __asm__("__ZN6CCPipe9startPipeEv");
 extern "C++" void anx_CCPipe_stopPipe(CCPipe *self) __asm__("__ZN6CCPipe8stopPipeEv");
+extern "C++" void anx_CCPipe_releaseCapture(CCPipe *self) __asm__("__ZN6CCPipe14releaseCaptureEv");
 /* the family's wrapper around a CCFaultReporter; this is what controller slot 432 returns (06 §3.1 step 6) */
 class IO80211FaultReporter : public OSObject {};
 extern "C++" IO80211FaultReporter *anx_IO80211FaultReporter_allocWithParams(CCFaultReporter *r)

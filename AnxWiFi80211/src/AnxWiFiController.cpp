@@ -202,15 +202,20 @@ bool AnxPipeHome::startPipe(CCPipe *p)
 	return true;
 }
 
-/* The controller calls this last, when nobody logs or reports any more. IOKit then calls each pipe's own stop(), which takes
- * its notify timer off our work loop, and frees it with the reports that still wait. No stopPipe() here: it detaches the
- * pipe at once, and IOKit does not call stop() for a client that is no longer attached. The timer of a waiting report then
- * stayed, and with it the pipe and we ("in use or retained"), or it fired into a freed pipe (panic). */
+/* The controller calls this last, when nobody logs or reports any more. With its first report a pipe makes a CCCapture,
+ * and the two hold each other. macOS's reader ends that when it lets go of the pipe; with nobody reading, the pipe and we
+ * stayed for good and the kext was "in use or retained". releaseCapture() is CoreCapture's call for the pipe's owner: it
+ * does nothing without a CCCapture or while a report is being written. IOKit then calls each pipe's own stop(), which takes
+ * its notify timer off our work loop, and the pipe goes with the reports that still wait. No stopPipe() here: it detaches
+ * the pipe at once, IOKit does not call stop() for a client that is no longer attached, and the timer of a waiting report
+ * fired into a freed pipe (panic). */
 void AnxPipeHome::end()
 {
 	for (auto &u : user)
-		if (IOService *s = u)
+		if (IOService *s = u) {
+			anx_CCPipe_releaseCapture((CCPipe *)s);
 			close(s);
+		}
 	terminate();                             /* the pipes with us; after a failed start the bus stays, and would keep us */
 }
 

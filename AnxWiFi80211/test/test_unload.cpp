@@ -186,16 +186,22 @@ struct CCPipe : IOService {
 	/* the only thing that ends the notify timer; a second time, or with the timer gone, is a page fault */
 	void stop(IOService *) override
 	{
+		if (daemon) releaseCapture();
 		CHECK(!stopRan); stopRan = torn = true; notifyAt = 0; timer = false;
 		if (t) { on->removeEventSource((Source *)t); OSSafeReleaseNULL(t); }
 	}
-	void written() { if (data && daemon) return; waiting = data; if (started && !torn) notifyAt = clockMs + 1000; }
+	/* seen in 27.3: with the first report the pipe makes a CCCapture. The two hold each other, and stop() does not part them: only the
+	 * reader does when it closes its connection (IOKit ends that before the pipe), or releaseCapture() */
+	Obj *capture = nullptr;
+	void captured() { if (data && !capture) { capture = new Obj("capture"); retain(); } }
+	void releaseCapture() { if (capture) { OSSafeReleaseNULL(capture); release(); } }
+	void written() { captured(); if (data && daemon) return; waiting = data; if (started && !torn) notifyAt = clockMs + 1000; }
 	const void *metaCast(const char *n) override { return strcmp(n, "CCPipe") ? nullptr : this; }
 	CCPipe(IOService *o, const char *n) : IOService(n), owner(o) { attach(o); o->retain(); registerService(); all.push_back(this); }
 	void canTerminate() override { CHECK(started); }                 /* page fault in macOS */
 	void free() override
 	{
-		CHECK(!timer); CHECK(!armed());                          /* fires on a freed pipe */
+		CHECK(!capture); CHECK(!timer); CHECK(!armed());                          /* fires on a freed pipe */
 		all.erase(std::find(all.begin(), all.end(), this)); owner->release(); IOService::free();
 	}
 };
@@ -263,6 +269,7 @@ static bool anx_CCPipe_startPipe(CCPipe *p) {
 }
 /* seen in 27.3: the pipe has no provider any more when this returns; its timer stays */
 [[maybe_unused]] static void anx_CCPipe_stopPipe(CCPipe *p) { p->torn = true; p->detach(p->provider); }
+[[maybe_unused]] static void anx_CCPipe_releaseCapture(CCPipe *p) { p->retain(); p->releaseCapture(); p->release(); }
 
 typedef unsigned IOOptionBits;
 struct AnxWiFiBus : IOService {
@@ -446,8 +453,8 @@ static void endedTwice()
 {
 	now = "end() twice"; auto *pci = new IOPCIDevice; auto *bus = new AnxWiFiBus(pci); auto *h = AnxPipeHome::on(bus);
 	auto *p = anx_CCPipe_withOwnerNameCapacity(h, "", "StateSnapshots", nullptr);
-	CHECK(h->startPipe(p)); p->waiting = true; p->notifyAt = clockMs + 1000;
-	h->end(); h->end(); p->release(); h->release(); IOSleep(3000);
+	CHECK(h->startPipe(p)); CCPipe::daemon = false; p->written();
+	h->end(); h->end(); p->release(); h->release(); IOSleep(3000); CCPipe::daemon = true;
 	bus->terminate(true); bus->release();
 	if (left()) { CHECK(!"in use or retained"); show(); live.clear(); }
 	pci->release();
