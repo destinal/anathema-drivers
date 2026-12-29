@@ -70,7 +70,6 @@ struct AnxWiFiController : Controller {
 	Timer *nameTimer = nullptr, *repostTimer = nullptr, *joinTimer = nullptr, *testTimer = nullptr, *restartTimer = nullptr, *lqmTimer = nullptr;
 	void *testCall = nullptr, *evSource = nullptr;
 	void detachInterface(AnxStaInterface *, bool) { letGo++; }
-	void stopCoreCapture() {}
 	void teardown(IOService *provider);
 };
 #define super std::remove_reference_t<decltype(*this)>::super

@@ -35,14 +35,36 @@ public:
 	void stop(IOService *provider) override;
 	void free() override;
 	IOWorkLoop *getWorkLoop() const override { return (IOWorkLoop *)wq; }
-	/* The controller's CoreCapture pipes keep us open for as long as it needs them: see createCoreCapture() */
+	IOPCIDevice *pci = nullptr;
+	IO80211WorkQueue *wq = nullptr;
+};
+
+/* A work loop that knows the timers put on it and can end them for good, whoever they belong to */
+class AnxPipeLoop : public IOWorkLoop {
+	OSDeclareDefaultStructors(AnxPipeLoop)
+public:
+	IOReturn addEventSource(IOEventSource *source) override;
+	void endTimers();
+private:
+	OSArray *timers = nullptr;
+};
+
+/* The owner of one controller's CoreCapture pipes, between them and the bus: see createCoreCapture() */
+class AnxPipeHome : public IOService {
+	OSDeclareDefaultStructors(AnxPipeHome)
+public:
+	static AnxPipeHome *on(IOService *bus);
+	bool startPipe(CCPipe *p);
+	void end();
+	void free() override;
+	IOWorkLoop *getWorkLoop() const override { return loop; }
+	/* the pipes keep us open for as long as the controller needs them */
 	bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
 	void handleClose(IOService *forClient, IOOptionBits options) override;
 	bool handleIsOpen(const IOService *forClient) const override;
-	IOPCIDevice *pci = nullptr;
-	IO80211WorkQueue *wq = nullptr;
-	volatile SInt32 ifaces = 0;                     /* interfaces not freed yet: see stopCoreCapture() */
+	AnxPipeLoop *loop = nullptr;
 private:
+	CCPipe *pipe[2] = {};
 	IOService *user[2] = {};
 };
 
@@ -144,7 +166,6 @@ private:
 	void postJoinFailure(uint16_t status, int linkDownReason);
 	void postDriverAvailable(bool up);
 	bool createCoreCapture();
-	void stopCoreCapture();
 	void channelList(uint8_t *out, int *n) const;
 
 	AnxWiFiBus *bus = nullptr;
@@ -156,6 +177,7 @@ private:
 	uint8_t stationMac[6] = {};
 	IOPCIDevice *pci = nullptr;
 	IO80211WorkQueue *wq = nullptr;
+	AnxPipeHome *pipeHome = nullptr;
 	CCPipe *logPipe = nullptr, *dataPipe = nullptr;
 	CCStream *logStream = nullptr, *dataStream = nullptr;
 	CCFaultReporter *faultReporter = nullptr;
@@ -177,7 +199,6 @@ private:
 	void radioIsUp();
 	anxwifi::WiFiStats lqmPrev{};
 	uint32_t lqmCount = 0;
-	bool logStarted = false, dataStarted = false;   /* the CoreCapture pipes */
 	/* how far start() got, for teardown() */
 	bool baseStarted = false, ifaceAttached = false, ifaceInFamily = false, ifaceStarted = false;
 	void teardown(IOService *provider);
