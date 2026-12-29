@@ -243,14 +243,14 @@ tables for "worldwide". `net.anxwifi.country` is not used.
 **The RTL8852CE was tested only in QEMU, on our own model of the chip, with Realtek's real firmware file downloaded to it. No real card has run this
 yet.** The commands the driver gives the firmware were compared byte by byte with those of unchanged Linux on the same model.
 
-**The RTL8852AE has never run at all: on no card, and in no virtual machine (the model is of the RTL8852CE).** Its code builds and passes the
+**The RTL8852AE was tested only in QEMU too, on a model of its own. No real card has run this yet.** Its code also passes the
 host tests, where Realtek's own code for the chip and the real firmware file meet a made-up card (`test/rtw89`). Three things are different in
 our part: this chip does not make the CCMP header of an encrypted frame, so the driver puts it in; its firmware does not count the access point's
 beacons, so the driver does; and it knows one channel for the whole card instead of channel contexts.
 
 **The RTL8852BE ran in one HP 14 inch laptop** (10ec:b852, macOS 27.3, firmware 0.29.29.19), for one start: it joined a WPA2 network by itself
 after the restart and sent 8.7 GB to a PC on the same network in 271 s, about 32 MB/s, with no interface errors. An earlier run ended after about
-4.5 GB when the network was gone for a moment; a device without this driver lost it too, the cause is not known. Like the RTL8852AE this chip leaves
+4.5 GB; its tester thinks the PC that received the file was the cause. Like the RTL8852AE this chip leaves
 the CCMP header to the driver; its firmware counts beacons as the RTL8852CE's does. Not tested: WPA3, sleep, receiving a big file, hours of use,
 taking the driver out by hand, a card with 10ec:b85b.
 
