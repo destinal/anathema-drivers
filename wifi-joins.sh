@@ -27,7 +27,10 @@ function poll(  t, h, l, u, n, i, c, new, at) { "date +%H:%M:%S" | getline t; cl
 function hms(x) { while (x < 0) x += 86400; x -= int(x / 86400) * 86400; return sprintf("%02d:%02d:%05.2f", int(x / 3600), int(x / 60) % 60, int(x % 60 * 100) / 100) }
 BEGIN { seen = -1; do poll(); while (system("sleep 1; test -e " run) == 0); poll() }'; }
 
-facts() { awk '
+# (`log show --end` gives some of what came after it, too: seen on 27.3)
+facts() { awk -v end="${1:-}" '
+end != "" && /^[0-9-]+ [0-9:.]+/ && substr($0, 1, 19) >= end { next }
+
 function out(s) { if (s ~ /[0-9a-fA-F][0-9a-fA-F]:[0-9a-fA-F][0-9a-fA-F]:/) return   # an address: cannot happen, and if it does it stays out
 	if (scans) { x = scans; scans = 0; say("driver: " x " scans, the last heard " heard " networks") }
 	say(s) }
@@ -96,7 +99,7 @@ head() {
 	function flush() { if (v["class-code"] == "008002") print "Wi-Fi card " le(v["vendor-id"]) ":" le(v["device-id"]) " rev " substr(v["revision-id"], 1, 2); split("", v) }
 	END { flush() }'; }
 
-if [ -n "$t" ]; then { echo "== from now on"; facts < "$t"; } > "$out"; exit; fi
+if [ -n "$t" ]; then { echo "== from now on"; facts "${WIFI_JOINS_END:-}" < "$t"; } > "$out"; exit; fi
 w=$(mktemp -d /tmp/wifi-joins.XXXXXX) || exit 1; mkfifo -m 600 "$w/p" || exit 1; : > "$w/run"; L=
 end() { [ -z "$L" ] || kill "$L" 2>/dev/null; rm -f "$w/p" "$w/run"; rmdir "$w" 2>/dev/null; }
 trap end EXIT; trap : INT
@@ -109,6 +112,6 @@ echo "wifi-joins: listening. Use the Wi-Fi as usual; when it has gone wrong (or 
 read -r -t "${WIFI_JOINS_SECONDS:-7200}" _
 rm -f "$w/run"; wait "$K"; { kill "$L"; wait "$L"; } 2>/dev/null; L=; wait "$A"
 echo "wifi-joins: looking at the last six hours before that, a few minutes at most"
-{ echo "== the six hours before, as far as macOS wrote it down (nothing of the driver)"; /usr/bin/log show --start "$from" --end "$now" --info --style compact --predicate "$P" 2>/dev/null | facts | grep -v "^-- "; head; } >> "$out" 2>/dev/null
+{ echo "== the six hours before, as far as macOS wrote it down (nothing of the driver)"; /usr/bin/log show --start "$from" --end "$now" --info --style compact --predicate "$P" 2>/dev/null | facts "$now" | grep -v "^-- "; head; } >> "$out" 2>/dev/null
 [ -z "${SUDO_UID:-}" ] || chown "$SUDO_UID" "$out"
 echo "wifi-joins: wrote $out. Nothing was sent; read it before you pass it on"

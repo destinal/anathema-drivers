@@ -30,6 +30,8 @@ if [ -z "${SCRIPT:-}" ]; then
 	r=$(sed 's/^.* kernel.0:0. //' "$d/out" | tr '\n' ' '); [ "$r" = "AnxWiFi80211: one AnathemaWiFi: two AnxWiFi80211: three " ] && echo "ok   the kernel's buffer: each line of ours once" || { echo "FAIL the kernel's buffer gave: $r"; f=1; }
 	rm -f "$d/buf" "$d/k.sh" "$d/out" "$d/run"; rmdir "$d"
 fi
+# the look back ends where the listening began
+e=$(mktemp); WIFI_JOINS_TEST=joins/log WIFI_JOINS_END="2026-12-28 23:59:11" sh $S "$e"; grep -q 'auto-join found' "$e" && ! grep -q 'System Settings' "$e" && echo "ok   nothing of the listening again in the look back" || { echo "FAIL the look back goes on into the listening"; f=1; }; rm -f "$e"
 # would the test notice? the same with the lines the script hides let through
 if [ -z "${SCRIPT:-}" ]; then
 	m=$(mktemp); sed 's/hidden++; next }/hidden++; out("driver: " s); next }/' $S > "$m"; cmp -s $S "$m" && { echo "FAIL the planted fault changes nothing"; f=1; }
