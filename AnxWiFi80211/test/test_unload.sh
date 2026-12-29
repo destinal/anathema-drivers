@@ -19,20 +19,14 @@ if [ "$1" = mutants ]; then
 	done <<'M'
 log pipe owned by the controller|s/(logPipe = anx_CCPipe_withOwnerNameCapacity\()pipeHome/${1}this/
 data pipe owned by the controller|s/(dataPipe = anx_CCPipe_withOwnerNameCapacity\()pipeHome/${1}this/
-pipes only stopped, not terminated|s/\ts->terminate\(\);/\t(void)s;/g
-the pipes' timers not ended|s/\tloop->endTimers\(\);\n//
-the pipes' timers ended after the pipes|s/\tloop->endTimers\(\);\n(.*?)(\tterminate\(\);)/$1\tloop->endTimers();\n$2/s
-their loop does not know them|s/if \(OSDynamicCast\(IOTimerEventSource, source\)\) \{/if (false) {/
-only the first timer ended|s/\t\t\tt->disable\(\);/\t\t\t{ t->disable(); break; }/
-timers ended with the gate open|s/(void AnxPipeLoop::endTimers\(\)\n\{\n)\tcloseGate\(\);\n/$1/
 the timers on the queue the family uses|s/withOwnerNameCapacity\(pipeHome, owner, "StateSnapshots"/withOwnerNameCapacity(bus, owner, "StateSnapshots"/
-terminated after the stop|s/(\t\t\ts->terminate\(\);\n)(\t\t\tanx_CCPipe_stopPipe\(p\);\n)/$2$1/
+pipes stopped by hand after terminate(), as before|s/\tterminate\(\); [^\n]*\n/\tIOService *u[2] = { user[0], user[1] };\n\tterminate();\n\tfor (auto *s : u)\n\t\tif (s)\n\t\t\tanx_CCPipe_stopPipe(OSDynamicCast(CCPipe, s));\n/; s/(\tfor \(auto &u : user\)\n\t\tif \(IOService \*s = u\)\n\t\t\tclose\(s\);\n)(.*?\tterminate\(\);\n)/$2$1/s
+pipes stopped by hand instead of closed|s/\t\t\tclose\(s\);/\t\t\tanx_CCPipe_stopPipe(OSDynamicCast(CCPipe, s));/
+pipes never closed|s/\t\t\tclose\(s\);/\t\t\t(void)s;/
+only one pipe closed|s/\t\t\tclose\(s\);/\t\t\t{ close(s); break; }/
 pipes not kept open|s/if \(!open\(s\)\)/if (false)/
-pipes never closed|s/\t\t\tclose\(s\);\n//
 their owner takes one user only|s/for \(auto &u : user\)\n\t\tif \(forClient && !u\)/for (auto &u : user)\n\t\tif (forClient \&\& !u \&\& !user[0])/
 their owner forgets no user|s/(\t\tif \(u == forClient\) \{\n)\t\t\tu = nullptr;\n/$1/
-pipes not stopped|s/\t\t\tanx_CCPipe_stopPipe\(p\);\n//
-only one pipe ended|s/(\t\t\tanx_CCPipe_stopPipe\(p\);\n)/$1\t\t\tbreak;\n/
 pipes never ended|s/\tif \(home\)\n\t\thome->end\(\);\n//
 pipes ended before the family lets go of the controller|s/(\tsuper::free\(\);\n\tOSSafeReleaseNULL\(wrapper\);.*?)(\tif \(home\)\n\t\thome->end\(\);\n)/$2$1/s
 their owner left after a failed start|s/\tterminate\(\); [^\n]*\n//
@@ -68,7 +62,7 @@ grep -v '^#' "$osrc" > "$t/sleep_open.inc"
 { grep '^enum { kPipeNotifyMs' "$src" || true; body "$isrc" 'static IOReturn emptyGlue(' || true; body "$isrc" 'static void endGlue(' || true; body "$isrc" 'void AnxStaInterface::stop('
   body "$isrc" 'void AnxStaInterface::free('
   body "$src" 'static void terminatePipes(' || true
-  for f in 'IOReturn AnxPipeLoop::addEventSource(' 'void AnxPipeLoop::endTimers(' 'AnxPipeHome *AnxPipeHome::on(' 'void AnxPipeHome::free(' 'bool AnxPipeHome::handleOpen(' \
+  for f in 'AnxPipeHome *AnxPipeHome::on(' 'void AnxPipeHome::free(' 'bool AnxPipeHome::handleOpen(' \
     'void AnxPipeHome::handleClose(' 'bool AnxPipeHome::handleIsOpen(' 'bool AnxPipeHome::startPipe(' 'void AnxPipeHome::end('; do body "$src" "$f"; done
   body "$src" 'void AnxWiFiController::free('; body "$src" 'bool AnxWiFiController::createWorkQueue('; body "$src" 'bool AnxWiFiController::createCoreCapture('
   body "$src" 'IO80211FaultReporter *AnxWiFiController::getFaultReporterFromDriver('

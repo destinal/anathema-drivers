@@ -30,7 +30,6 @@ static uint64_t uptimeMs()
 }
 
 OSDefineMetaClassAndStructors(AnxWiFiBus, IOService)
-OSDefineMetaClassAndStructors(AnxPipeLoop, IOWorkLoop)
 OSDefineMetaClassAndStructors(AnxPipeHome, IOService)
 
 bool AnxWiFiBus::start(IOService *provider)
@@ -145,42 +144,15 @@ bool AnxWiFiController::createWorkQueue()
  * each pipe opens its owner, and end() closes it, from the controller's free().
  *
  * And their timers must end before they do. A report that comes when macOS's capture daemon has already let go of the pipe
- * stays in it, and the pipe tries again every second for as long as it lives (06 §3.4): no wait outlasts that, and
- * CoreCapture does not end the timer with the pipe (page fault in CCDataPipe::notifyTimeout, an RTL8852CE that read all ones
- * and was unloaded). The timers go to the work loop of the pipe's owner, so that is one of our own.
+ * stays in it, and the pipe tries again every second (06 §3.4), so no wait outlasts that. Only the pipe's own stop() ends the
+ * timer: see end(). The timer goes to the work loop of the pipe's owner, so that is one of our own.
  */
 enum { kPipeNotifyMs = 1000 };          /* 06 §3.2, +0x20 */
-
-IOReturn AnxPipeLoop::addEventSource(IOEventSource *source)
-{
-	closeGate();
-	if (OSDynamicCast(IOTimerEventSource, source)) {
-		if (!timers)
-			timers = OSArray::withCapacity(4);
-		if (!timers || !timers->setObject(source)) {
-			openGate();
-			return kIOReturnNoMemory;
-		}
-	}
-	openGate();
-	return IOWorkLoop::addEventSource(source);
-}
-
-/* With the gate closed: a handler that runs ends first, one that waits for the gate finds its timer disabled and does nothing */
-void AnxPipeLoop::endTimers()
-{
-	closeGate();
-	for (unsigned i = timers ? timers->getCount() : 0; i--; )
-		if (IOTimerEventSource *t = OSDynamicCast(IOTimerEventSource, timers->getObject(i)))
-			t->disable();
-	OSSafeReleaseNULL(timers);
-	openGate();
-}
 
 AnxPipeHome *AnxPipeHome::on(IOService *bus)
 {
 	AnxPipeHome *h = OSTypeAlloc(AnxPipeHome);
-	if (h && h->init() && (h->loop = OSTypeAlloc(AnxPipeLoop)) && h->loop->init() && h->attach(bus)) {
+	if (h && h->init() && (h->loop = IOWorkLoop::workLoop()) && h->attach(bus)) {
 		if (h->IOService::start(bus))
 			return h;
 		h->detach(bus);
@@ -225,29 +197,21 @@ bool AnxPipeHome::startPipe(CCPipe *p)
 	IOService *s = OSDynamicCast(IOService, p);
 	if (!s || !anx_CCPipe_startPipe(p))
 		return false;
-	for (auto &u : pipe)
-		if (!u) {
-			u = p;
-			break;
-		}
 	if (!open(s))
 		ALOG("a CoreCapture pipe could not be kept open");
 	return true;
 }
 
-/* The controller calls this last, when nobody logs or reports any more. It still holds the pipes. */
+/* The controller calls this last, when nobody logs or reports any more. IOKit then calls each pipe's own stop(), which takes
+ * its notify timer off our work loop, and frees it with the reports that still wait. No stopPipe() here: it detaches the
+ * pipe at once, and IOKit does not call stop() for a client that is no longer attached. The timer of a waiting report then
+ * stayed, and with it the pipe and we ("in use or retained"), or it fired into a freed pipe (panic). */
 void AnxPipeHome::end()
 {
-	loop->endTimers();
-	for (auto &u : pipe)
-		if (CCPipe *p = u) {
-			u = nullptr;
-			IOService *s = OSDynamicCast(IOService, p);
+	for (auto &u : user)
+		if (IOService *s = u)
 			close(s);
-			s->terminate();
-			anx_CCPipe_stopPipe(p);
-		}
-	terminate();                             /* after a failed start the bus stays, and would keep us */
+	terminate();                             /* the pipes with us; after a failed start the bus stays, and would keep us */
 }
 
 bool AnxWiFiController::createCoreCapture()

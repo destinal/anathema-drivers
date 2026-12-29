@@ -49,15 +49,8 @@ struct Obj {
 	virtual void free() { delete this; }
 };
 typedef Obj OSObject;
-struct Source : Obj { using Obj::Obj; bool posted = false; struct IOWorkLoop *on = nullptr; virtual void fire() {} virtual void disable() {} };
+struct Source : Obj { using Obj::Obj; bool posted = false; struct IOWorkLoop *on = nullptr; virtual void fire() {} };
 typedef Source IOEventSource;
-struct OSArray : Obj {
-	std::vector<Obj *> all; OSArray() : Obj("array") {}
-	static OSArray *withCapacity(int) { return new OSArray; }
-	bool setObject(Obj *o) { o->retain(); all.push_back(o); return true; }
-	unsigned getCount() { return all.size(); } Obj *getObject(unsigned i) { return all[i]; }
-	void free() override { for (auto *o : all) o->release(); Obj::free(); }
-};
 struct IOWorkLoop : Obj {
 	using Obj::Obj;
 	typedef std::function<IOReturn()> Action;
@@ -66,7 +59,7 @@ struct IOWorkLoop : Obj {
 	IOReturn runAction(IOReturn (*f)(OSObject *, void *, void *, void *, void *), OSObject *o) { gate++; IOReturn r = f(o, 0, 0, 0, 0); gate--; return r; }
 	bool inGate() { return gate > 0; }
 	void removeEventSource(void *) {}
-	bool init() { return true; } void closeGate() { gate++; } void openGate() { gate--; }
+	static IOWorkLoop *workLoop();
 	virtual IOReturn addEventSource(Source *s) { s->retain(); s->on = this; chain.push_back(s); return 0; }
 	void removeEventSource(Source *s) { auto i = std::find(chain.begin(), chain.end(), s); CHECK(i != chain.end()); chain.erase(i); s->release(); }
 	void turn()
@@ -99,8 +92,7 @@ struct IOInterruptEventSource : Source {
 	void enable() {} void interruptOccurred(void *, void *, int) { posted = true; }
 	void fire() override { act(owner, this, 1); }
 };
-/* disabled with the gate open, its handler may be running at that moment */
-struct IOTimerEventSource : Source { bool enabled = true; IOTimerEventSource() : Source("timer") {} void cancelTimeout() {} void disable() override { CHECK(!on || on->inGate()); enabled = false; } };
+struct IOTimerEventSource : Source { IOTimerEventSource() : Source("timer") {} void cancelTimeout() {} void disable() {} };
 #include "sleep_open.inc"
 struct IO80211WorkQueue : IOWorkLoop { IO80211WorkQueue() : IOWorkLoop("queue") {} };
 struct IOService : Obj {
@@ -153,8 +145,25 @@ struct IOService : Obj {
 		CHECK(!provider);                                        /* or it is never stopped: the card stays "going" for ever */
 		release();
 	}
+	static bool working; static std::vector<IOService *> later;
 	static void (*announced)();                                      /* what still happens between the end's announcement and the first stop */
-	void terminate() { if (inactive) return; canTerminate(); mark(); if (announced) { auto f = announced; announced = nullptr; f(); } finish(); }
+	/* terminate() only marks and queues; the terminating thread does the rest later. An unload asks for all of it at once, and then
+	 * is that thread: what our stop() and free() terminate meanwhile waits until they are back */
+	void terminate(bool synchronous = false)
+	{
+		if (inactive) return;
+		canTerminate(); mark();
+		if (announced) { auto f = announced; announced = nullptr; f(); }
+		retain(); later.push_back(this);
+		if (synchronous) worker();
+	}
+	static void worker()
+	{
+		if (working) return;
+		working = true;
+		while (!later.empty()) { IOService *s = later.front(); later.erase(later.begin()); s->finish(); s->release(); }
+		working = false;
+	}
 };
 struct OSIterator : Obj {
 	std::vector<IOService *> all; size_t at = 0;
@@ -162,7 +171,7 @@ struct OSIterator : Obj {
 	OSObject *getNextObject() { return at < all.size() ? all[at++] : nullptr; }
 	void free() override { for (auto *s : all) s->release(); Obj::free(); }
 };
-void (*IOService::announced)();
+void (*IOService::announced)(); bool IOService::working; std::vector<IOService *> IOService::later;
 OSIterator *IOService::getClientIterator() { return new OSIterator(clients); }
 struct IOPCIDevice : IOService { IOPCIDevice() : IOService("pci") {} };
 
@@ -172,8 +181,14 @@ struct CCPipe : IOService {
 	IOService *owner; bool started = false, timer = false, torn = false;
 	bool data = false, waiting = false; static bool daemon;          /* a report nobody has fetched; the capture daemon is connected */
 	IOTimerEventSource *t = nullptr; uint64_t notifyAt = 0; static std::vector<CCPipe *> all;
-	bool armed() { return notifyAt && !(t && !t->enabled); }
-	void stop(IOService *) override { torn = true; }
+	bool stopRan = false; IOWorkLoop *on = nullptr;
+	bool armed() { return notifyAt; }
+	/* the only thing that ends the notify timer; a second time, or with the timer gone, is a page fault */
+	void stop(IOService *) override
+	{
+		CHECK(!stopRan); stopRan = torn = true; notifyAt = 0; timer = false;
+		if (t) { on->removeEventSource((Source *)t); OSSafeReleaseNULL(t); }
+	}
 	void written() { if (data && daemon) return; waiting = data; if (started && !torn) notifyAt = clockMs + 1000; }
 	const void *metaCast(const char *n) override { return strcmp(n, "CCPipe") ? nullptr : this; }
 	CCPipe(IOService *o, const char *n) : IOService(n), owner(o) { attach(o); o->retain(); registerService(); all.push_back(this); }
@@ -181,7 +196,6 @@ struct CCPipe : IOService {
 	void free() override
 	{
 		CHECK(!timer); CHECK(!armed());                          /* fires on a freed pipe */
-		if (t) { t->on->removeEventSource((Source *)t); t->release(); }
 		all.erase(std::find(all.begin(), all.end(), this)); owner->release(); IOService::free();
 	}
 };
@@ -190,6 +204,7 @@ enum { kReportMs = 100 };
 static void reportsDue(IOWorkLoop *wl);
 static void sleepOn(IOWorkLoop *wl, uint32_t ms)
 {
+	IOService::worker();
 	if (wl) wl->turn();
 	for (; ms > 100; ms -= 100) { clockMs += 100; reportsDue(theLoop); }
 	clockMs += ms; reportsDue(theLoop);
@@ -243,10 +258,11 @@ static CCFaultReporter *anx_CCFaultReporter_withStreamWorkloop(CCDataStream *s, 
 static IO80211FaultReporter *anx_IO80211FaultReporter_allocWithParams(CCFaultReporter *r) { return noMemory() ? nullptr : new IO80211FaultReporter(r); }
 [[maybe_unused]] static void anx_CCFaultReporter_freeResources(CCFaultReporter *r) { r->freeResources(); }
 static bool anx_CCPipe_startPipe(CCPipe *p) {
-	CHECK(p->owner->getWorkLoop()); p->t = new IOTimerEventSource; p->owner->getWorkLoop()->addEventSource(p->t);
+	CHECK(p->owner->getWorkLoop()); p->t = new IOTimerEventSource; p->on = p->owner->getWorkLoop(); p->on->addEventSource(p->t);
 	return p->started = p->timer = true;
 }
-static void anx_CCPipe_stopPipe(CCPipe *p) { CHECK(!p->armed()); /* it may fire now, on another processor */ p->timer = false; p->torn = true; p->detach(p->provider); }
+/* seen in 27.3: the pipe has no provider any more when this returns; its timer stays */
+[[maybe_unused]] static void anx_CCPipe_stopPipe(CCPipe *p) { p->torn = true; p->detach(p->provider); }
 
 typedef unsigned IOOptionBits;
 struct AnxWiFiBus : IOService {
@@ -255,11 +271,11 @@ struct AnxWiFiBus : IOService {
 	IOWorkLoop *getWorkLoop() override { return wq; }
 	void free() override { OSSafeReleaseNULL(wq); OSSafeReleaseNULL(pci); IOService::free(); }
 };
+IOWorkLoop *IOWorkLoop::workLoop() { return noMemory() ? nullptr : new IOWorkLoop("pipe loop"); }
 #define OSTypeAlloc(T) (noMemory() ? nullptr : new T)
-struct AnxPipeLoop : IOWorkLoop { AnxPipeLoop() : IOWorkLoop("pipe loop") {} IOReturn addEventSource(IOEventSource *) override; void endTimers(); OSArray *timers = nullptr; };
 struct AnxPipeHome : IOService {
 	AnxPipeHome() : IOService("pipe home") {}
-	AnxPipeLoop *loop = nullptr; CCPipe *pipe[2] = {}; IOService *user[2] = {};
+	IOWorkLoop *loop = nullptr; IOService *user[2] = {};
 	static AnxPipeHome *on(IOService *); bool startPipe(CCPipe *); void end(); void free() override;
 	IOWorkLoop *getWorkLoop() override { return loop; }
 	bool handleOpen(IOService *, IOOptionBits, void *) override;
@@ -330,6 +346,7 @@ struct IO80211Controller : IOService {
 	}
 	void free() override                                             /* the family lets go of both only here */
 	{
+		worker();                                                /* the terminating thread may be that quick */
 		CHECK(!faults || faults->rep->stream);                   /* to be safe: it may still take its callbacks back */
 		CHECK(!faults || !faults->rep->stream || !faults->rep->stream->pipe->torn);  /* and write a report until it is freed */
 		OSSafeReleaseNULL(logger); OSSafeReleaseNULL(faults); IOService::free();
@@ -348,7 +365,7 @@ struct AnxWiFiController : IO80211Controller {
 	bool ifaceStarted = false, ifaceInFamily = false, ifaceAttached = false, going = false;
 	Backend *be = nullptr; Iface *iface = nullptr;
 	Timer *nameTimer = nullptr, *repostTimer = nullptr, *joinTimer = nullptr, *testTimer = nullptr, *restartTimer = nullptr, *lqmTimer = nullptr, *evSource = nullptr;
-	void detachInterface(Iface *i, bool) { if (i->provider) i->terminate(); }
+	void detachInterface(Iface *i, bool) { if (i->provider) i->terminate(true); }
 	CCStream *getLogger() override { return logStream; }
 	IOWorkLoop *getWorkLoop() override { return wq; }
 	IOWorkLoop *getWorkQueue() { return wq; }
@@ -379,6 +396,7 @@ static bool match(AnxWiFiBus *bus, bool lateFailure)
 	if (ok && lateFailure) { c->teardown(bus); ok = false; }         /* start()'s own way out after the base start */
 	if (ok) c->registerService(); else c->detach(bus);
 	c->release();
+	IOService::worker();
 	return ok;
 }
 static void round(const char *name, int failed, bool base, bool late, int make, bool thenGood)
@@ -393,7 +411,7 @@ static void round(const char *name, int failed, bool base, bool late, int make, 
 	theLoop = bus->wq; theLoop->retain();
 	IOSleep(2000);                                                   /* quiet: the family's own pipes are stopped by IOKit, and a write to one just before is NOT covered */
 	uint64_t began = clockMs;
-	bus->terminate(); bus->release();                                /* unloaded, or the card pulled */
+	bus->terminate(true); bus->release();                                /* unloaded, or the card pulled */
 	CHECK(clockMs - began < 2000);                                   /* the family's own pipes take 1.2 s */
 	IOSleep(2000); OSSafeReleaseNULL(theLoop);
 	if (left()) { CHECK(!"the kext could not be unloaded"); show(); live.clear(); }
@@ -407,11 +425,38 @@ static void lostNetwork()
 	for (auto *r : CCFaultReporter::all) r->raise();
 	for (auto *p : CCPipe::all) if (!strcmp(p->cls, "log pipe")) p->written();
 }
+static CCPipe *reports() { for (auto *p : CCPipe::all) if (!strcmp(p->cls, "data pipe")) return p; return nullptr; }
+static int readerGoes;                                                   /* 1: when the end is announced, 2: before */
+/* a report waits, or its timer is set, when the stop begins; nobody reads, somebody does, or lets go meanwhile */
+static void waiting(const char *name, bool reader, int goes, bool twice)
+{
+	now = name; auto *pci = new IOPCIDevice; auto *bus = new AnxWiFiBus(pci);
+	CHECK(match(bus, false)); theLoop = bus->wq; theLoop->retain(); IOSleep(2000);
+	CCPipe::daemon = reader; readerGoes = goes;
+	for (auto *r : CCFaultReporter::all) r->raise();
+	if (readerGoes == 2) CCPipe::daemon = false;
+	IOSleep(200); CHECK(reports() && reports()->armed() == !CCPipe::daemon);     /* or the case is empty */
+	if (readerGoes == 1) IOService::announced = [] { CCPipe::daemon = false; for (auto *r : CCFaultReporter::all) r->raise(); };
+	if (twice) { bus->retain(); bus->terminate(true); bus->terminate(true); bus->release(); } else bus->terminate(true);
+	bus->release(); IOSleep(3000); OSSafeReleaseNULL(theLoop); CCPipe::daemon = true;
+	if (left()) { CHECK(!"in use or retained"); show(); live.clear(); }
+	pci->release();
+}
+static void endedTwice()
+{
+	now = "end() twice"; auto *pci = new IOPCIDevice; auto *bus = new AnxWiFiBus(pci); auto *h = AnxPipeHome::on(bus);
+	auto *p = anx_CCPipe_withOwnerNameCapacity(h, "", "StateSnapshots", nullptr);
+	CHECK(h->startPipe(p)); p->waiting = true; p->notifyAt = clockMs + 1000;
+	h->end(); h->end(); p->release(); h->release(); IOSleep(3000);
+	bus->terminate(true); bus->release();
+	if (left()) { CHECK(!"in use or retained"); show(); live.clear(); }
+	pci->release();
+}
 static void pulled(const char *name)
 {
 	now = name; auto *pci = new IOPCIDevice; auto *bus = new AnxWiFiBus(pci);
 	CHECK(match(bus, false)); theLoop = bus->wq; theLoop->retain(); IOSleep(2000);
-	IOService::announced = lostNetwork; bus->terminate(); bus->release();
+	IOService::announced = lostNetwork; bus->terminate(true); bus->release();
 	IOSleep(2000); OSSafeReleaseNULL(theLoop); CCPipe::daemon = true;
 	if (left()) { CHECK(!"the card's driver could not go"); show(); live.clear(); }
 	pci->release();
@@ -421,6 +466,13 @@ int main()
 {
 	pulled("pulled while joined");
 	duringStop = true; pulled("a report raised by the stop itself"); round("the same, unloaded", 0, false, false, 0, true); duringStop = false;
+	waiting("a report waits, nobody reads", false, 0, false);
+	waiting("reports with a reader", true, 0, false);
+	waiting("the reader has gone, its report came after", true, 2, false);
+	waiting("the reader goes during the stop, and a report comes", true, 1, false);
+	waiting("a report waits, stopped twice", false, 0, true);
+	endedTwice();
+	CCPipe::daemon = false; round("nobody reads, half a load, then a good one", 1, false, true, 0, true); round("nobody reads, base start fails", 2, true, false, 0, true); CCPipe::daemon = true;
 	for (int i = 0; i < 5; i++) round("start, unload", 0, false, false, 0, true);
 	holdLate = true; round("unload, macOS lets go of the interface late", 0, false, false, 0, true); holdLate = false;
 	round("base start fails", 3, true, false, 0, false);

@@ -39,16 +39,6 @@ public:
 	IO80211WorkQueue *wq = nullptr;
 };
 
-/* A work loop that knows the timers put on it and can end them for good, whoever they belong to */
-class AnxPipeLoop : public IOWorkLoop {
-	OSDeclareDefaultStructors(AnxPipeLoop)
-public:
-	IOReturn addEventSource(IOEventSource *source) override;
-	void endTimers();
-private:
-	OSArray *timers = nullptr;
-};
-
 /* The owner of one controller's CoreCapture pipes, between them and the bus: see createCoreCapture() */
 class AnxPipeHome : public IOService {
 	OSDeclareDefaultStructors(AnxPipeHome)
@@ -62,9 +52,8 @@ public:
 	bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
 	void handleClose(IOService *forClient, IOOptionBits options) override;
 	bool handleIsOpen(const IOService *forClient) const override;
-	AnxPipeLoop *loop = nullptr;
+	IOWorkLoop *loop = nullptr;
 private:
-	CCPipe *pipe[2] = {};
 	IOService *user[2] = {};
 };
 
