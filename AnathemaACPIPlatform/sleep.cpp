@@ -233,7 +233,7 @@ static void stopLook(thread_call_param_t, thread_call_param_t) {
         gStopHeld = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kOn, root, "AnathemaACPI: shutting down");
         IOLog("AnathemaACPI: %s in sleep, the PC is to shut down\n", gStop == kAnIdleHot ? "too hot" : "battery nearly empty");
     }
-    bool opened = gStopClosed && !anacpiLidClosed(), charger = gStop == kAnIdleEmpty && anacpiBatteryLeft() < 0;
+    bool opened = gStopClosed && !anacpiLidClosed(true), charger = gStop == kAnIdleEmpty && anacpiBatteryLeft() < 0;
     if (!opened && !charger && gStopLooks <= kMost) {
         uint64_t when;
         clock_interval_to_deadline(kEvery, NSEC_PER_SEC, &when);
@@ -322,7 +322,7 @@ static void awake(int alarm, bool byAlarm, const char *reason, unsigned cycle, u
 // at the first look already, as in a sleep chosen from the menu, and the PC would stay asleep in front of its user.
 static bool gClosedAtStart;
 static IOReturn sleepBegins(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
-    if (message == kIOMessageCanSystemSleep || message == kIOMessageSystemWillSleep) gClosedAtStart |= anacpiLidClosed();
+    if (message == kIOMessageCanSystemSleep || message == kIOMessageSystemWillSleep) gClosedAtStart |= anacpiLidClosed(false);
     else if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) gClosedAtStart = false;
     return kIOReturnSuccess;        // nothing to wait for
 }
@@ -381,7 +381,7 @@ void AnathemaPlatform::idleMachine(void) {
     for (;; looks++) {
         ml_set_interrupts_enabled(TRUE);        // its AML may sleep. All pins are closed.
         bool news = anacpiControllerEvent(), answered = (news || !looks) && anacpiControllerAnswers();     // first also what a method is still at
-        bool closed = anacpiLidClosed(), button = anacpiButtonPressed();       // after the events: a method may be what sets the lid's state
+        bool closed = anacpiLidClosed(lid || (!looks && gClosedAtStart)), button = anacpiButtonPressed();       // after the events: a method may be what sets the lid's state
         if (news) kprintf("AnathemaACPI: the controller had news%s: lid %s%s\n", answered ? "" : ", not answered", closed ? "closed" : "open", button ? ", a button" : "");
         if (looks) asleep += anacpiIdleSeconds();
         if (looks && care.due(anacpiIdleSeconds())) {

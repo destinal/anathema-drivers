@@ -22,6 +22,9 @@ if (byte & 0x80) return false;|
 extended && (byte|(byte
 byte == 0x2a \|\| byte == 0x36|byte == 0x2a
 return byte != 0;|return true;
+return says ? !open : before;|return says && !open;
+return says ? !open : before;|return says ? open == 1 : before;
+return says ? !open : before;|return before;
 if (wasClosed && !closed) return kAnIdleUser;|
 return isLid ? kAnIdleStay : kAnIdleUser;|return kAnIdleUser;
 return isLid ? kAnIdleStay : kAnIdleUser;|return kAnIdleStay;

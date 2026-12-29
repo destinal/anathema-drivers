@@ -49,7 +49,7 @@ uint64_t anacpiIdleSeconds(void);
 uint64_t anacpiIdleLost(void);
 uint32_t anacpiIdleEnd(AnathemaPlatform *platform);
 void     anacpiFindLid(void);
-bool     anacpiLidClosed(void);
+bool     anacpiLidClosed(bool before);
 void     anacpiWatchLid(void);          // how it is when a sleep begins
 int      anacpiHottest(void);
 int      anacpiBatteryLeft(void);

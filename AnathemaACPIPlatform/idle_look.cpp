@@ -105,10 +105,11 @@ void anacpiFindLid(void) {
 }
 
 // It evaluates AML: with interrupts on only.
-bool anacpiLidClosed(void) {
+bool anacpiLidClosed(bool before) {
     ACPI_OBJECT value;
     ACPI_BUFFER out = { sizeof(value), &value };
-    return gLid && ACPI_SUCCESS(AcpiEvaluateObjectTyped(gLid, (char *)"_LID", NULL, &out, ACPI_TYPE_INTEGER)) && !value.Integer.Value;
+    bool says = gLid && ACPI_SUCCESS(AcpiEvaluateObjectTyped(gLid, (char *)"_LID", NULL, &out, ACPI_TYPE_INTEGER));
+    return gLid && anIdleLidClosed(says, says ? value.Integer.Value : 0, before);
 }
 
 // Its driver, AnathemaEC, answers events only where that is switched on (anec_query): not here in its place then.

@@ -66,7 +66,11 @@ struct AnIdleCare {
 
 enum AnIdleVerdict { kAnIdleStay, kAnIdleUser, kAnIdleTimer };
 
-/* The lid: closed at the last look (or when the sleep began), closed now. A lid that does not say counts as open.
+/* What _LID says, or nothing: then the lid is as it was. On many laptops the lid is only in the embedded controller. One
+ * that stopped answering while the PC slept in a bag looked like an opened lid, and the PC was awake in there. */
+static inline bool anIdleLidClosed(bool says, uint64_t open, bool before) { return says ? !open : before; }
+
+/* The lid: closed at the last look (or when the sleep began), closed now (anIdleLidClosed).
  * `button`: the firmware's method for one of the controller's events said that a power or sleep button was pressed. */
 static inline AnIdleVerdict anIdleVerdict(AnIdleEnd end, bool isLid, bool wasClosed, bool closed, bool button) {
     if (button) return kAnIdleUser;

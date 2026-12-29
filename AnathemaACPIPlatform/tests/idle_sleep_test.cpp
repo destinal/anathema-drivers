@@ -56,6 +56,13 @@ int main() {
         CHECK(anIdleUntil(f) == causes[i].end);
     }
 
+    // a controller that stops answering neither opens the lid nor closes it; one that answers is believed
+    for (int before = 0; before < 2; before++) {
+        CHECK(anIdleLidClosed(false, 0, before) == before); CHECK(anIdleLidClosed(false, 1, before) == before);
+        CHECK(anIdleLidClosed(true, 0, before)); CHECK(!anIdleLidClosed(true, 1, before)); CHECK(!anIdleLidClosed(true, 0xffffffff, before));
+        CHECK(anIdleVerdict(kAnIdleLook, false, before, anIdleLidClosed(false, 0, before), false) == kAnIdleStay);
+    }
+
     // after it
     for (int was = 0; was < 2; was++) for (int now = 0; now < 2; now++) for (int lid = 0; lid < 2; lid++) {
         bool opened = was && !now;
