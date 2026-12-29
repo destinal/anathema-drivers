@@ -8,6 +8,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #if defined(REALTEK)
+#define REAL_KEY
 #define main other_main
 #include "../rtw89/test_sending.cpp"
 #undef main
