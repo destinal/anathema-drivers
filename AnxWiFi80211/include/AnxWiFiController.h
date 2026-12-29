@@ -221,10 +221,14 @@ private:
 		anxwifi::WiFiScanResult r;
 		uint16_t iesLen;
 		uint32_t seen;
+		bool thin;	/* made of the join alone, not heard since */
 		uint8_t ies[0x800];
 	};
 	static constexpr int kMaxBss = 128;	/* a block of flats shows dozens: the one being joined must stay */
 	uint32_t bssSeen = 0;	/* counts scan results, for the age of an entry */
+	uint32_t bssLost = 0;	/* networks thrown out of a full list */
 	Bss *bss = nullptr;
 	Bss *findBss(const uint8_t *bssid);
+	Bss *placeForBss();
+	void keepJoined(const anxwifi::WiFiJoinParams &p, const uint8_t *rsn, size_t rsnLen);
 };

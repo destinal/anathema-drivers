@@ -744,6 +744,53 @@ AnxWiFiController::Bss *AnxWiFiController::findBss(const uint8_t *bssid)
 	return nullptr;
 }
 
+/* for a network that is not in the list: a free place, else that of the one longest unseen, never of the one being joined or connected to */
+AnxWiFiController::Bss *AnxWiFiController::placeForBss()
+{
+	Bss *b = nullptr;
+	for (int i = 0; i < kMaxBss; i++)
+		if (!bss[i].valid)
+			return &bss[i];
+	for (int i = 0; i < kMaxBss; i++)
+		if (memcmp(bss[i].r.bssid, joinBssid, 6) && (!b || bss[i].seen < b->seen))
+			b = &bss[i];
+	bssLost++;
+	return b;
+}
+
+/* macOS is told of every network and keeps a list of its own: it can join one that has fallen out of ours. It asks for that network right after the
+ * link is up (433) and leaves at once without an answer, so make the entry of what the join says until a beacon tells more */
+void AnxWiFiController::keepJoined(const WiFiJoinParams &p, const uint8_t *rsn, size_t rsnLen)
+{
+	int held = 0;
+	for (int i = 0; i < kMaxBss; i++)
+		held += bss[i].valid;
+	Bss *b = findBss(p.bssid);
+	ALOG("join %u: our list holds %d of %d networks, %u thrown out since the start; this one %s", trace.number(), held, kMaxBss, bssLost,
+	    b ? "is in it" : "had fallen out of it");
+	static const uint8_t zero6[6] = {};
+	if (!b && memcmp(p.bssid, zero6, 6)) {
+		b = placeForBss();
+		bzero(b, sizeof *b);
+		b->valid = b->thin = true;
+		memcpy(b->r.bssid, p.bssid, 6);
+		memcpy(b->r.ssid, p.ssid, p.ssidLen);
+		b->r.ssidLen = p.ssidLen;
+		b->r.channel = p.channel;
+		b->r.rssi = -70;	/* until the card has measured one */
+		b->r.capability = p.security == kWiFiSecOpen ? 1 : 0x11;
+		b->ies[1] = p.ssidLen;	/* element 0: the name */
+		memcpy(b->ies + 2, p.ssid, p.ssidLen);
+		b->iesLen = 2 + p.ssidLen;
+		if (rsnLen > 2 && rsnLen <= 257 && rsn[0] == 48 && rsn[1] + 2u == rsnLen) {
+			memcpy(b->ies + b->iesLen, rsn, rsnLen);
+			b->iesLen += rsnLen;
+		}
+	}
+	if (b)
+		b->seen = ++bssSeen;
+}
+
 void AnxWiFiController::say(const char *line)
 {
 	if (line)
@@ -772,17 +819,11 @@ void AnxWiFiController::onScanResult(const WiFiScanResult &r, const uint8_t *ies
 	if (iesLen > 0x800)
 		iesLen = 0x800;
 	Bss *b = findBss(r.bssid);
-	if (!b) {
-		for (int i = 0; i < kMaxBss && !b; i++)
-			if (!bss[i].valid) b = &bss[i];
-		if (!b) {	/* full: the one longest unseen goes, never the one being joined or connected to */
-			for (int i = 0; i < kMaxBss; i++)
-				if (memcmp(bss[i].r.bssid, joinBssid, 6) && (!b || bss[i].seen < b->seen))
-					b = &bss[i];
-		}
-	}
+	if (!b)
+		b = placeForBss();
 	b->seen = ++bssSeen;
 	b->valid = true;
+	b->thin = false;
 	b->r = r;
 	b->r.ies = nullptr;
 	b->iesLen = (uint16_t)iesLen;
@@ -1541,6 +1582,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	back.cut();
 	leaving = false;
 	say(trace.begins(bss, kMaxBss, p, ncand, uptimeMs()));
+	keepJoined(p, d + kAC_RSNIE, *(const uint16_t *)(d + kAC_RSNIELen));
 	int r = be->join(p);
 	for (int i = 0; i < 20 && r == kWiFiErrBusy && looking; i++) {  /* the card has not even begun our look yet */
 		IOSleep(5);
@@ -1592,6 +1634,13 @@ IOReturn AnxWiFiController::reqBssInfo(uint8_t *d)
 	Bss *b = phase != kIdle ? findBss(joinBssid) : nullptr;
 	if (!b)
 		return kAnxNotReady;
+	if (b->thin && beacon.len > AnxBeacon::kIes && !memcmp(beacon.frame + 16, joinBssid, 6)) {
+		b->thin = false;
+		b->r.beaconInterval = (uint16_t)(beacon.frame[0x20] | beacon.frame[0x21] << 8);
+		b->r.capability = (uint16_t)(beacon.frame[0x22] | beacon.frame[0x23] << 8);
+		b->iesLen = beacon.len - AnxBeacon::kIes;
+		memcpy(b->ies, beacon.frame + AnxBeacon::kIes, b->iesLen);
+	}
 	WiFiLinkInfo li;
 	be->getLinkInfo(&li);
 	WiFiScanResult r = b->r;

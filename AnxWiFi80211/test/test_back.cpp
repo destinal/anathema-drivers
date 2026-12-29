@@ -85,7 +85,7 @@ struct AnxWiFiController {
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
 	AnxScanPlan scanPlan{}; WiFiScanRequest scanReq{}; AnxBackToStrong back;
 	AnxJoinTrace trace; std::vector<std::string> said; void say(const char *line) { if (line) { said.push_back(line); ALOG("%s", line); } }
-	struct Bss { bool valid; WiFiScanResult r; } bss[1] = {}; static const int kMaxBss = 1;
+	struct Bss { bool valid; WiFiScanResult r; } bss[1] = {}; static const int kMaxBss = 1; void keepJoined(const WiFiJoinParams &, const uint8_t *, size_t) {}
 	void stopScan(); void onScanDone(int); void backLook(); void backMove(); void postJoinFailure(uint16_t, int); void onLink(uint32_t, int);
 	void lqmStart(); void lqmTick(IOTimerEventSource *);
 	IOReturn reqScan(const uint8_t *); IOReturn reqScanAbort(); IOReturn reqAssociate(const uint8_t *); IOReturn reqLeave(const uint8_t *, bool);

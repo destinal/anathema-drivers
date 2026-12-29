@@ -20,6 +20,8 @@ class AnxJoinTrace {
 public:
 	int rssi = 0;           /* the access point's strength when last asked for */
 
+	unsigned number() const { return n; }   /* of the latest join */
+
 	/* a join begins; BSS: every access point known (valid, r) */
 	template <class Bss> const char *begins(const Bss *bss, int nBss, const anxwifi::WiFiJoinParams &p, unsigned offered, uint64_t now)
 	{

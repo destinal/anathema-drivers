@@ -6,24 +6,27 @@
 #include <vector>
 #include "wifi_backend.h"
 #include "apple80211_types.h"
+#include "anx_beacon.h"
+#include "anx_join_trace.h"
 
 static int bad;
 #define CHECK(c, ...) do { if (!(c)) { printf("crowd: line %d: ", __LINE__); printf(__VA_ARGS__); puts(""); bad++; } } while (0)
-#define ALOG(...) ((void)0)
+static char said[300];
+#define ALOG(...) snprintf(said, sizeof said, __VA_ARGS__)
 using namespace anxwifi;
 typedef int IOReturn;
 enum { kIOReturnSuccess = 0 };
 static uint64_t uptimeMs() { return 0; }
 struct Backend { void getLinkInfo(WiFiLinkInfo *l) { bzero(l, sizeof *l); } };
-struct Interface { void post(int, const void *, size_t) {} };
+struct Interface { int posted = 0; void post(int, const void *, size_t) { posted++; } };
 struct Back { void heard(const WiFiScanResult &, uint64_t) {} };
 struct Plan { void result(const uint8_t *, uint8_t) {} };
 struct AnxWiFiController {
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
-	Backend card, *be = &card; Interface *iface = nullptr; Back back; Plan scanPlan; bool scanActive = false; uint8_t joinBssid[6] = {};
+	Backend card, *be = &card; Interface *iface = nullptr; Back back; Plan scanPlan; bool scanActive = false; AnxBeacon beacon{}; AnxJoinTrace trace; uint8_t joinBssid[6] = {};
 #include "crowd_list.inc"
 	std::vector<Bss> places = std::vector<Bss>(kMaxBss); Bss *bss = places.data();
-	Bss *findBss(const uint8_t *bssid);
+	Bss *findBss(const uint8_t *bssid); Bss *placeForBss(); void keepJoined(const WiFiJoinParams &p, const uint8_t *rsn, size_t rsnLen);
 	void onScanResult(const WiFiScanResult &r, const uint8_t *ies, size_t iesLen);
 	IOReturn reqBssInfo(uint8_t *d);
 	void hear(int n)
@@ -67,6 +70,38 @@ int main()
 	for (int i = 200; i < 260; i++) c.hear(i);
 	for (int i = 0; i < 60; i++) { c.join(i); CHECK(c.answers(i), "number %d, heard just now, is lost", i); }
 	c.phase = c.kIdle; CHECK(!c.answers(0), "an answer though no network is joined");
+#ifdef KEEPS
+	/* macOS was told of every one, also of those that no longer have a place here, and may join any of them */
+	static const uint8_t rsn[] = { 48, 20, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 4, 1, 0, 0, 15, 172, 2, 0, 0 };
+	for (int n : { 3, 128, 129, 400 })
+		for (int pick : { 0, 1, n - 1 }) {
+			AnxWiFiController k; Interface told; k.iface = &told; k.scanActive = true;
+			for (int i = 0; i < n; i++) k.hear(i);
+			CHECK(told.posted == n, "%d of %d networks told to macOS", told.posted, n);
+			const bool out = pick < n - 128;
+			WiFiJoinParams p; bzero(&p, sizeof p); p.ssidLen = 4; memset(p.ssid, 'a' + pick % 26, 4); p.channel = 11; p.security = kWiFiSecWPA2PSK; p.bssid[0] = 2; p.bssid[4] = pick >> 8; p.bssid[5] = pick;
+			k.trace.begins(k.bss, k.kMaxBss, p, 1, 0); k.keepJoined(p, rsn, sizeof rsn);
+			char want[200]; snprintf(want, sizeof want, "join 1: our list holds %d of 128 networks, %d thrown out since the start; this one %s", n < 128 ? n : 128, n < 128 ? 0 : n - 128, out ? "had fallen out of it" : "is in it");
+			CHECK(!strcmp(said, want), "said '%s', not '%s'", said, want);
+			/* the scan of the card's own inside the join: still there although not yet marked as joined */
+			for (int i = 1000; i < 1100; i++) k.hear(i);
+			k.join(pick);
+			if (!out) { CHECK(k.answers(pick), "%d networks, number %d heard and not there", n, pick); continue; }
+			static uint8_t d[sizeof(BeaconMetaData) + 0x800]; const BeaconMetaData *m = (const BeaconMetaData *)d; const uint8_t *e = d + sizeof *m;
+			CHECK(!k.reqBssInfo(d) && !memcmp(m->bssid, p.bssid, 6), "%d networks, no answer for number %d, which had fallen out", n, pick);
+			CHECK(m->ssid_len == 4 && !memcmp(m->ssid, p.ssid, 4) && e[0] == 0 && e[1] == 4 && !memcmp(e + 2, p.ssid, 4), "the answer lacks the name");
+			CHECK(m->ie_len == 6 + sizeof rsn && !memcmp(e + 6, rsn, sizeof rsn), "the answer lacks the protection");
+			/* a beacon tells the rest, but not one of another access point */
+			uint8_t f[80] = { 0x80 }; f[0x20] = 200; f[0x22] = 0x31; memset(f + 0x24, 0x5a, 44); k.beacon.len = sizeof f; memcpy(k.beacon.frame, f, sizeof f); k.beacon.frame[16] = 9;
+			CHECK(!k.reqBssInfo(d) && m->ie_len == 6 + sizeof rsn, "another access point's beacon in the answer");
+			memcpy(k.beacon.frame + 16, p.bssid, 6);
+			CHECK(!k.reqBssInfo(d) && m->ie_len == 44 && e[0] == 0x5a && e[43] == 0x5a && m->beacon_interval == 200 && m->capability == 0x31, "the beacon's elements are not in the answer");
+			if (bad) return 1;
+		}
+	{	/* the test hook joins without an address: nothing is made up for it */
+		AnxWiFiController k; WiFiJoinParams p; bzero(&p, sizeof p); p.ssidLen = 4; k.keepJoined(p, rsn, sizeof rsn); CHECK(!k.places[0].valid, "an entry without an address");
+	}
+#endif
 	printf("crowd: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;
 }
