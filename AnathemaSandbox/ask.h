@@ -40,7 +40,7 @@ enum { ANX_ASK_ALLOW = 2, ANX_ASK_DENY = 1, ANX_ASK_WOULD = 3 }; /* a remembered
 #define ANX_ASK_PID 23              /* Quarantine's persistent identifier of a program */
 
 static int anx_ask_mode = ANX_ASK_REPORT;
-static struct { uint32_t looked, asked, sent, allowed, denied, unproven, lost, interrupted, would, granted, waiting, quiet; } anx_ask_st;
+static struct { uint32_t looked, asked, sent, allowed, denied, unproven, lost, interrupted, would, granted, waiting, quiet, marked, markok, marklost, closed; } anx_ask_st;
 #define anx_ask_inc(f) __atomic_fetch_add(&anx_ask_st.f, 1, __ATOMIC_RELAXED)
 
 /* ---- which place ---- */
@@ -340,6 +340,18 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
 }
 
 static int anx_ask_holds(struct proc *p, const char *service); /* holds.h */
+/* marks.h: what outlasts a restart */
+enum { ANX_MK_NO, ANX_MK_MINE, ANX_MK_LOST }; /* LOST: marked, but by a number nobody knows, or not readable */
+static int anx_mk_check(struct vnode *vp, const char *path, const struct anx_ask_who *w);
+static void anx_mk_write(struct vnode *vp, const struct anx_ask_who *w, int given);
+static void anx_mk_handed(const char *file, const char *want, const struct anx_ask_who *w);
+static int anx_mk_closed(const char *path, const char *who);
+static int anx_ask_login; /* a user's program was here */
+/* Refused by "Don't Allow", and a mark that might have said otherwise can't be read any more: for whoever looks for the reason */
+static void anx_ask_lost_mark(const char *who, int place) {
+    anx_ask_inc(marklost);
+    anx_say(printf, "AnathemaSandbox: MARKS: %s refused, %s: the file is marked, but the mark's number isn't known or can't be read\n", who, anx_ask_places[place].service);
+}
 /* Whether w may have the place, as far as it is remembered, its own rights or sandboxd says: Full Disk Access first (only looked at, there is
  * no question for it: the Finder has it by its entitlement, an app or ssh by System Settings), then the place itself */
 static int anx_ask_verdict(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, struct anx_ask_how *h) {
@@ -373,30 +385,38 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     if ((vol & (MNT_ROOTFS | 1 /* MNT_RDONLY */)) == (MNT_ROOTFS | 1)) return 0;
     struct proc *p = current_proc();
     if (proc_pid(p) <= 1) return 0;
-    static int login; /* a user's program was here */
-    char path[ANX_PATH_MAX];
+    char path[ANX_PATH_MAX], who[ANX_WHO];
     int n = anx_path_of(vp, path, 0, 0);
     if (n < 7) return 0;
     n = (int)anx_path_strip_data(path, (uint32_t)n);
     path[n] = 0;
     const int place = anx_ask_place(path);
-    if (place < 0) return 0;
+    if (place < 0) {
+        if (anx_ask_mode != ANX_ASK_ON) return 0;
+        proc_selfname(who, sizeof who);
+        return anx_mk_closed(path, who);
+    }
     anx_ask_inc(looked);
     struct anx_ask_who w;
     if (anx_ask_deps(p)) return 0;
     anx_ask_whois(p, &w);
-    if (w.uid >= 500) login = 1;
-    if (!login) return 0;
-    char who[ANX_WHO];
+    if (w.uid >= 500) anx_ask_login = 1;
+    if (!anx_ask_login) return 0;
     proc_selfname(who, sizeof who);
     lck_mtx_lock(anx_Al);
     struct anx_ask_ans *a = anx_ask_slot(&w, place, 0);
-    int v = a ? a->v : 0, own = 0;
+    int v = a ? a->v : 0, own = 0, mark = ANX_MK_NO;
     const int quiet = a && a->quiet, folder = anx_ask_is_place(path);
     if (!v && (a = anx_ask_slot(&w, ANX_ASK_ALL, 0)) && a->v == ANX_ASK_ALLOW) v = ANX_ASK_ALLOW;
     if (v != ANX_ASK_ALLOW || refused > 0) {
         for (int i = 0; i < n; i++) if (path[i] >= 'A' && path[i] <= 'Z') path[i] = (char)(path[i] + 32);
         if (anx_ask_granted(&w, path, (uint32_t)n)) v = ANX_ASK_ALLOW, own = 1, anx_ask_inc(granted);
+        else if (anx_ask_mode == ANX_ASK_ON) {
+            lck_mtx_unlock(anx_Al); /* the disk */
+            mark = anx_mk_check(vp, path, &w);
+            lck_mtx_lock(anx_Al);
+            if (mark == ANX_MK_MINE) v = ANX_ASK_ALLOW, own = 1, anx_ask_inc(markok);
+        }
     }
     if (anx_ask_mode == ANX_ASK_REPORT && !v) anx_ask_keep(&w, place, ANX_ASK_WOULD, 0);
     if (anx_ask_mode == ANX_ASK_ON && !own) {
@@ -413,6 +433,7 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
         return 0;
     }
     if (v == ANX_ASK_DENY || refused > 0) {
+        if (v == ANX_ASK_DENY && mark == ANX_MK_LOST) anx_ask_lost_mark(who, place);
         if (refused > 0) anx_say(printf, "AnathemaSandbox: %s(%d) refused, %s: its own sandbox says no\n", who, proc_pid(p), anx_ask_places[place].service);
         return anx_ask_inc(denied), refused > 0 ? refused : EPERM;
     }
@@ -431,6 +452,7 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     /* "a question would be needed" to a question that may be shown: there was nobody to show it to */
     if (v == ANX_ASK_ALLOW || (v == ANX_ASK_WOULD && !ask)) return anx_ask_inc(allowed), 0;
     anx_ask_inc(denied);
+    if (v == ANX_ASK_DENY && mark == ANX_MK_LOST) anx_ask_lost_mark(who, place);
     int fresh = 1;
     const int by = v == ANX_ASK_DENY ? ANX_ASK_BY_TCC : ANX_ASK_BY_NOBODY;
     if (h.quiet) {
@@ -443,22 +465,25 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     return EPERM;
 }
 
-/* process p may have the file at path (n bytes, changed here) without being asked, when it lies in one of the places */
-static void anx_ask_give(struct proc *p, char *path, uint32_t n, int tree) {
+/* process p (*w) may have the file at path (n bytes, changed here) without being asked, when it lies in one of the places.
+ * 1: and it is to be marked for after the restart */
+static int anx_ask_give(struct proc *p, char *path, uint32_t n, int tree, struct anx_ask_who *w) {
     n = anx_path_strip_data(path, n);
     path[n] = 0;
-    if (anx_ask_place(path) < 0 || anx_ask_deps(p)) return;
-    struct anx_ask_who w;
-    anx_ask_whois(p, &w);
+    if (anx_ask_place(path) < 0 || anx_ask_deps(p)) return 0;
+    anx_ask_whois(p, w);
     for (uint32_t i = 0; i < n; i++) if (path[i] >= 'A' && path[i] <= 'Z') path[i] = (char)(path[i] + 32);
-    anx_ask_grant(&w, path, n, tree);
+    anx_ask_grant(w, path, n, tree);
+    if (w->uid >= 500) anx_ask_login = 1;
+    return anx_ask_mode == ANX_ASK_ON && anx_ask_login; /* nothing waits for the disk before a user is there */
 }
 /* a file the program made itself is its own */
 static void anx_ask_made(struct vnode *vp) {
     if (anx_ask_mode == ANX_ASK_OFF || !vp || !anx_Al) return;
     char path[ANX_PATH_MAX];
     int n = anx_path_of(vp, path, 0, 0);
-    if (n >= 7) anx_ask_give(current_proc(), path, (uint32_t)n, 0);
+    struct anx_ask_who w;
+    if (n >= 7 && anx_ask_give(current_proc(), path, (uint32_t)n, 0, &w)) anx_mk_write(vp, &w, 0);
 }
 
 /* A file extension hands a file on: the open panel's and drag and drop's to the app the user picked the file for, the
@@ -483,11 +508,12 @@ static uint32_t anx_ask_vouch(struct proc *p, const char *file, int intent) {
     return anx_ask_verdict(p, who, &w, place, 0, &h) == ANX_ASK_ALLOW ? ANX_XT_VOUCHED : 0;
 }
 static void anx_ask_token(struct proc *p, const struct anx_token *k) {
-    char path[ANX_PATH_MAX];
+    char path[ANX_PATH_MAX], file[ANX_PATH_MAX];
+    struct anx_ask_who w;
     if (anx_ask_mode == ANX_ASK_OFF || !anx_Al || k->type != ANX_EXT_FILE || !(k->flags & ANX_XT_VOUCHED) || k->dl >= sizeof path) return;
-    for (uint32_t i = 0; i < k->dl; i++) path[i] = k->data[i];
-    path[k->dl] = 0;
-    anx_ask_give(p, path, k->dl, 1);
+    for (uint32_t i = 0; i < k->dl; i++) path[i] = file[i] = k->data[i];
+    path[k->dl] = file[k->dl] = 0;
+    if (anx_ask_give(p, path, k->dl, 1, &w)) anx_mk_handed(file, path, &w);
 }
 
 /* ---- sandboxd's calls ---- */

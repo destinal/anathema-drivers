@@ -3,6 +3,7 @@
 #ifndef FAKEKERN_H
 #define FAKEKERN_H
 #include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -73,6 +74,22 @@ dev_t vnode_specrdev(struct vnode *vp);
 int vn_getpath(struct vnode *vp, char *buf, int *len);
 int VNOP_IOCTL(struct vnode *vp, unsigned long cmd, void *data, int flag, vfs_context_t ctx);
 uint64_t vfs_flags(mount_t mp);
+/* opening and reading a file, attributes, threads (marks.h) */
+#define EFTYPE 79
+#define FREAD 1
+#define FWRITE 2
+#define FWASWRITTEN 0x10000
+#define IO_SYNC 4
+#define IO_NODELOCKED 8
+#define UIO_SYSSPACE 2
+enum uio_rw { UIO_READ, UIO_WRITE };
+typedef struct thread *thread_t;
+thread_t current_thread(void);
+int vnode_open(const char *path, int fmode, int cmode, int flags, struct vnode **vpp, vfs_context_t ctx);
+int vnode_close(struct vnode *vp, int flags, vfs_context_t ctx);
+int vn_rdwr(enum uio_rw rw, struct vnode *vp, char *base, int len, off_t off, int seg, int ioflg, kauth_cred_t cred, int *left, struct proc *p);
+struct vnode *vnode_getparent(struct vnode *vp);
+kauth_cred_t vfs_context_ucred(vfs_context_t ctx);
 struct vfsstatfs *vfs_statfs(mount_t mp);
 void vfs_name(mount_t mp, char *buf);
 typedef char *caddr_t_;

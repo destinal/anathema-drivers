@@ -46,7 +46,8 @@ void kfree_data_external(void *p, vm_size_t n) { fk_free(p, n, "kfree_data"); }
 
 /* ---- processes and their signatures ---- */
 struct cs_blob { const char *xml; size_t len; int err; const char *der; size_t dlen; int derr; };
-struct vnode { char path[256]; int type, refs, getattrs, nameless /* loaded by its number: its folder is not in memory */; struct cs_blob *csb; };
+struct vnode { char path[256]; int type, refs, getattrs, nameless /* loaded by its number: its folder is not in memory */; struct cs_blob *csb;
+    uint8_t *data; size_t size; int opens; /* what is in it */ uint8_t mark[2000]; int nmark; /* com.apple.macl, its bytes */ struct fmount *on; };
 struct proc { const char *csid; /* its signing identifier, when it is not the name */ int pid, ppid, pgrp, ver, uid, ruid1, svuid1 /* + 1; 0: as uid */, refs, platform, tc; const char *ident; uint64_t uniq; char name[33]; const char *ents[8]; /* held as true, or "key=string" */ struct vnode *exe; };
 static struct proc P[600];
 static int nproc_;
@@ -148,9 +149,9 @@ int csblob_get_der_entitlements(struct cs_blob *b, const void **s, size_t *n) {
 }
 
 /* ---- files: a list of what exists ---- */
-static struct vnode V[200];
+static struct vnode V[300];
 static int nv;
-static struct vnode *mkfile(const char *path, int type) { assert(nv < 200); struct vnode *v = &V[nv++]; strcpy(v->path, path); v->type = type; return v; }
+static struct vnode *mkfile(const char *path, int type) { assert(nv < 300); struct vnode *v = &V[nv++]; strcpy(v->path, path); v->type = type; return v; }
 static struct vnode *vfind(const char *p, size_t n) {
     for (int i = 0; i < nv; i++) if (strlen(V[i].path) == n && !memcmp(V[i].path, p, n)) return &V[i];
     return 0;
@@ -176,9 +177,9 @@ int vnode_lookup(const char *path, int fl, struct vnode **vpp, vfs_context_t ctx
 int vnode_put(struct vnode *v) { assert(v->refs > 0); return v->refs--, 0; }
 int vnode_getfromfd(vfs_context_t c, int fd, struct vnode **v) { return EBADF; }
 int vnode_vtype(struct vnode *v) { return v->type; }
-static struct fmount { int x; } M;
+static struct fmount { int ro, nox; } M, Mro = { 1, 0 }, Mnox = { 0, 1 };
 static struct vfsstatfs MS = { "/" };
-mount_t vnode_mount(struct vnode *v) { return &M; }
+mount_t vnode_mount(struct vnode *v) { return v->on ? v->on : &M; }
 dev_t vnode_specrdev(struct vnode *v) { return 0; }
 boolean_t vnode_is_rsr(struct vnode *v) { return 0; }
 int vnode_getattr(struct vnode *v, struct vnode_attr *a, vfs_context_t c) { v->getattrs++; a->supported = a->active; a->va_mode = 0644; a->va_nlink = 1; a->va_flags = 0; a->va_extflags = 0; a->va_dirlinkcount = 1; return 0; }
@@ -193,7 +194,7 @@ int vfs_getbyid(fsid_t *fs, ino64_t id, vnode_t *vpp, vfs_context_t c) {
 static int no_path_;
 int vn_getpath_fsenter(struct vnode *v, char *b, int *n) { if (no_path_) return ENOENT; v->nameless = 0; return vn_getpath(v, b, n); }
 int VNOP_IOCTL(struct vnode *v, unsigned long c, void *d, int f, vfs_context_t x) { v->getattrs++; return 0; }
-uint64_t vfs_flags(mount_t m) { return MNT_LOCAL | MNT_ROOTFS; }
+uint64_t vfs_flags(mount_t m) { return m->ro ? MNT_LOCAL | 1 : MNT_LOCAL | MNT_ROOTFS; }
 struct vfsstatfs *vfs_statfs(mount_t m) { return &MS; }
 void vfs_name(mount_t m, char *b) { strcpy(b, "apfs"); }
 int utf8_normalizeOptCaseFoldToUTF8ForPath(const char *s, size_t n, bool cs, char *o, size_t cap, size_t *ol) {
@@ -232,6 +233,7 @@ int task_info(task_t t, uint32_t f, void *o, uint32_t *n) {
     uint32_t a[8] = { (uint32_t)p->uid, (uint32_t)p->uid, 20, (uint32_t)p->uid, 20, (uint32_t)p->pid, 7, (uint32_t)p->ver };
     return memcpy(o, a, sizeof a), 0;
 }
+static uint64_t clock_;
 static int (*while_asleep)(void); /* what happens meanwhile; its value is the sleep's */
 static int wakes;
 int msleep(void *c, lck_mtx_t *l, int pri, const char *w, struct timespec *ts) {
@@ -242,6 +244,82 @@ int msleep(void *c, lck_mtx_t *l, int pri, const char *w, struct timespec *ts) {
     return e;
 }
 void wakeup(void *c) { wakes++; }
+
+/* ---- files with contents, attributes and the kernel's own threads ---- */
+static int disk_error, disk_short, disk_after = -1, disk_ops, marks_error, parents; /* disk_after: this many reads and writes work, then none does */
+static int thread_how; /* 0: runs at once, 1: at the next sleep, 2: never gets to it, 3: can't be started */
+static void (*thread_fn)(void *, int);
+static struct proc kernel_ = { .name = "kernel_task" };
+static int disk_no(void) { assert(!locked && cur == &kernel_); disk_ops++; return disk_error ? disk_error : disk_after < 0 ? 0 : disk_after ? disk_after--, 0 : EIO; }
+vfs_context_t vfs_context_kernel(void) { return 0; }
+kauth_cred_t vfs_context_ucred(vfs_context_t c) { return 0; }
+thread_t current_thread(void) { return (thread_t)cur; }
+int vnode_open(const char *path, int how, int mode, int fl, struct vnode **vpp, vfs_context_t c) {
+    int e = disk_no();
+    if (e) return e;
+    assert((how & O_NOFOLLOW) && (how & O_NONBLOCK) && mode == 0600);
+    struct vnode *v = vfind(path, strlen(path));
+    if (!v) {
+        const size_t k = (size_t)(strrchr(path, '/') - path);
+        struct vnode *d = vfind(path, k);
+        if (!d || !(how & O_CREAT)) return ENOENT;
+        v = mkfile(path, VREG);
+    }
+    if (v->type == VLNK) return ELOOP;
+    if (v->type == VDIR) return EISDIR;
+    if (how & O_TRUNC) v->size = 0;
+    return v->refs++, v->opens++, *vpp = v, 0;
+}
+int vnode_close(struct vnode *v, int fl, vfs_context_t c) { assert(!locked && v->opens > 0); return v->opens--, vnode_put(v); }
+int vnode_size(struct vnode *v, off_t *n, vfs_context_t c) { assert(!locked && v->opens); return *n = (off_t)v->size, 0; }
+static void fsize(struct vnode *v, size_t n) { v->data = realloc(v->data, n + 1); if (n > v->size) memset(v->data + v->size, 0, n - v->size); v->size = n; }
+int vnode_setsize(struct vnode *v, off_t n, int fl, vfs_context_t c) { assert(v->opens); int e = disk_no(); if (!e) fsize(v, (size_t)n); return e; }
+int vn_rdwr(enum uio_rw rw, struct vnode *v, char *b, int n, off_t at, int seg, int fl, kauth_cred_t cr, int *left, struct proc *p) {
+    assert(v->opens && seg == UIO_SYSSPACE && n > 0 && at >= 0 && p == &kernel_ && (rw == UIO_READ || (fl & IO_SYNC)));
+    int e = disk_no();
+    if (e) return e;
+    if (rw == UIO_WRITE && (size_t)(at + n) > v->size) fsize(v, (size_t)(at + n));
+    const size_t can = (size_t)at >= v->size ? 0 : v->size - (size_t)at < (size_t)n ? v->size - (size_t)at : (size_t)n;
+    if (rw == UIO_WRITE) memcpy(v->data + at, b, can);
+    else memcpy(b, v->data + at, can);
+    return *left = n - (int)can + disk_short, 0;
+}
+struct vnode *vnode_getparent(struct vnode *v) {
+    const char *s = strrchr(v->path, '/');
+    struct vnode *d = vfind(v->path, s == v->path ? 1 : (size_t)(s - v->path));
+    assert(!locked && v->refs >= 0);
+    parents++;
+    if (d) d->refs++;
+    return d;
+}
+boolean_t vfs_nativexattrs(mount_t m) { return !m->nox; }
+int mac_vnop_getxattr(struct vnode *v, const char *name, char *b, size_t n, size_t *got) {
+    assert(!locked && !strcmp(name, "com.apple.macl") && !vnode_mount(v)->nox);
+    if (marks_error) return marks_error;
+    if (!v->nmark) return 93; /* ENOATTR */
+    if ((size_t)v->nmark > n) return ERANGE;
+    return memcpy(b, v->mark, (size_t)v->nmark), *got = (size_t)v->nmark, 0;
+}
+static int notifies; /* the kernel would call the hook for its own writes too */
+int mac_vnop_setxattr(struct vnode *v, const char *name, char *b, size_t n) {
+    assert(!locked && !strcmp(name, "com.apple.macl") && !vnode_mount(v)->nox && !vnode_mount(v)->ro && n <= sizeof v->mark);
+    if (marks_error) return marks_error;
+    memcpy(v->mark, b, n), v->nmark = (int)n;
+    if (notifies) anx_k_vnode_notify_setextattr(0, (uintptr_t)v, 0, (uintptr_t)name, 0, 0);
+    return 0;
+}
+static int threads;
+static void thread_runs(void) { void (*f)(void *, int) = thread_fn; struct proc *o = cur; thread_fn = 0; assert(!locked); cur = &kernel_; if (f) f(0, 0); cur = o; }
+kern_return_t kernel_thread_start(void (*f)(void *, int), void *a, thread_t *t) {
+    assert(!locked && !thread_fn);
+    if (thread_how == 3) return KERN_FAILURE;
+    thread_fn = f, *t = (thread_t)&threads, threads++;
+    if (!thread_how) thread_runs();
+    return 0;
+}
+void thread_deallocate(thread_t t) { assert(t == (thread_t)&threads); threads--; }
+kern_return_t thread_terminate(thread_t t) { assert(t == (thread_t)&kernel_ && !locked); return 0; }
+static int thread_wakes(void) { clock_ += 1000000000ull; if (thread_how == 1) thread_runs(); return 35; }
 
 /* ---- the kernel's dictionaries: here the XML itself ---- */
 static int ndict;
@@ -277,14 +355,14 @@ int copyinstr(const user_addr_t u, void *k, size_t n, size_t *d) {
     return *d = n, ENAMETOOLONG; /* as the kernel leaves it */
 }
 int copyoutstr(const void *k, user_addr_t u, size_t n, size_t *d) { size_t l = strlen(k) + 1; if (l > n) return ENAMETOOLONG; memcpy((void *)u, k, l); return *d = l, 0; }
-static uint64_t clock_;
 uint64_t mach_absolute_time(void) { return clock_ += 1000000; }
 static char out_[1 << 20];
 static size_t outn;
 static int plines;
 int fk_printf(const char *f, ...) { plines++; va_list a; va_start(a, f); int n = vsnprintf(out_ + outn, sizeof out_ - outn, f, a); va_end(a); if (outn + (size_t)n < sizeof out_) outn += (size_t)n; return n; }
 void kprintf(const char *f, ...) { static char b[20000]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); }
-void read_random(void *b, unsigned n) { for (unsigned i = 0; i < n; i++) ((uint8_t *)b)[i] = (uint8_t)(i * 37 + 11); }
+static unsigned randoms;
+void read_random(void *b, unsigned n) { if (n == 16) randoms++; for (unsigned i = 0; i < n; i++) ((uint8_t *)b)[i] = (uint8_t)(i * 37 + 11 + (n == 16) * randoms); }
 static const char *bootargs = "";
 boolean_t PE_parse_boot_argn(const char *a, void *p, int n) {
     size_t l = strlen(a);
@@ -1595,7 +1673,7 @@ static int open_e(struct proc *p, struct vnode *v) { return open_as(p, v, ANX_FR
 /* Quarantine: the program that answers for a process is the one its `exe` name says, else itself */
 struct resp { uint8_t id[23]; int refs; };
 static struct resp resp_[4];
-static struct proc *resp_p[8]; static int resp_i[8], nresp;
+static struct proc *resp_p[16]; static int resp_i[16], nresp;
 static int resp_for(struct proc *p, int fl, void **out) { for (int i = 0; i < nresp; i++) if (resp_p[i] == p) return resp_[resp_i[i]].refs++, *out = &resp_[resp_i[i]], 0; return ENOMEM; }
 static void resp_release(void *r) { ((struct resp *)r)->refs--; }
 static void *resp_pid(void *r, int which) { return which ? 0 : ((struct resp *)r)->id; }
@@ -1905,10 +1983,387 @@ static void test_ask(void) {
     assert(!open_e(app, f) && nsent == n0 + 3);
     for (int i = 0; i < 4; i++) assert(!resp_[i].refs);
     assert(!ncopies);
-    free(ctx_);
+    free(ctx_), ctx_ = 0;
     anx_resp[0] = was0, anx_resp[2] = was2, anx_resp[8] = was8, while_asleep = 0;
     for (int i = 0; i < nproc_; i++) assert(!P[i].refs);
     exits(sbd), exits(app), exits(child), exits(other), exits(u2), exits(root);
+}
+
+/* ---- marks.h: what outlasts a restart ---- */
+#define TABLE "/private/var/db/Sandbox/translation"
+static struct vnode *table(void) { return vfind(TABLE, strlen(TABLE)); }
+static void makes(struct proc *p, struct vnode *v) { struct proc *o = cur; cur = p; anx_k_vnode_notify_create(0, 0, 0, 0, 0, (uintptr_t)v); cur = o; assert(!locked); }
+/* a program writes or deletes a file's mark, with the hooks around it as the kernel calls them */
+static int xwrite(struct proc *p, struct vnode *v, const void *b, int n) {
+    struct proc *o = cur;
+    cur = p;
+    int e = anx_k_vnode_check_setextattr(0, v, 0, "com.apple.macl", 0);
+    if (!e) memcpy(v->mark, b, (size_t)n), v->nmark = n, anx_k_vnode_notify_setextattr(0, (uintptr_t)v, 0, (uintptr_t)"com.apple.macl", 0, 0);
+    cur = o;
+    return assert(!locked), e;
+}
+static int xdelete(struct proc *p, struct vnode *v) {
+    struct proc *o = cur;
+    cur = p;
+    int e = anx_k_vnode_check_deleteextattr(0, v, 0, "com.apple.macl");
+    if (!e) v->nmark = 0, anx_k_vnode_notify_deleteextattr(0, (uintptr_t)v, 0, (uintptr_t)"com.apple.macl", 0, 0);
+    cur = o;
+    return assert(!locked), e;
+}
+/* the PC starts again: what was in memory is gone, every process is a new one; files and marks stay */
+static void restart(void) {
+    assert(!locked && !thread_fn && !anx_mk_busy && !threads);
+    if (anx_mk_ids) IOFreeData(anx_mk_ids, ANX_MK_IDS * sizeof *anx_mk_ids);
+    anx_mk_ids = 0, anx_mk_n = 0, anx_mk_loaded = 0, anx_mk_pause = 0, anx_ask_login = 0, anx_mk_left = 50;
+    memset(anx_mk_holds, 0, sizeof anx_mk_holds), memset(anx_ask_grants, 0, sizeof anx_ask_grants), anx_ask_gnext = 0;
+    memset(anx_ask_cache, 0, sizeof anx_ask_cache), memset(&anx_ask_st, 0, sizeof anx_ask_st), memset(anx_ask_refs, 0, sizeof anx_ask_refs);
+    for (int i = 0; i < nproc_; i++) P[i].uniq += 10000;
+    disk_error = marks_error = disk_short = 0, disk_after = -1, thread_how = 0, disk_ops = 0, nsent = 0;
+}
+static uint8_t *ent(struct vnode *v, int i) { return v->mark + i * 18; }
+static int flags(struct vnode *v, int i, int a, int b) { return ent(v, i)[0] == a && ent(v, i)[1] == b; }
+static int free_place(struct vnode *v, int i) { static const uint8_t no[18]; return !memcmp(ent(v, i), no, 18); }
+
+/* for a while another program, with this first byte of its id, answers for p (nresp--: no more) */
+static void runs_as(struct proc *p, int id) { runs_for(p, 3), resp_[3].id[0] = (uint8_t)id; }
+
+static void test_marks(void) {
+    void *was0 = anx_resp[0], *was2 = anx_resp[2], *was8 = anx_resp[8];
+    const int nresp0 = nresp, mode0 = anx_ask_mode, refs0 = V[0].refs;
+    static const char *const dirs[] = { "/private", "/private/var", "/private/var/db", "/private/var/db/Sandbox", "/Users", "/Users/m", "/Users/m/Documents", "/Users/m/Documents/Work", "/Users/m/Documents/Work/In" };
+    struct vnode *dv[9];
+    for (int i = 0; i < 9; i++) if (!(dv[i] = vfind(dirs[i], strlen(dirs[i])))) dv[i] = mkfile(dirs[i], VDIR);
+    struct vnode *box = dv[3], *docs = dv[6], *work = dv[7], *mine = mkfile("/Users/m/Documents/mine.txt", VREG), *theirs = mkfile("/Users/m/Documents/theirs.txt", VREG),
+                 *deep = mkfile("/Users/m/Documents/Work/In/deep.txt", VREG), *out = mkfile("/Users/m/notes.txt", VREG);
+    anx_resp[0] = resp_for, anx_resp[2] = resp_release, anx_resp[8] = resp_pid;
+    free(ctx_), ctx_ = 0;
+    sbd = mkproc("com.apple.sandboxd", 0);
+    sbd->platform = 2, sbd->ents[0] = "com.apple.private.security.sandbox-user-authority";
+    struct proc *app = mkproc("app", 501), *other = mkproc("other", 501), *panel = mkproc("panel", 501), *lone = mkproc("lone", 501), *root = mkproc("rootsh", 0), *init = mkproc("launchd", 0);
+    init->pid = 1;
+    panel->platform = 2, panel->ents[0] = "com.apple.private.security.user-intent-authority";
+    runs_for(app, 0), runs_for(other, 1), runs_for(root, 2); /* lone: nobody answers for it */
+    while_asleep = says, answer_ = 1, all_answer = 1;
+    uint64_t h;
+
+    /* off and report only: not a byte is read or written, nothing is closed */
+    for (anx_ask_mode = ANX_ASK_OFF; anx_ask_mode < ANX_ASK_ON; anx_ask_mode++) {
+        restart(), parents = 0, mine->nmark = 0;
+        makes(app, mine), open_e(other, mine);
+        assert(!issue(panel, ANX_EXT_FILE, theirs->path, ANX_XI_INTENT | ANX_XI_PID, app->pid, 0) && !consume(app, &h));
+        assert(!open_e(root, box) && !xwrite(app, mine, "x", 1) && mine->nmark == 1 && !xdelete(app, mine) && !mine->nmark);
+        uint8_t byhand[72] = { 0, 0xc1, 7 };
+        cur = root;
+        assert(!anx_v_create(0, box, 0, &(struct componentname){ "f", 1 }, 0) && !xwrite(app, mine, byhand, 72) && mine->nmark == 72 && flags(mine, 0, 0, 0xc1));
+        cur = &P[0], mine->nmark = 0;
+        assert(!theirs->nmark && !disk_ops && !parents && !table() && !anx_mk_ids && !anx_ask_st.closed);
+    }
+    anx_ask_mode = ANX_ASK_ON;
+
+    /* before a user is there nothing waits for the disk */
+    restart();
+    makes(root, mine);
+    assert(!disk_ops && !mine->nmark);
+
+    /* made, picked, a picked folder: the program's own after a restart, in spite of "Don't Allow"; nobody else's */
+    restart();
+    makes(app, mine);
+    assert(mine->nmark == 72 && flags(mine, 0, 0, 0xc1) && free_place(mine, 1) && free_place(mine, 2) && free_place(mine, 3) && table() && table()->size == 128 && anx_ask_st.marked == 1);
+    assert(!issue(panel, ANX_EXT_FILE, theirs->path, ANX_XI_INTENT | ANX_XI_PID, app->pid, 0) && !consume(app, &h));
+    assert(theirs->nmark == 72 && free_place(theirs, 0) && flags(theirs, 1, 8, 0) && !memcmp(ent(theirs, 1) + 2, ent(mine, 0) + 2, 16) && table()->size == 128);
+    assert(!issue(panel, ANX_EXT_FILE, work->path, ANX_XI_INTENT | ANX_XI_PID, app->pid, 0) && !consume(app, &h) && work->nmark == 72 && !deep->nmark);
+    makes(app, out);
+    assert(!out->nmark && !docs->nmark); /* only in the three places */
+    const int asked = nsent;
+    assert(!open_e(app, mine) && !open_e(app, theirs) && !open_e(app, deep) && nsent == asked);
+    for (int again = 0; again < 2; again++) {
+        restart();
+        assert(!open_e(app, mine) && !open_e(app, theirs) && !open_e(app, deep) && !nsent && anx_ask_st.markok == 3);
+        assert(open_e(app, docs) == EPERM && nsent == 1 && !open_e(app, mine) && !open_e(app, deep)); /* after the no as well */
+        assert(open_e(other, mine) == EPERM && open_e(other, theirs) == EPERM && open_e(other, deep) == EPERM && !anx_ask_st.marklost);
+        assert(open_e(root, mine) == EPERM && open_e(lone, mine) == EPERM && table()->size == 128);
+    }
+    /* a folder it made itself counts alone: what others put there isn't its own */
+    makes(app, dv[8]);
+    assert(flags(dv[8], 0, 0, 0xc1));
+    { uint8_t keep[72]; memcpy(keep, work->mark, 72); work->nmark = 0; restart();
+      assert(!open_e(app, dv[8]) && open_e(app, deep) == EPERM);
+      work->nmark = 72, memcpy(work->mark, keep, 72), dv[8]->nmark = 0; }
+    /* only looking is answered by the mark too */
+    restart();
+    assert(!accesses(app, mine) && !nsent);
+    /* a process nobody answers for isn't the program, whatever its number looks like */
+    { struct anx_ask_who w; anx_ask_whois(app, &w);
+      assert(w.kind == 1 && anx_mk_look(mine, &w, 0) == ANX_MK_MINE);
+      w.kind = 2;
+      assert(anx_mk_look(mine, &w, 0) == ANX_MK_NO); }
+    /* picked: the place itself counts for all in it; the home folder doesn't open the places in it */
+    { uint8_t keep[72]; memcpy(keep, work->mark, 72);
+      for (int i = 0; i < 2; i++) {
+          struct vnode *d = i ? dv[5] : docs;
+          work->nmark = 0, memcpy(d->mark, keep, 72), d->nmark = 72, restart(), answer_ = 1;
+          assert(open_e(app, deep) == (i ? EPERM : 0) && open_e(app, docs) == (i ? EPERM : 0) && nsent == i);
+          d->nmark = 0;
+      }
+      work->nmark = 72; }
+
+    /* who can't be named after the restart gets no number and no mark */
+    struct vnode *l = mkfile("/Users/m/Documents/lone.txt", VREG);
+    makes(lone, l);
+    assert(!l->nmark && table()->size == 128 && !open_e(lone, l));
+    runs_as(lone, 0);
+    makes(lone, l);
+    assert(!l->nmark && table()->size == 128);
+    nresp--, resp_[3].id[0] = 4;
+
+    /* a second program: a number of its own, behind the first */
+    struct vnode *o2 = mkfile("/Users/m/Documents/o2.txt", VREG);
+    makes(other, o2);
+    assert(table()->size == 192 && memcmp(ent(o2, 0) + 2, ent(mine, 0) + 2, 16));
+    restart();
+    assert(!open_e(other, o2) && open_e(app, o2) == EPERM && !open_e(app, mine));
+
+    /* ---- the table gone, cut, damaged ---- */
+    uint8_t good[192];
+    struct vnode *t = table(), *bad;
+    memcpy(good, t->data, 192);
+#define BACK() (fsize(t, 192), memcpy(t->data, good, 192), t->type = VREG, strcpy(t->path, TABLE), restart())
+    for (int n = 0; n <= 192; n++) { /* cut anywhere */
+        BACK(), fsize(t, (size_t)n), answer_ = 1;
+        const int have = n / 64 - 1;
+        assert(open_e(app, docs) == EPERM); /* a recorded no */
+        assert(open_e(app, mine) == (have >= 1 ? 0 : EPERM) && open_e(other, o2) == (have >= 2 ? 0 : EPERM) && nsent == 1 + (have < 2));
+        assert(anx_ask_st.marklost == (have < 1) + (have < 2));
+        /* and goes on working: a new number, which holds after the next restart */
+        mine->nmark = o2->nmark = 0, makes(app, mine), makes(other, o2);
+        restart();
+        assert(!open_e(app, mine) && !open_e(other, o2) && !nsent && t->size == 192);
+        memcpy(good, t->data, 192);
+    }
+    for (int i = 0; i < 192; i++) { /* any byte wrong */
+        BACK(), t->data[i] ^= 0x40, outn = 0, answer_ = 1;
+        bad = vfind(TABLE ".damaged", strlen(TABLE ".damaged"));
+        if (bad) bad->size = 0;
+        assert(open_e(app, docs) == EPERM);
+        assert(open_e(app, mine) == (i < 128 ? EPERM : 0) && open_e(other, o2) == EPERM);
+        bad = vfind(TABLE ".damaged", strlen(TABLE ".damaged"));
+        if (i < 128) assert(bad && bad->size == 192 && bad->data[i] == (good[i] ^ 0x40) && !t->size && strstr(out_, "was damaged"));
+        else assert((!bad || !bad->size) && !strstr(out_, "was damaged"));
+    }
+    /* a format of later, and more programs than there is room for */
+    for (int k = 0; k < 2; k++) {
+        BACK(), answer_ = 0;
+        struct anx_mk_rec r;
+        if (k) for (fsize(t, (ANX_MK_IDS + 2) * 64); (size_t)nsent < ANX_MK_IDS + 2; nsent++) memcpy(t->data + nsent * 64, good + (nsent ? 64 : 0), 64);
+        else memcpy(&r, good, 64), r.format = 2, r.sum = anx_mk_sum(&r), memcpy(t->data, &r, 64);
+        nsent = 0;
+        assert(!open_e(app, mine) && nsent == 1 && !t->size);
+    }
+    for (int k = 0; k < 4; k++) { /* zeros, rubbish, far too long, a head and then rubbish: without a recorded no the user is asked as ever */
+        BACK();
+        fsize(t, k == 2 ? 10000000 : 5000);
+        memset(t->data, k ? 0xa5 : 0, t->size);
+        if (k > 1) memcpy(t->data, good, 192);
+        answer_ = 0;
+        assert(!open_e(app, mine) && nsent == 1 && !anx_ask_st.marklost && !t->size);
+        bad = vfind(TABLE ".damaged", strlen(TABLE ".damaged"));
+        assert(bad->size == (k == 2 ? (size_t)(ANX_MK_IDS + 1) * 64 : 5000));
+    }
+    /* not a file, or its folder isn't there: what is made is remembered until the restart; everybody is asked as ever, nobody waits */
+    for (int k = 0; k < 4; k++) {
+        BACK();
+        if (k < 2) t->type = k ? VLNK : VDIR;
+        else if (k == 2) strcpy(t->path, "/gone"), strcpy(box->path, "/gone2");
+        else t->type = VFIFO;
+        struct vnode *n = mkfile("/Users/m/Documents/new.txt", VREG);
+        uint64_t t0 = clock_;
+        answer_ = 1, outn = 0;
+        makes(app, n);
+        assert(!n->nmark && !open_e(app, n) && open_e(app, mine) == EPERM && anx_ask_st.marklost == 1 && strstr(out_, "can't be used"));
+        answer_ = 0;
+        assert(!call(sbd, 40, 0) && !open_e(app, mine) && !open_e(other, docs) && clock_ - t0 < 1000000000ull);
+        strcpy(box->path, "/private/var/db/Sandbox");
+        /* when it is back the marks count again, after a minute and without a restart */
+        strcpy(t->path, TABLE), t->type = VREG, clock_ += 61000000000ull, answer_ = 1;
+        assert(!call(sbd, 40, 0) && !open_e(app, mine));
+        nv--, n->nmark = 0;
+    }
+    /* the disk fails after any number of steps: never a mark the table doesn't know, never a lock kept, never a wait */
+    for (int k = 0; k < 14; k++) {
+        BACK(), fsize(t, k & 1 ? 192 : 100), disk_after = k / 2;
+        mine->nmark = 0;
+        uint64_t t0 = clock_;
+        makes(app, mine);
+        assert(!locked && !open_e(app, mine) && clock_ - t0 < 1000000000ull && !t->opens && !t->refs);
+        const int marked = mine->nmark != 0;
+        restart(), answer_ = 1;
+        assert(open_e(app, mine) == (marked ? 0 : EPERM) && !anx_ask_st.marklost);
+        fsize(t, 192), memcpy(t->data, good, 192);
+        if (!marked) restart(), makes(app, mine), assert(mine->nmark);
+    }
+    BACK(), disk_short = 1, mine->nmark = 0, makes(app, mine), assert(!mine->nmark); /* half of it only */
+    BACK(), makes(app, mine), assert(mine->nmark), fsize(t, 128), disk_short = 1, runs_as(lone, 78), makes(lone, l), nresp--, assert(!l->nmark);
+    /* no memory */
+    for (int k = 0; k < 3; k++) {
+        BACK(), fail_at = k, answer_ = 1;
+        struct vnode *n = mkfile("/Users/m/Documents/new.txt", VREG);
+        makes(app, n);
+        fail_at = -1;
+        assert(!open_e(app, n) && !t->opens && !locked);
+        nv--, n->nmark = 0;
+    }
+    /* the thread can't be started; it comes late; it never comes back from the disk: one waits 2 s, the others don't */
+    BACK(), thread_how = 3, mine->nmark = 0;
+    makes(app, mine);
+    assert(!mine->nmark && !anx_mk_busy && !open_e(app, mine));
+    BACK(), thread_how = 1, while_asleep = thread_wakes;
+    makes(app, mine);
+    assert(mine->nmark == 72);
+    BACK(), thread_how = 2, mine->nmark = 0;
+    uint64_t t0 = clock_;
+    makes(app, mine);
+    assert(clock_ - t0 >= 2000000000ull && clock_ - t0 < 4000000000ull && !mine->nmark);
+    t0 = clock_;
+    makes(other, mine), assert(!open_e(app, mine) && clock_ - t0 < 1000000000ull);
+    thread_runs(), thread_how = 0, assert(!anx_mk_busy); /* it comes back after all: from then on all is as it should be */
+    makes(app, mine);
+    assert(mine->nmark == 72);
+    runs_as(lone, 78), makes(lone, l), nresp--, assert(l->nmark == 72), l->nmark = 0; /* new ones too, at once */
+    BACK(), thread_how = 1, while_asleep = signalled, mine->nmark = 0; /* a signal ends the wait */
+    t0 = clock_;
+    makes(app, mine);
+    assert(clock_ - t0 < 1000000000ull && !mine->nmark && anx_mk_busy), thread_runs(), assert(!anx_mk_busy && anx_mk_loaded);
+    while_asleep = says, thread_how = 0;
+    /* the file is cut while macOS runs: written again as a whole */
+    BACK(), mine->nmark = 0, makes(app, mine), fsize(t, 70);
+    runs_as(lone, 77), l->nmark = 0;
+    makes(lone, l);
+    assert(t->size == 256 && !memcmp(t->data, good, 192));
+    restart();
+    assert(!open_e(lone, l) && !open_e(app, mine) && !open_e(other, o2));
+    /* full: no new number, nobody is pushed out */
+    BACK(), makes(app, mine), l->nmark = 0;
+    { const uint32_t n = anx_mk_n; anx_mk_n = ANX_MK_IDS;
+      for (uint32_t i = n; i < ANX_MK_IDS; i++) anx_mk_ids[i].state = ANX_MK_SAVED, anx_mk_ids[i].id[1] = 1;
+      makes(lone, l);
+      assert(!l->nmark && !open_e(lone, l) && t->size == 192 && !open_e(other, o2));
+      anx_mk_n = n; }
+    nresp--, resp_[3].id[0] = 4;
+
+    /* ---- marks that can't be read or written ---- */
+    BACK(), answer_ = 1, mine->nmark = 71;
+    assert(open_e(app, docs) == EPERM && open_e(app, mine) == EPERM && anx_ask_st.marklost == 1 && nsent == 1);
+    mine->nmark = 33 * 18;
+    assert(open_e(app, mine) == EPERM && anx_ask_st.marklost == 2);
+    mine->nmark = 72, marks_error = EIO;
+    assert(open_e(app, mine) == EPERM && anx_ask_st.marklost == 3);
+    marks_error = 0;
+    assert(!open_e(app, mine));
+    struct vnode *n = mkfile("/Users/m/Documents/n.txt", VREG);
+    n->on = &Mnox, makes(app, n), assert(!n->nmark && !open_e(app, n));
+    n->on = &Mro, makes(app, n), assert(!n->nmark);
+    n->on = 0, n->type = VLNK, makes(app, n), assert(!n->nmark);
+    n->type = VREG, marks_error = ENOSPC, makes(app, n), marks_error = 0, assert(!n->nmark && !open_e(app, n));
+    for (int i = 0; i < ANX_MK_HOLDS; i++) assert(!anx_mk_holds[i].own);
+
+    /* four places: the maker stays, the oldest other goes; the same program twice takes one */
+    restart(), makes(app, n);
+    for (int i = 0; i < 5; i++) {
+        runs_as(lone, 100 + i);
+        for (int twice = 0; twice < 2; twice++) assert(!issue(panel, ANX_EXT_FILE, n->path, ANX_XI_INTENT | ANX_XI_PID, lone->pid, 0) && !consume(lone, &h) &&
+            n->nmark == 72 && flags(n, 0, 0, 0xc1) && flags(n, i < 3 ? i + 1 : 3, 8, 0) && (i >= 2 || free_place(n, i + 2)));
+        nresp--;
+    }
+    restart();
+    for (int i = 0; i < 5; i++) {
+        runs_as(lone, 100 + i), answer_ = 1;
+        assert(open_e(lone, n) == (i < 2 ? EPERM : 0));
+        nresp--;
+    }
+    resp_[3].id[0] = 4;
+    /* the same without a maker: the first place stays free for one */
+    n->nmark = 0;
+    assert(!issue(panel, ANX_EXT_FILE, n->path, ANX_XI_INTENT | ANX_XI_PID, app->pid, 0) && !consume(app, &h) && free_place(n, 0) && flags(n, 1, 8, 0));
+    /* a token whose path leads elsewhere marks nothing: through a link, or the file is gone */
+    struct vnode *way = mkfile("/Users/m/Documents/way", VDIR), *via = mkfile("/Users/m/Documents/way/x", VREG);
+    assert(!issue(panel, ANX_EXT_FILE, via->path, ANX_XI_INTENT | ANX_XI_PID, app->pid, 0) && !consume(app, &h) && via->nmark == 72);
+    via->nmark = 0;
+    anx_mk_handed("/Users/m/Documents/way/x", "/users/m/documents/other", &(struct anx_ask_who){ .kind = 1, .id = { 1 } });
+    anx_mk_handed("/Users/m/Documents/nothing", "/users/m/documents/nothing", &(struct anx_ask_who){ .kind = 1, .id = { 1 } });
+    assert(!via->nmark && !via->refs && way->refs == 0);
+
+    /* ---- programs at the mark ---- */
+    for (notifies = 0; notifies < 2; notifies++) { /* the kernel calls the hook for its own writes, or not */
+        restart(), answer_ = 0, n->nmark = 0;
+        makes(app, n);
+        assert(n->nmark == 72 && flags(n, 0, 0, 0xc1));
+        uint8_t was[72], forged[72] = { 0 };
+        memcpy(was, n->mark, 72);
+        assert(!open_e(other, docs) && !xdelete(other, n) && n->nmark == 72 && !memcmp(n->mark, was, 72)); /* deleted: back again */
+        assert(!xdelete(root, n) && !memcmp(n->mark, was, 72));
+        /* "other made it" isn't believed; what is given by hand is, as on a Mac */
+        memcpy(forged, ent(o2, 0), 18), memcpy(forged + 18, ent(o2, 0), 18), forged[18] = 8, forged[19] = 0;
+        assert(!xwrite(other, n, forged, 72) && !memcmp(ent(n, 0), was, 18) && flags(n, 1, 8, 0));
+        n->nmark = 0;
+        assert(!xwrite(other, n, forged, 72) && free_place(n, 0) && flags(n, 1, 8, 0)); /* no maker known: none */
+        restart(), answer_ = 1;
+        assert(open_e(other, docs) == EPERM && !open_e(other, n) && open_e(app, n) == EPERM);
+        memset(forged + 18, 0, 18), n->nmark = 0, answer_ = 0, restart();
+        assert(!xwrite(other, n, forged, 72)), restart(), answer_ = 1;
+        assert(open_e(other, n) == EPERM);
+        /* who may not touch the file may not touch its mark; another attribute is nobody's business */
+        assert(xwrite(other, n, forged, 72) == EPERM && xdelete(other, n) == EPERM);
+        for (int i = 0; i < ANX_MK_HOLDS; i++) assert(!anx_mk_holds[i].own && !anx_mk_holds[i].t);
+        cur = app;
+        anx_mk_before(mine, "com.apple.quarantine");
+        for (int i = 0; i < ANX_MK_HOLDS; i++) assert(!anx_mk_holds[i].t);
+        anx_mk_after(mine, "com.apple.quarantine", 1), assert(mine->nmark == 72);
+        for (int i = 0; i < ANX_MK_HOLDS; i++) assert(!anx_mk_holds[i].t);
+        cur = &P[0];
+    }
+    notifies = 0;
+    /* the second hook without the first, as where the kernel copies attributes: another file's mark doesn't come here */
+    restart(), n->nmark = 0, makes(app, mine), cur = app, anx_mk_before(mine, "com.apple.macl"), anx_mk_after(n, "com.apple.macl", 1), cur = &P[0];
+    assert(mine->nmark == 72 && !n->nmark);
+    /* a call that fails between the two hooks leaves a note behind; 100 of them are no harm */
+    restart(), makes(app, n);
+    for (int i = 0; i < 100; i++) cur = &P[i], anx_mk_before(mine, "com.apple.macl");
+    cur = &P[0], answer_ = 0;
+    assert(!xdelete(app, n) && n->nmark == 72);
+    /* flags we don't know mean nothing */
+    BACK(), answer_ = 1, n->nmark = 0, makes(app, n), ent(n, 0)[1] = 0xc2, restart();
+    assert(open_e(app, n) == EPERM && !anx_ask_st.marklost);
+    ent(n, 0)[0] = 8, ent(n, 0)[1] = 0x40; /* what `open` leaves on a Mac */
+    assert(!open_e(app, n));
+    /* a clone keeps the mark it came with */
+    memcpy(n->mark, o2->mark, 72), makes(app, n), assert(!memcmp(n->mark, o2->mark, 72));
+
+    /* ---- the folder is closed, to root too; launchd and the kernel come in ---- */
+    restart();
+    struct proc *o = cur;
+    struct vnode *odd = mkfile("/System/Volumes/Data/private/VAR/db/sandbox/x", VREG), *near = mkfile("/private/var/db/SandboxX", VREG);
+    struct componentname cn = { "f", 1 };
+    assert(open_e(root, t) == EPERM && open_e(root, box) == EPERM && open_e(root, odd) == EPERM && open_e(app, t) == EPERM && anx_ask_st.closed == 4 && !open_e(root, near) && !open_e(root, dv[2]));
+    assert(!open_e(init, t) && !nsent);
+    cur = root;
+    assert(anx_v_unlink(0, box, 0, t, 0, &cn) == EPERM && anx_v_rename(0, box, 0, t, 0, &cn, docs, 0, 0, 0, &cn) == EPERM && anx_v_rename(0, dv[2], 0, box, 0, &cn, dv[2], 0, 0, 0, &cn) == EPERM);
+    assert(anx_v_rename(0, dv[2], 0, near, 0, &cn, box, 0, 0, 0, &cn) == EPERM && anx_v_create(0, box, 0, &cn, 0) == EPERM && anx_v_truncate(0, 0, t, 0) == EPERM);
+    assert(anx_k_vnode_check_link(0, box, 0, near, 0, &cn) == EPERM && anx_k_vnode_check_clone(0, box, 0, near, 0, &cn) == EPERM && anx_k_vnode_check_uipc_bind(0, box, 0, &cn, 0) == EPERM);
+    assert(anx_k_vnode_check_copyfile(0, box, 0, 0, 0, near, 0, &cn, 0, 0) == EPERM && anx_k_vnode_check_setmode(0, box, 0, 0777) == EPERM);
+    assert(!anx_v_rename(0, dv[2], 0, near, 0, &cn, dv[2], 0, 0, 0, &cn) && !anx_v_create(0, dv[2], 0, &cn, 0) && !anx_k_vnode_check_link(0, dv[2], 0, near, 0, &cn) &&
+           !anx_k_vnode_check_clone(0, dv[2], 0, near, 0, &cn) && !anx_k_vnode_check_uipc_bind(0, dv[2], 0, &cn, 0) && !anx_k_vnode_check_copyfile(0, dv[2], 0, 0, 0, near, 0, &cn, 0, 0));
+    cur = init;
+    assert(!anx_v_create(0, box, 0, &cn, 0));
+    cur = o;
+
+    /* nothing is held, nothing is left */
+    restart();
+    for (int i = 0; i < nv; i++) { assert(!V[i].opens && (V + i == V || !V[i].refs)); if (V[i].data) free(V[i].data), V[i].data = 0, V[i].size = 0; }
+    for (int i = 0; i < 4; i++) assert(!resp_[i].refs);
+    assert(!anx_ask_waits && !ncopies && V[0].refs == refs0);
+    free(ctx_), ctx_ = 0;
+    nresp = nresp0, anx_ask_mode = mode0, anx_resp[0] = was0, anx_resp[2] = was2, anx_resp[8] = was8, while_asleep = 0;
+    exits(sbd), exits(app), exits(other), exits(panel), exits(lone), exits(root), exits(init);
 }
 
 int main(void) {
@@ -1954,6 +2409,7 @@ int main(void) {
     assert(!anx_sbx_start(0, 0) && reg == anx_ops && anx_eval_on && reg[158] == (const void *)anx_fork_check);
     assert(anx_ask_mode == ANX_ASK_ON);
     anx_ask_mode = ANX_ASK_OFF; /* until test_ask */
+#ifndef ONLY_ASK /* the list of faults of ask.h and marks.h needs the rest only for what these two don't catch */
     test_exec_names();
     test_exec_line();
     test_reinit();
@@ -1982,8 +2438,12 @@ int main(void) {
     test_map();
     test_sysctls();
     test_long_container();
+#else
+    cur = mkproc("somebody", 501);
+#endif
     test_resp();
     test_ask();
+    test_marks();
     test_full_log();
     /* nothing is left but the last profile, the entries put by for forks and the shared buffers */
     while (anx_P.spare) { struct anx_proc *e = anx_P.spare; anx_P.spare = e->next; anx_mem_free(e, sizeof *e); }

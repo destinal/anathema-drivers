@@ -42,6 +42,9 @@
 #include <kern/locks.h>
 #include <sys/kauth.h>
 #include <sys/vnode.h>
+#include <sys/fcntl.h>
+#include <sys/uio.h>
+#include <kern/thread.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/attr.h>
@@ -881,6 +884,7 @@ static int anx_off; /* below */
 #include "ask.h"
 #include "resp.h"
 #include "holds.h"
+#include "marks.h"
 static int anx_k_proc_notify_exec_complete(struct proc *p) {
     /* only where the questions are on: elsewhere tccd would believe more programs than before, for nothing */
     if (p && anx_ask_mode == ANX_ASK_ON) anx_resp_exec(p);
@@ -914,7 +918,8 @@ static int anx_v_create(kauth_cred_t cred, struct vnode *dvp, void *dlabel, stru
     if (!anx_eval_on) return anx_h_vnode_check_create((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)cnp, (uint64_t)vap, 0);
     static const int ops[] = { ANX_OP_FILE_WRITE_CREATE };
     int t = vap && VATTR_IS_ACTIVE(vap, va_type) ? (int)vap->va_type : 1;
-    return cnp ? anx_file(ops, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, t >= 1 && t <= 7 ? t : 0, 0) : 0;
+    const int e = cnp ? anx_file(ops, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, t >= 1 && t <= 7 ? t : 0, 0) : 0;
+    return e ? e : anx_mk_new_in(dvp);
 }
 static int anx_s_unlink(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
                         struct componentname *cnp, int *w) {
@@ -943,6 +948,7 @@ static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, stru
                         struct componentname *tcnp) {
     int w = 0, tw = 0, e = anx_s_rename(cred, dvp, dlabel, vp, label, cnp, tdvp, tdlabel, tvp, tlabel, tcnp, &w, &tw);
     if (!e) e = anx_ask_file(vp, 1, w);
+    if (!e) e = anx_mk_new_in(tdvp);
     return e || !tvp ? e : anx_ask_file(tvp, 1, tw);
 }
 /* ---- exec: the posix_spawn "Sandbox" attribute (spec/17 §1) ----
@@ -1140,9 +1146,29 @@ static struct proc *anx_find(int pid, uint64_t id, int check_id);
 /* two files, either may be missing: both are asked about */
 #define ANX_ASK_HOOK2(hook, args, pass, v1, v2) \
     static int anx_k_##hook args { int e_ = anx_g_##hook pass; if (!e_) e_ = anx_ask_file(v1, 1, 0); return e_ ? e_ : anx_ask_file(v2, 1, 0); }
+/* vp, and something new in dvp */
+#define ANX_ASK_HOOKN(hook, args, pass, vp, dvp) \
+    static int anx_k_##hook args { int e_ = anx_g_##hook pass; if (!e_) e_ = anx_ask_file(vp, 1, 0); return e_ ? e_ : anx_mk_new_in(dvp); }
 ANX_ASK_HOOK(vnode_check_getextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u), (c, vp, l, n, u), vp, 1)
-ANX_ASK_HOOK(vnode_check_setextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u), (c, vp, l, n, u), vp, 1)
-ANX_ASK_HOOK(vnode_check_deleteextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n), (c, vp, l, n), vp, 1)
+/* a mark is looked at before and after such a call (marks.h) */
+static int anx_k_vnode_check_setextattr(kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u) {
+    int e = anx_g_vnode_check_setextattr(c, vp, l, n, u);
+    if (!e && !(e = anx_ask_file(vp, 1, 0))) anx_mk_before(vp, n);
+    return e;
+}
+static int anx_k_vnode_check_deleteextattr(kauth_cred_t c, struct vnode *vp, void *l, const char *n) {
+    int e = anx_g_vnode_check_deleteextattr(c, vp, l, n);
+    if (!e && !(e = anx_ask_file(vp, 1, 0))) anx_mk_before(vp, n);
+    return e;
+}
+static int anx_k_vnode_notify_setextattr(uint64_t c, uint64_t vp, uint64_t l, uint64_t n, uint64_t u, uint64_t z) {
+    anx_mk_after((struct vnode *)vp, (const char *)n, 0);
+    return anx_h_vnode_notify_setextattr(c, vp, l, n, u, z);
+}
+static int anx_k_vnode_notify_deleteextattr(uint64_t c, uint64_t vp, uint64_t l, uint64_t n, uint64_t u, uint64_t z) {
+    anx_mk_after((struct vnode *)vp, (const char *)n, 1);
+    return anx_h_vnode_notify_deleteextattr(c, vp, l, n, u, z);
+}
 ANX_ASK_HOOK(vnode_check_setacl, (kauth_cred_t c, struct vnode *vp, void *l, void *a), (c, vp, l, a), vp, 1)
 ANX_ASK_HOOK(vnode_check_setattrlist, (kauth_cred_t c, struct vnode *vp, void *l, struct attrlist *a), (c, vp, l, a), vp, 1)
 ANX_ASK_HOOK(vnode_check_setflags, (kauth_cred_t c, struct vnode *vp, void *l, unsigned long f), (c, vp, l, f), vp, 1)
@@ -1152,10 +1178,15 @@ ANX_ASK_HOOK(vnode_check_setutimes, (kauth_cred_t c, struct vnode *vp, void *l, 
 /* access(2) never raises the question: yes while nobody has decided, no once the user has said no (27.3) */
 ANX_ASK_HOOK(vnode_check_access, (kauth_cred_t c, struct vnode *vp, void *l, int m), (c, vp, l, m), vp, 0)
 /* the source of a link, a clone, a copy; a copy may also write over a file that is there (tvp) */
-ANX_ASK_HOOK(vnode_check_link, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *vp, void *l, struct componentname *n), (c, dvp, dl, vp, l, n), vp, 1)
-ANX_ASK_HOOK(vnode_check_clone, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *vp, void *l, struct componentname *n), (c, dvp, dl, vp, l, n), vp, 1)
-ANX_ASK_HOOK2(vnode_check_copyfile, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *tvp, void *tl, struct vnode *vp, void *l, struct componentname *n, mode_t m, int f),
-              (c, dvp, dl, tvp, tl, vp, l, n, m, f), vp, tvp)
+ANX_ASK_HOOKN(vnode_check_link, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *vp, void *l, struct componentname *n), (c, dvp, dl, vp, l, n), vp, dvp)
+ANX_ASK_HOOKN(vnode_check_clone, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *vp, void *l, struct componentname *n), (c, dvp, dl, vp, l, n), vp, dvp)
+ANX_ASK_HOOKN(vnode_check_uipc_bind, (kauth_cred_t c, struct vnode *dvp, void *dl, struct componentname *n, void *va), (c, dvp, dl, n, va), 0, dvp)
+static int anx_k_vnode_check_copyfile(kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *tvp, void *tl, struct vnode *vp, void *l, struct componentname *n, mode_t m, int f) {
+    int e = anx_g_vnode_check_copyfile(c, dvp, dl, tvp, tl, vp, l, n, m, f);
+    if (!e) e = anx_ask_file(vp, 1, 0);
+    if (!e) e = anx_ask_file(tvp, 1, 0);
+    return e ? e : anx_mk_new_in(dvp);
+}
 ANX_ASK_HOOK2(vnode_check_exchangedata, (kauth_cred_t c, struct vnode *a, void *al, struct vnode *b, void *bl), (c, a, al, b, bl), a, b)
 ANX_ASK_HOOK2(vnode_check_swap, (kauth_cred_t c, struct vnode *a, void *al, struct vnode *b, void *bl), (c, a, al, b, bl), a, b)
 static int anx_k_vnode_notify_create(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
@@ -2560,9 +2591,9 @@ static int anx_sysctl_ask SYSCTL_HANDLER_ARGS {
         }
         return 0;
     }
-    char b[400];
+    char b[500];
     const uint32_t *v = &anx_ask_st.looked;
-    static const char *const names[] = { "looked", "asked", "sent", "allowed", "denied", "unproven", "lost", "interrupted", "would", "granted", "waiting", "quiet" };
+    static const char *const names[] = { "looked", "asked", "sent", "allowed", "denied", "unproven", "lost", "interrupted", "would", "granted", "waiting", "quiet", "marked", "markok", "marklost", "closed" };
     _Static_assert(sizeof names / sizeof names[0] == sizeof anx_ask_st / 4, "a name per counter");
     size_t at = anx_strlcpy(b, anx_ask_mode == ANX_ASK_ON ? "on" : anx_ask_mode ? "report" : "off", sizeof b);
     at = anx_cat(b, sizeof b, at, anx_ask_proven ? " service=answers" : " service=no-answer-yet");
@@ -2669,7 +2700,7 @@ static const void *const anx_ops[512] = {
     [82] = (const void *)anx_k_vnode_check_copyfile,
     [257] = (const void *)anx_k_vnode_check_exchangedata,
     [78] = (const void *)anx_k_vnode_check_swap,
-    [305] = (const void *)anx_g_vnode_check_uipc_bind,
+    [305] = (const void *)anx_k_vnode_check_uipc_bind,
     [306] = (const void *)anx_g_vnode_check_uipc_connect,
     [177] = (const void *)anx_g_socket_check_create,
     [175] = (const void *)anx_g_socket_check_bind,
@@ -2683,6 +2714,8 @@ static const void *const anx_ops[512] = {
     [169] = (const void *)anx_g_proc_check_signal,
     [118] = (const void *)anx_g_system_check_sysctlbyname,
     [303] = (const void *)anx_k_vnode_notify_create,
+    [67] = (const void *)anx_k_vnode_notify_setextattr,
+    [321] = (const void *)anx_k_vnode_notify_deleteextattr,
     [122] = (const void *)anx_k_proc_notify_exec_complete, /* resp.h */
 #pragma clang diagnostic pop
 };
