@@ -154,6 +154,7 @@ static lck_spin_t *anx_lock;
 #define ANX_WHO 33
 
 static uint64_t anx_now(void) { return mach_absolute_time() / 1000000000ull; /* x86 timebase is 1 ns */ }
+static uint64_t anx_now_ms(void) { return mach_absolute_time() / 1000000ull; }
 
 /* what a line says that stands for all since the last one of its kind */
 static void anx_many(char *b, size_t cap, uint32_t n) {
@@ -2553,7 +2554,7 @@ static int anx_sysctl_ask SYSCTL_HANDLER_ARGS {
     }
     char b[400];
     const uint32_t *v = &anx_ask_st.looked;
-    static const char *const names[] = { "looked", "asked", "sent", "allowed", "denied", "unproven", "lost", "interrupted", "would", "granted", "waiting" };
+    static const char *const names[] = { "looked", "asked", "sent", "allowed", "denied", "unproven", "lost", "interrupted", "would", "granted", "waiting", "quiet" };
     _Static_assert(sizeof names / sizeof names[0] == sizeof anx_ask_st / 4, "a name per counter");
     size_t at = anx_strlcpy(b, anx_ask_mode == ANX_ASK_ON ? "on" : anx_ask_mode ? "report" : "off", sizeof b);
     at = anx_cat(b, sizeof b, at, anx_ask_proven ? " service=answers" : " service=no-answer-yet");
@@ -2571,6 +2572,33 @@ static int anx_sysctl_ask SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, ask, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0, 0, anx_sysctl_ask,
             "A", "AnathemaSandbox: asking before the user's folders: mode and counters");
 
+/* who was refused without a question: one line per program, place and reason. Names of other users' programs: root only */
+static int anx_sysctl_ask_refused SYSCTL_HANDLER_ARGS {
+    if (proc_suser(current_proc())) return EPERM;
+    int e = 0;
+    for (int i = 0; i < ANX_ASK_REFS && !e; i++) {
+        char b[256];
+        lck_mtx_lock(anx_Al);
+        const struct anx_ask_ref f = anx_ask_refs[i];
+        lck_mtx_unlock(anx_Al);
+        if (!f.n) break;
+        size_t at = anx_fmt_u(b, sizeof b, f.n);
+        at = anx_cat(b, sizeof b, at, "x ");
+        at = anx_cat(b, sizeof b, at, f.who);
+        at = anx_cat(b, sizeof b, at, " | ");
+        at = anx_cat(b, sizeof b, at, anx_ask_places[f.place].service);
+        at = anx_cat(b, sizeof b, at, f.folder ? " the folder itself | " : " something in it | ");
+        at = anx_cat(b, sizeof b, at, anx_ask_by[f.by]);
+        at = anx_cat(b, sizeof b, at, " | first answer after ms ");
+        at += anx_fmt_u(b + at, sizeof b - at, f.ms);
+        at = anx_cat(b, sizeof b, at, "\n");
+        e = SYSCTL_OUT(req, b, at);
+    }
+    return e ? e : SYSCTL_OUT(req, "", 1);
+}
+SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, ask_refused, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, anx_sysctl_ask_refused,
+            "A", "AnathemaSandbox: who was refused before the user's folders without a question");
+
 /* mpo_policy_initbsd: sysctls exist from here on, before launchd */
 static void anx_initbsd(void *conf) {
     sysctl_register_oid(&sysctl__security_mac_sandbox);
@@ -2580,6 +2608,7 @@ static void anx_initbsd(void *conf) {
     sysctl_register_oid(&sysctl__security_mac_sandbox_denies);
     sysctl_register_oid(&sysctl__security_mac_sandbox_eval);
     sysctl_register_oid(&sysctl__security_mac_sandbox_ask);
+    sysctl_register_oid(&sysctl__security_mac_sandbox_ask_refused);
     sysctl_register_oid(&sysctl__security_mac_sandbox_profile_pid);
     sysctl_register_oid(&sysctl__security_mac_sandbox_profile);
     sysctl_register_oid(&sysctl__security_mac_sandbox_signal_target);

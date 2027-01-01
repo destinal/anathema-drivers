@@ -40,7 +40,7 @@ enum { ANX_ASK_ALLOW = 2, ANX_ASK_DENY = 1, ANX_ASK_WOULD = 3 }; /* a remembered
 #define ANX_ASK_PID 23              /* Quarantine's persistent identifier of a program */
 
 static int anx_ask_mode = ANX_ASK_REPORT;
-static struct { uint32_t looked, asked, sent, allowed, denied, unproven, lost, interrupted, would, granted, waiting; } anx_ask_st;
+static struct { uint32_t looked, asked, sent, allowed, denied, unproven, lost, interrupted, would, granted, waiting, quiet; } anx_ask_st;
 #define anx_ask_inc(f) __atomic_fetch_add(&anx_ask_st.f, 1, __ATOMIC_RELAXED)
 
 /* ---- which place ---- */
@@ -70,6 +70,13 @@ static int anx_ask_place(const char *p) {
     p++;
     for (int i = 0; i < ANX_ASK_ALL; i++) if (anx_ask_word(p, anx_ask_places[i].dir)) return i;
     return -1;
+}
+
+/* p, which lies in a place, is the place itself: /Users/NAME/WORD */
+static int anx_ask_is_place(const char *p) {
+    int slashes = 0;
+    while (*p) slashes += *p++ == '/';
+    return slashes == 3;
 }
 
 /* ---- who asks: the program that answers for this process, as tccd sees it ---- */
@@ -120,7 +127,7 @@ static int anx_ask_deps(struct proc *p) {
 
 /* ---- remembered answers, files somebody may have without being asked, questions on their way: all under anx_Al ---- */
 static lck_mtx_t *anx_Al;
-struct anx_ask_ans { struct anx_ask_who w; uint8_t place, v; };
+struct anx_ask_ans { struct anx_ask_who w; uint8_t place, v, quiet; }; /* quiet: a "denied" without a question */
 static struct anx_ask_ans anx_ask_cache[ANX_ASK_CACHE];
 static uint32_t anx_ask_gen; /* call 40 came: a question sent before it is answered, but the answer isn't kept */
 struct anx_ask_grant { uint64_t who, path; int tree; /* a folder the user picked: with what is in it */ };
@@ -132,7 +139,7 @@ struct anx_ask_wait {
     uint32_t id, refs, gen;
     int32_t result;
     uint64_t seen; /* seconds: sent, or sandboxd's last sign */
-    uint8_t place, ask;
+    uint8_t place, ask, shown; /* shown: sandboxd said "the question is still on the screen" */
 };
 static struct anx_ask_wait *anx_ask_waits;
 static uint32_t anx_ask_id;
@@ -157,9 +164,30 @@ static struct anx_ask_ans *anx_ask_slot(const struct anx_ask_who *w, int place, 
     for (int i = 0; i < ANX_ASK_WAYS; i++) if (!a[i].v) return &a[i];
     return &a[evict++ % ANX_ASK_WAYS];
 }
-static void anx_ask_keep(const struct anx_ask_who *w, int place, int v) {
+static void anx_ask_keep(const struct anx_ask_who *w, int place, int v, int quiet) {
     struct anx_ask_ans *a = anx_ask_slot(w, place, 1);
-    a->w = *w, a->place = (uint8_t)place, a->v = (uint8_t)v;
+    a->w = *w, a->place = (uint8_t)place, a->v = (uint8_t)v, a->quiet = (uint8_t)quiet;
+}
+
+/* Who was refused though no question was on the screen: by name, place and reason, with a count (sysctl
+ * security.mac.sandbox.ask_refused; quiet= counts them all). A user sees nothing of such a refusal, so it must be found
+ * here. An earlier "Don't Allow" and a switch in System Settings that is off look the same to us: tccd knows, we don't. */
+enum { ANX_ASK_BY_TCC, ANX_ASK_BY_NOBODY, ANX_ASK_BY_SANDBOX, ANX_ASK_BY_SILENCE };
+static const char *const anx_ask_by[] = { "tccd says no", "a question is needed, and nobody can be asked", "its own sandbox says no", "sandboxd gave no answer" };
+#define ANX_ASK_REFS 64
+static struct anx_ask_ref { char who[ANX_WHO]; uint8_t place, by, folder; uint32_t n, ms; } anx_ask_refs[ANX_ASK_REFS];
+/* anx_Al held. folder: the place itself, not something in it. ms: how long the first one waited for its answer. 1: a new entry */
+static int anx_ask_quiet(const char *who, int place, int by, int folder, uint32_t ms) {
+    anx_ask_inc(quiet);
+    for (int i = 0; i < ANX_ASK_REFS; i++) {
+        struct anx_ask_ref *f = &anx_ask_refs[i];
+        if (f->n && (f->place != place || f->by != by || f->folder != folder || strncmp(f->who, who, sizeof f->who))) continue;
+        if (f->n++) return 0;
+        anx_strlcpy(f->who, who, sizeof f->who);
+        f->place = (uint8_t)place, f->by = (uint8_t)by, f->folder = (uint8_t)folder, f->ms = ms;
+        return 1;
+    }
+    return 0; /* full: only counted */
 }
 /* A file belongs to the program that answers for whoever made it: what `touch` made in the Terminal, `cat` may read there. */
 static uint64_t anx_ask_owner(const struct anx_ask_who *w) {
@@ -236,10 +264,12 @@ static void anx_ask_unref(struct anx_ask_wait *q) {
 }
 
 /* Asks sandboxd (ask 0: only whether it is decided) and waits. ANX_ASK_ALLOW/DENY/WOULD, 0 with *e: no answer */
-static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, int *e) {
+struct anx_ask_how { int e, quiet; uint32_t ms; }; /* errno when there is no answer; refused without a question; how long it took */
+static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, struct anx_ask_how *h) {
     struct anx_ask_wait *q, *n = IOMallocZero_external(sizeof *n);
-    int r = 0, sent = 0;
-    *e = EPERM;
+    int r = 0, sent = 0, *const e = &h->e;
+    const uint64_t from = anx_now_ms();
+    *e = EPERM, h->quiet = 1, h->ms = 0;
     if (!n) return *e = ENOMEM, 0;
     lck_mtx_lock(anx_Al);
     if (anx_now() < anx_ask_pause) {
@@ -285,6 +315,7 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
     __atomic_fetch_sub(&anx_ask_st.waiting, 1, __ATOMIC_RELAXED);
     const int32_t res = q->result;
     const int proven = anx_ask_proven, fresh = q->gen == anx_ask_gen;
+    h->quiet = !q->shown, h->ms = (uint32_t)(anx_now_ms() - from);
     if (r < 0) r = 0;
     else if (!res) r = ANX_ASK_ALLOW;
     else if (res == 1) r = ANX_ASK_DENY;
@@ -295,7 +326,7 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
         else anx_ask_inc(lost);
         if (res == -1) anx_ask_pause = anx_now() + (proven ? ANX_ASK_PAUSE_S : ANX_ASK_PAUSE_FIRST_S);
     }
-    if (r && fresh) anx_ask_keep(w, place, r);
+    if (r && fresh) anx_ask_keep(w, place, r, h->quiet);
     anx_ask_unref(q);
     lck_mtx_unlock(anx_Al);
     if (!r && *e != EINTR) {
@@ -310,15 +341,15 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
 
 /* Whether w may have the place, as far as it is remembered or sandboxd says: Full Disk Access first (only looked at, there is
  * no question for it: the Finder has it by its entitlement, an app or ssh by System Settings), then the place itself */
-static int anx_ask_verdict(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, int *e) {
+static int anx_ask_verdict(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, struct anx_ask_how *h) {
     lck_mtx_lock(anx_Al);
     const struct anx_ask_ans *a = anx_ask_slot(w, place, 0), *f = anx_ask_slot(w, ANX_ASK_ALL, 0);
     int v = a ? a->v : 0, all = f ? f->v : 0;
+    *h = (struct anx_ask_how){ 0, a && a->quiet, 0 };
     lck_mtx_unlock(anx_Al);
-    *e = 0;
     if (v == ANX_ASK_ALLOW || v == ANX_ASK_DENY || (v && !ask)) return v;
-    if (!all && !(all = anx_ask_solicit(p, who, w, ANX_ASK_ALL, 0, e))) return 0;
-    return all == ANX_ASK_ALLOW ? all : anx_ask_solicit(p, who, w, place, ask, e);
+    if (!all && !(all = anx_ask_solicit(p, who, w, ANX_ASK_ALL, 0, h))) return 0;
+    return all == ANX_ASK_ALLOW ? all : anx_ask_solicit(p, who, w, place, ask, h);
 }
 
 /* The question, after the program's own sandbox has allowed the access: ask 0 only looks (access(2)), 1 may ask the user.
@@ -352,12 +383,17 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     lck_mtx_lock(anx_Al);
     struct anx_ask_ans *a = anx_ask_slot(&w, place, 0);
     int v = a ? a->v : 0, own = 0;
+    const int quiet = a && a->quiet, folder = anx_ask_is_place(path);
     if (!v && (a = anx_ask_slot(&w, ANX_ASK_ALL, 0)) && a->v == ANX_ASK_ALLOW) v = ANX_ASK_ALLOW;
     if (v != ANX_ASK_ALLOW || refused > 0) {
         for (int i = 0; i < n; i++) if (path[i] >= 'A' && path[i] <= 'Z') path[i] = (char)(path[i] + 32);
         if (anx_ask_granted(&w, path, (uint32_t)n)) v = ANX_ASK_ALLOW, own = 1, anx_ask_inc(granted);
     }
-    if (anx_ask_mode == ANX_ASK_REPORT && !v) anx_ask_keep(&w, place, ANX_ASK_WOULD);
+    if (anx_ask_mode == ANX_ASK_REPORT && !v) anx_ask_keep(&w, place, ANX_ASK_WOULD, 0);
+    if (anx_ask_mode == ANX_ASK_ON && !own) {
+        if (refused > 0) anx_ask_quiet(who, place, ANX_ASK_BY_SANDBOX, folder, 0);
+        else if (v == ANX_ASK_DENY && quiet) anx_ask_quiet(who, place, ANX_ASK_BY_TCC, folder, 0);
+    }
     lck_mtx_unlock(anx_Al);
     if (v == ANX_ASK_ALLOW && (own || refused <= 0)) return 0;
     if (anx_ask_mode == ANX_ASK_REPORT) {
@@ -372,15 +408,29 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
         return anx_ask_inc(denied), refused > 0 ? refused : EPERM;
     }
     if (v == ANX_ASK_WOULD && !ask) return 0;
-    int e;
+    struct anx_ask_how h;
     anx_ask_inc(asked);
-    v = anx_ask_verdict(p, who, &w, place, ask, &e);
-    if (!v) return e;
+    v = anx_ask_verdict(p, who, &w, place, ask, &h);
+    if (!v) {
+        if (h.e == EPERM) {
+            lck_mtx_lock(anx_Al);
+            anx_ask_quiet(who, place, ANX_ASK_BY_SILENCE, folder, h.ms);
+            lck_mtx_unlock(anx_Al);
+        }
+        return h.e;
+    }
     /* "a question would be needed" to a question that may be shown: there was nobody to show it to */
     if (v == ANX_ASK_ALLOW || (v == ANX_ASK_WOULD && !ask)) return anx_ask_inc(allowed), 0;
     anx_ask_inc(denied);
-    anx_say(printf, "AnathemaSandbox: %s(%d) refused, %s: %s\n", who, proc_pid(p), anx_ask_places[place].service,
-            v == ANX_ASK_DENY ? "denied" : "would require prompt");
+    int fresh = 1;
+    const int by = v == ANX_ASK_DENY ? ANX_ASK_BY_TCC : ANX_ASK_BY_NOBODY;
+    if (h.quiet) {
+        lck_mtx_lock(anx_Al);
+        fresh = anx_ask_quiet(who, place, by, folder, h.ms);
+        lck_mtx_unlock(anx_Al);
+    }
+    if (fresh) printf("AnathemaSandbox: %s(%d) refused, %s%s: %s\n", who, proc_pid(p), anx_ask_places[place].service,
+                      folder ? " (the folder itself)" : "", h.quiet ? anx_ask_by[by] : "the user said no");
     return EPERM;
 }
 
@@ -417,11 +467,11 @@ static uint32_t anx_ask_vouch(struct proc *p, const char *file, int intent) {
     if (place < 0) return 0;
     if (intent || anx_ask_mode == ANX_ASK_REPORT) return ANX_XT_VOUCHED;
     struct anx_ask_who w;
-    int e;
+    struct anx_ask_how h;
     char who[ANX_WHO];
     anx_ask_whois(p, &w);
     proc_selfname(who, sizeof who);
-    return anx_ask_verdict(p, who, &w, place, 0, &e) == ANX_ASK_ALLOW ? ANX_XT_VOUCHED : 0;
+    return anx_ask_verdict(p, who, &w, place, 0, &h) == ANX_ASK_ALLOW ? ANX_XT_VOUCHED : 0;
 }
 static void anx_ask_token(struct proc *p, const struct anx_token *k) {
     char path[ANX_PATH_MAX];
@@ -450,7 +500,7 @@ static int anx_ask_call(struct proc *p, int call, user_addr_t arg) {
     lck_mtx_lock(anx_Al);
     struct anx_ask_wait *q = anx_ask_waits;
     while (q && q->id != (uint32_t)a[0]) q = q->next;
-    if (q && call == 41) q->seen = anx_now();
+    if (q && call == 41) q->seen = anx_now(), q->shown = 1;
     else if (q && q->result == ANX_ASK_R_PENDING) {
         q->result = a[2] == -1 ? EPERM : a[2]; /* -1 is our own "no answer" */
         if (!a[2] || a[2] == 1 || a[2] == ANX_ASK_R_WOULD) anx_ask_proven = 1, anx_ask_pause = 0;

@@ -1571,7 +1571,7 @@ static int silent(void) { clock_ += 1000000000ull; return 35; } /* a second goes
 static int thinks(void) { /* the question stands on the screen for 100 s, then the answer */
     int32_t a[2] = { sent_id(), 0 };
     clock_ += 1000000000ull;
-    if (tickles++ < 100) { if (tickles % 10 == 0) assert(!call(sbd, 41, a)); return 35; }
+    if (!last_all && tickles++ < 100) { if (tickles % 10 == 0) assert(!call(sbd, 41, a)); return 35; }
     return says();
 }
 static int signalled(void) { return EINTR; }
@@ -1815,6 +1815,28 @@ static void test_ask(void) {
     assert(!anx_sysctl_ask(0, 0, 0, &q) && anx_ask_mode == ANX_ASK_ON);
     cur = o, q.newptr = 0;
     assert(!anx_sysctl_ask(0, 0, 0, &q) && strstr(b, "on service=answers looked="));
+
+    /* refused without a question: counted by name, place and reason, also when the answer was remembered, one line in the log.
+     * Refused by the user, whose question stood on the screen: not in the list, now or later */
+    char list[1500];
+    struct sysctl_req lq = { list, sizeof list, 0, 0 };
+    assert(!call(sbd, 40, 0));
+    memset(anx_ask_refs, 0, sizeof anx_ask_refs), anx_ask_st.quiet = 0, outn = 0;
+    while_asleep = says, answer_ = 1;
+    assert(open_e(app, f) == EPERM && open_e(app, f) == EPERM && open_e(app, d) == EPERM && anx_ask_st.quiet == 3);
+    assert(strstr(out_, "app(") && strstr(out_, "refused, kTCCServiceSystemPolicyDocumentsFolder: tccd says no"));
+    while_asleep = thinks, tickles = 0;
+    assert(open_e(other, f) == EPERM && open_e(other, d) == EPERM && anx_ask_st.quiet == 3 && strstr(out_, "the user said no"));
+    while_asleep = says, answer_ = 0x60;
+    assert(open_e(u2, d) == EPERM && anx_ask_st.quiet == 4);
+    cur = root;
+    assert(!anx_sysctl_ask_refused(0, 0, 0, &lq));
+    cur = o;
+    assert(!strncmp(list, "2x app | kTCCServiceSystemPolicyDocumentsFolder something in it | tccd says no", 78) && !strstr(list, "other"));
+    assert(strstr(list, "1x app | kTCCServiceSystemPolicyDocumentsFolder the folder itself | tccd says no"));
+    assert(strstr(list, "the folder itself | a question is needed, and nobody can be asked"));
+    assert(anx_sysctl_ask_refused(0, 0, 0, &lq) == EPERM);
+    n0 = nsent - 3;
     anx_ask_mode = ANX_ASK_OFF;
     assert(!open_e(app, f) && nsent == n0 + 3);
     for (int i = 0; i < 4; i++) assert(!resp_[i].refs);
