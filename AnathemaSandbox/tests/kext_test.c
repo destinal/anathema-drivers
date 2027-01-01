@@ -47,7 +47,7 @@ void kfree_data_external(void *p, vm_size_t n) { fk_free(p, n, "kfree_data"); }
 /* ---- processes and their signatures ---- */
 struct cs_blob { const char *xml; size_t len; int err; const char *der; size_t dlen; int derr; };
 struct vnode { char path[256]; int type, refs, getattrs, nameless /* loaded by its number: its folder is not in memory */; struct cs_blob *csb; };
-struct proc { int pid, ppid, pgrp, ver, uid, ruid1, svuid1 /* + 1; 0: as uid */, refs, platform, tc; const char *ident; uint64_t uniq; char name[33]; const char *ents[8]; /* held as true, or "key=string" */ struct vnode *exe; };
+struct proc { const char *csid; /* its signing identifier, when it is not the name */ int pid, ppid, pgrp, ver, uid, ruid1, svuid1 /* + 1; 0: as uid */, refs, platform, tc; const char *ident; uint64_t uniq; char name[33]; const char *ents[8]; /* held as true, or "key=string" */ struct vnode *exe; };
 static struct proc P[600];
 static int nproc_;
 static struct proc *cur;
@@ -119,7 +119,7 @@ struct cs_blob *csproc_get_blob(struct proc *p) { static struct cs_blob b[3]; re
 unsigned int csblob_get_flags(struct cs_blob *b) { return b == csproc_get_blob(&(struct proc){ .tc = 2 }) ? 0x24004300 : 0x24000300; }
 boolean_t proc_is_translated(struct proc *p) { return 0; }
 bool proc_is_rsr(struct proc *p) { return 0; }
-const char *cs_identity_get(struct proc *p) { return p->platform == 2 ? p->name : p->ident; } /* platform 2: a program of the system, its name its identifier */
+const char *cs_identity_get(struct proc *p) { return p->platform == 2 ? p->csid ? p->csid : p->name : p->ident; } /* platform 2: a program of the system, its name its identifier */
 static struct proc *swaps_; /* it execs another program just before somebody asks which one it runs */
 static struct vnode *swaps_to;
 struct vnode *proc_getexecutablevnode(struct proc *p) { if (p == swaps_) p->exe = swaps_to, p->ver++, swaps_ = 0; if (p->exe) p->exe->refs++; return p->exe; }
@@ -249,7 +249,16 @@ static const char cls_ __asm("__ZN12OSDictionary10gMetaClassE") __attribute__((u
 void *fk_unser(const char *x, size_t n, void **e) __asm("__Z16OSUnserializeXMLPKcmPP8OSString");
 void *fk_unser(const char *x, size_t n, void **e) { assert(!x[n - 1]); ndict++; return strcpy(malloc(n), x); }
 void *fk_cast(void *o, const void *c) __asm("__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass");
-void *fk_cast(void *o, const void *c) { return strstr(o, "<dict>") ? o : 0; }
+static const char cls_a_ __asm("__ZN7OSArray10gMetaClassE") __attribute__((used)) = 1, cls_s_ __asm("__ZN8OSString10gMetaClassE") __attribute__((used)) = 1;
+void *fk_cast(void *o, const void *c) { const char *t = c == &cls_a_ ? "<array>" : c == &cls_s_ ? "<string>" : "<dict>"; return !strncmp(o, t, strlen(t)) ? o : 0; }
+void *fk_get(const char *d, const char *k) __asm("__ZNK12OSDictionary9getObjectEPKc");
+void *fk_get(const char *d, const char *k) { char b[200]; sprintf(b, "<key>%s</key>", k); const char *v = strstr(d, b); return v ? (void *)(uintptr_t)(v + strlen(b)) : 0; }
+void *fk_at(const char *a, unsigned i) __asm("__ZNK7OSArray9getObjectEj");
+void *fk_at(const char *a, unsigned i) { const char *e = strstr(a, "</array>"); for (a += 7;; a = strchr(a, '/') + 1, a = strchr(a, '>') + 1) if (a >= e) return 0; else if (!i--) return (void *)(uintptr_t)a; }
+unsigned fk_count(const char *a) __asm("__ZNK7OSArray8getCountEv");
+unsigned fk_count(const char *a) { unsigned n = 0; while (fk_at(a, n)) n++; return n; }
+bool fk_is(const char *o, const char *s) __asm("__ZNK8OSString9isEqualToEPKc");
+bool fk_is(const char *o, const char *s) { return !strncmp(o + 8, s, strlen(s)) && o[8 + strlen(s)] == '<'; }
 void osobject_release(void *o) { ndict--, free(o); }
 
 /* ---- the rest ---- */
@@ -1677,6 +1686,29 @@ static void test_ask(void) {
     /* a program of the system counts for itself: the Terminal's no isn't its no, its yes not the Terminal's yes */
     child->platform = 2;
     assert(!open_e(child, f) && nsent == 6 && open_e(app, f) == EPERM && nsent == 6);
+
+    /* a program of the system that holds the right itself (System Settings' privacy page): nobody is asked */
+    {
+        char all_x[] = "12345678<dict><key>com.apple.private.tcc.allow</key><array><string>kTCCServiceCalendar</string><string>kTCCServiceSystemPolicyAllFiles</string></array></dict>",
+             one_x[] = "12345678<dict><key>com.apple.private.tcc.allow</key><array><true/><string>kTCCServiceSystemPolicyDownloadsFolder</string></array></dict>";
+        struct cs_blob all_b = { all_x, sizeof all_x - 1, 0 }, one_b = { one_x, sizeof one_x - 1, 0 };
+        static struct vnode ve = { "/A/Settings", VREG };
+        struct proc *s = mkproc("Settings", 501), *i = mkproc("osinstallersetupd", 501);
+        const int n1 = nsent, dicts = ndict;
+        runs_for(s, 3), runs_for(i, 3);
+        i->csid = "com.apple.installer.osinstallersetupd";
+        s->exe = i->exe = &ve, ve.csb = &all_b, answer_ = 1;
+        assert(open_e(s, f) == EPERM && nsent == n1 + 1); /* not of the system: its claim counts for nothing */
+        assert(!call(sbd, 40, 0));
+        s->platform = i->platform = 2;
+        assert(!open_e(s, f) && !accesses(s, data) && nsent == n1 + 1);
+        assert(open_e(i, f) == EPERM && nsent == n1 + 2);
+        assert(!call(sbd, 40, 0));
+        ve.csb = &one_b;
+        assert(open_e(s, f) == EPERM && nsent == n1 + 3 && !open_e(s, data) && nsent == n1 + 3 && ndict == dicts && !ve.refs);
+        assert(!call(sbd, 40, 0));
+        answer_ = 0, nsent = 6, nresp -= 2;
+    }
 
     /* System Settings changed something: all is asked again */
     assert(!call(sbd, 40, 0) && !open_e(app, f) && nsent == 7 && !open_e(app, f) && nsent == 7);

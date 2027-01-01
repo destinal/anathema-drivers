@@ -339,7 +339,8 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
     return r;
 }
 
-/* Whether w may have the place, as far as it is remembered or sandboxd says: Full Disk Access first (only looked at, there is
+static int anx_ask_holds(struct proc *p, const char *service); /* holds.h */
+/* Whether w may have the place, as far as it is remembered, its own rights or sandboxd says: Full Disk Access first (only looked at, there is
  * no question for it: the Finder has it by its entitlement, an app or ssh by System Settings), then the place itself */
 static int anx_ask_verdict(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, struct anx_ask_how *h) {
     lck_mtx_lock(anx_Al);
@@ -348,6 +349,14 @@ static int anx_ask_verdict(struct proc *p, const char *who, const struct anx_ask
     *h = (struct anx_ask_how){ 0, a && a->quiet, 0 };
     lck_mtx_unlock(anx_Al);
     if (v == ANX_ASK_ALLOW || v == ANX_ASK_DENY || (v && !ask)) return v;
+    for (int i = all ? 1 : 0; i < 2; i++) { /* w->self: the answer counts for this program alone, not for what it was run by */
+        const int at = i ? place : ANX_ASK_ALL;
+        if (!w->self || !anx_ask_holds(p, anx_ask_places[at].service)) continue;
+        lck_mtx_lock(anx_Al);
+        anx_ask_keep(w, at, ANX_ASK_ALLOW, 0);
+        lck_mtx_unlock(anx_Al);
+        return ANX_ASK_ALLOW;
+    }
     if (!all && !(all = anx_ask_solicit(p, who, w, ANX_ASK_ALL, 0, h))) return 0;
     return all == ANX_ASK_ALLOW ? all : anx_ask_solicit(p, who, w, place, ask, h);
 }
