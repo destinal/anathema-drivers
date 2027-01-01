@@ -897,10 +897,16 @@ static int anx_s_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc,
     if (acc & (ANX_FWRITE | ANX_O_CREAT | ANX_O_TRUNC)) ops[n++] = ANX_OP_FILE_WRITE_DATA;
     return n ? anx_file(ops, n, vp, 0, 0, 0, w) : 0;
 }
-/* the program's own sandbox first: what it refuses never raises a question. O_EVTONLY asks too (27.3) */
+/* the program's own sandbox first: what it refuses never raises a question. O_EVTONLY asks too (27.3). A folder opened only to
+   search it, or a program only to run it, gives no names and no contents: 27.3 lets both through without a question, even after a
+   no. A save panel's file is written through such a folder, so asking here put a question on every save */
+#define ANX_FEXEC 0x40000000
+#define ANX_O_EVTONLY 0x8000
 static int anx_v_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc) {
     int w = 0, e = anx_s_open(cred, vp, label, acc, &w);
-    return e ? e : anx_ask_file(vp, 1, w);
+    if (e) return e;
+    if ((acc & ANX_FEXEC) && !(acc & (ANX_FREAD | ANX_FWRITE | ANX_O_CREAT | ANX_O_TRUNC | ANX_O_EVTONLY))) return 0;
+    return anx_ask_file(vp, 1, w);
 }
 static int anx_v_create(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct componentname *cnp,
                         struct vnode_attr *vap) {

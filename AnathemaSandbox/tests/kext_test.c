@@ -1590,7 +1590,8 @@ static int accesses(struct proc *p, struct vnode *v) { struct proc *o = cur; cur
 static int copies(struct proc *p, struct vnode *src, struct vnode *old) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_copyfile(0, V, 0, old, 0, src, 0, 0, 0, 0); cur = o; assert(!locked); return e; }
 static int clones(struct proc *p, struct vnode *src) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_clone(0, V, 0, src, 0, 0); cur = o; assert(!locked); return e; }
 static int links(struct proc *p, struct vnode *src) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_link(0, V, 0, src, 0, 0); cur = o; assert(!locked); return e; }
-static int open_e(struct proc *p, struct vnode *v) { struct proc *o = cur; cur = p; int e = anx_v_open(0, v, 0, ANX_FREAD); cur = o; assert(!locked); return e; }
+static int open_as(struct proc *p, struct vnode *v, int acc) { struct proc *o = cur; cur = p; int e = anx_v_open(0, v, 0, acc); cur = o; assert(!locked); return e; }
+static int open_e(struct proc *p, struct vnode *v) { return open_as(p, v, ANX_FREAD); }
 /* Quarantine: the program that answers for a process is the one its `exe` name says, else itself */
 struct resp { uint8_t id[23]; int refs; };
 static struct resp resp_[4];
@@ -1671,13 +1672,19 @@ static void test_ask(void) {
     assert(!open_e(app, f) && nall == 2 && !nsent && !anx_ask_waits && !ncopies);
     send_error = 0, clock_ += 61000000000ull;
 
-    /* the question, answered with no: refused; remembered for the program with all it starts, not for other programs and users */
+    /* a folder opened only to search it (a save panel's file is written that way), a program only to run it: no question, not even
+       after a no (27.3); O_EVTONLY and anything that reads, writes or makes a file does ask */
     while_asleep = says, nsent = 0;
+    assert(!open_as(app, d, 0x40100000) && !open_as(app, f, 0x40000000) && !nsent);
+    /* the question, answered with no: refused; remembered for the program with all it starts, not for other programs and users */
     assert(open_e(app, f) == EPERM && nsent == 1 && !anx_ask_waits);
     assert(at32(0) == 0x80000011 && at32(4) == sent_n && at32(0x1c) == 0x13392f78 && at32(0x20) == 1 && at32(0x30) == at32(sent_n - 4) && ctx_n == 16 && !memcmp(ctx_ + 8, "\0\0\0\0\0\0\0", 8)); /* its end mark */
     assert(at32(0x3c) == 501 && at32(0x3c + 20) == (uint32_t)app->pid && at32(0x3c + 28) == (uint32_t)app->ver);
     assert(at32(0x64) == 39 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDocumentsFolder") && sent_n == 0x68 + 40 + 8 && at32(sent_n - 8) == 1);
     assert(open_e(app, d) == EPERM && open_e(app, big) == EPERM && open_e(child, f) == EPERM && accesses(app, f) == EPERM && nsent == 1);
+    assert(!open_as(app, d, 0x40100000) && !open_as(app, f, 0x40000000) && nsent == 1);
+    assert(open_as(app, d, 0x8001) == EPERM && open_as(app, d, 0x40108000) == EPERM && open_as(app, f, 0x40000000 | ANX_FREAD) == EPERM &&
+           open_as(app, f, 0x40000000 | ANX_FWRITE) == EPERM && open_as(app, f, 0x40000000 | ANX_O_TRUNC) == EPERM && open_as(app, f, 0x40000000 | ANX_O_CREAT) == EPERM && nsent == 1);
     answer_ = 0;
     assert(!open_e(app, desk) && nsent == 2 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDesktopFolder")); /* a place of its own */
     assert(!open_e(other, f) && nsent == 3 && !open_e(u2, f) && nsent == 4 && !open_e(other, d) && nsent == 4);
