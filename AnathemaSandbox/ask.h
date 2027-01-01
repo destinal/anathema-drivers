@@ -6,6 +6,8 @@
  * which wakes the program that waits; call 41 says "the question is still on the screen", call 40 "answers have changed".
  *
  * THIS TIGHTENS A CHECK. Boot argument ansb_ask: 0 off, 1 report (says who would be asked, asks and refuses nobody), 2 on.
+ * The argument alone is enough: it is read before the first program runs, so every program's right to have the user asked is recorded
+ * (resp.h). With the sysctl, the programs already running have none recorded and are refused unasked until they start again.
  * It must never keep a PC from starting or a user from logging in:
  *  - nothing is asked before the first program of a user (uid 500 and up) reaches such a folder;
  *  - the programs the answer depends on are never asked (anx_ask_deps), nor are launchd and the kernel;

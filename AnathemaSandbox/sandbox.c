@@ -2573,7 +2573,8 @@ static int anx_sysctl_profile SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, profile, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
             anx_sysctl_profile, "S", "");
 
-/* the questions before the user's folders: mode, counters. "2" makes it stricter while macOS runs (tests); never looser */
+/* the questions before the user's folders: mode, counters. "2" makes it stricter while macOS runs, never looser.
+   For tests: what runs already has no right to ask recorded (resp.h), see ansb_ask in ask.h */
 static int anx_sysctl_ask SYSCTL_HANDLER_ARGS {
     if (req->newptr) {
         int v = 0;
