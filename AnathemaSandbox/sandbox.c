@@ -795,6 +795,7 @@ static int anx_decide_as(int enf, struct proc *p, const char *who, struct anx_pr
     anx_ws_end(&ws);
     q->unsure = r.unsure;
     if (!d) return 0;
+    if (!q->would) q->would = r.unsure ? -1 : r.err; /* the first refusal, also in report mode (anx_file) */
     if (enf < 0) enf = anx_enforcing(p, who);
     anx_report(who, proc_pid(p), q->op, subj, &r, enf, asker);
     return enf ? r.err : 0;
@@ -824,9 +825,10 @@ static int anx_vtype(struct vnode *vp) {
 }
 
 /* The file hooks: operations op[0..n) on vp's path (+ "/name"), for the current process. The first denial wins. */
-/* given: only for what sandbox-exec started, and held. xname: the extended attribute it is about. */
+/* *would: what the program's profile says also when it is only reported: 0 allowed, an errno, -1 it may refuse (`unsure`).
+ * given: only for what sandbox-exec started, and held. xname: the extended attribute it is about. */
 static struct anx_prof *anx_given_get(struct proc *p, struct anx_ctr **ctr, uint64_t *inst);
-static int anx_file_as(int given, const char *xname, const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype) {
+static int anx_file_as(int given, const char *xname, const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype, int *would) {
     struct proc *p = current_proc();
     struct anx_ctr *c;
     struct anx_prof *f = given ? anx_given_get(p, &c, 0) : anx_prof_get(p, &c);
@@ -853,11 +855,12 @@ static int anx_file_as(int given, const char *xname, const int *ops, int nops, s
     }
     if (buf) IOFreeData(buf, ANX_PATH_MAX + ANX_DPATH_MAX);
     anx_prof_put(f, c);
+    if (would && !*would) *would = q.would;
     return e;
 }
 
-static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype) {
-    return anx_file_as(0, 0, ops, nops, vp, name, nlen, vtype);
+static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name, int nlen, int vtype, int *would) {
+    return anx_file_as(0, 0, ops, nops, vp, name, nlen, vtype, would);
 }
 
 /* the user a process runs as */
@@ -880,53 +883,53 @@ static int anx_off; /* below */
 #define ANX_FWRITE 0x2
 #define ANX_O_CREAT 0x200
 #define ANX_O_TRUNC 0x400
-static int anx_s_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc) {
+static int anx_s_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc, int *w) {
     if (!anx_eval_on) return anx_h_vnode_check_open((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)acc, 0, 0);
     int ops[2], n = 0;
     if (acc & ANX_FREAD) ops[n++] = ANX_OP_FILE_READ_DATA;
     if (acc & (ANX_FWRITE | ANX_O_CREAT | ANX_O_TRUNC)) ops[n++] = ANX_OP_FILE_WRITE_DATA;
-    return n ? anx_file(ops, n, vp, 0, 0, 0) : 0;
+    return n ? anx_file(ops, n, vp, 0, 0, 0, w) : 0;
 }
 /* the program's own sandbox first: what it refuses never raises a question. O_EVTONLY asks too (27.3) */
 static int anx_v_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc) {
-    int e = anx_s_open(cred, vp, label, acc);
-    return e ? e : anx_ask_file(vp, 1);
+    int w = 0, e = anx_s_open(cred, vp, label, acc, &w);
+    return e ? e : anx_ask_file(vp, 1, w);
 }
 static int anx_v_create(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct componentname *cnp,
                         struct vnode_attr *vap) {
     if (!anx_eval_on) return anx_h_vnode_check_create((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)cnp, (uint64_t)vap, 0);
     static const int ops[] = { ANX_OP_FILE_WRITE_CREATE };
     int t = vap && VATTR_IS_ACTIVE(vap, va_type) ? (int)vap->va_type : 1;
-    return cnp ? anx_file(ops, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, t >= 1 && t <= 7 ? t : 0) : 0;
+    return cnp ? anx_file(ops, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, t >= 1 && t <= 7 ? t : 0, 0) : 0;
 }
 static int anx_s_unlink(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
-                        struct componentname *cnp) {
+                        struct componentname *cnp, int *w) {
     if (!anx_eval_on) return anx_h_vnode_check_unlink((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)vp, (uint64_t)label, (uint64_t)cnp);
     static const int ops[] = { ANX_OP_FILE_WRITE_UNLINK };
-    return anx_file(ops, 1, vp, 0, 0, 0);
+    return anx_file(ops, 1, vp, 0, 0, 0, w);
 }
 static int anx_v_unlink(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
                         struct componentname *cnp) {
-    int e = anx_s_unlink(cred, dvp, dlabel, vp, label, cnp);
-    return e ? e : anx_ask_file(vp, 1);
+    int w = 0, e = anx_s_unlink(cred, dvp, dlabel, vp, label, cnp, &w);
+    return e ? e : anx_ask_file(vp, 1, w);
 }
 /* rename: the source goes away (unlink), the destination is created, and replaced (unlink) when it exists */
 static int anx_s_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
                         struct componentname *cnp, struct vnode *tdvp, void *tdlabel, struct vnode *tvp, void *tlabel,
-                        struct componentname *tcnp) {
+                        struct componentname *tcnp, int *w, int *tw) {
     if (!anx_eval_on) return anx_h_vnode_check_rename((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)vp, (uint64_t)label, (uint64_t)cnp);
     static const int src[] = { ANX_OP_FILE_WRITE_UNLINK }, dst[] = { ANX_OP_FILE_WRITE_CREATE, ANX_OP_FILE_WRITE_UNLINK };
-    int e = anx_file(src, 1, vp, 0, 0, 0);
-    if (!e && tcnp) e = anx_file(dst, tvp ? 2 : 1, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, anx_vtype(vp));
+    int e = anx_file(src, 1, vp, 0, 0, 0, w);
+    if (!e && tcnp) e = anx_file(dst, tvp ? 2 : 1, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, anx_vtype(vp), tw);
     return e;
 }
 /* moving something into such a folder is free, as making a file there; taking it out or putting it over a file isn't */
 static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
                         struct componentname *cnp, struct vnode *tdvp, void *tdlabel, struct vnode *tvp, void *tlabel,
                         struct componentname *tcnp) {
-    int e = anx_s_rename(cred, dvp, dlabel, vp, label, cnp, tdvp, tdlabel, tvp, tlabel, tcnp);
-    if (!e) e = anx_ask_file(vp, 1);
-    return e || !tvp ? e : anx_ask_file(tvp, 1);
+    int w = 0, tw = 0, e = anx_s_rename(cred, dvp, dlabel, vp, label, cnp, tdvp, tdlabel, tvp, tlabel, tcnp, &w, &tw);
+    if (!e) e = anx_ask_file(vp, 1, w);
+    return e || !tvp ? e : anx_ask_file(tvp, 1, tw);
 }
 /* ---- exec: the posix_spawn "Sandbox" attribute (spec/17 §1) ----
  * xpcproxy passes it when it starts a launchd job that has a sandbox profile or container (app extensions:
@@ -1091,17 +1094,17 @@ static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptv
     }
     if (!anx_eval_on) return anx_h_vnode_check_exec((uint64_t)cred, (uint64_t)vp, (uint64_t)scriptvp, (uint64_t)vl, (uint64_t)sl, (uint64_t)el);
     static const int ops[] = { ANX_OP_PROCESS_EXEC };
-    return anx_file(ops, 1, vp, 0, 0, 0);
+    return anx_file(ops, 1, vp, 0, 0, 0, 0);
 }
-static int anx_s_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label) {
+static int anx_s_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label, int *w) {
     if (!anx_eval_on) return anx_h_vnode_check_truncate((uint64_t)active, (uint64_t)file, (uint64_t)vp, (uint64_t)label, 0, 0);
     if (file) return 0; /* ftruncate: the open was asked. 27.3 lets a program that may only create files size the one it made */
     static const int ops[] = { ANX_OP_FILE_WRITE_DATA };
-    return anx_file(ops, 1, vp, 0, 0, 0);
+    return anx_file(ops, 1, vp, 0, 0, 0, w);
 }
 static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label) {
-    int e = anx_s_truncate(active, file, vp, label);
-    return e || file ? e : anx_ask_file(vp, 1);
+    int w = 0, e = anx_s_truncate(active, file, vp, label, &w);
+    return e || file ? e : anx_ask_file(vp, 1, w);
 }
 
 /* mmap of a file. dyld maps a library's code this way, so this is what stops one from a folder the profile does not name.
@@ -1111,7 +1114,7 @@ static int anx_f_mmap(kauth_cred_t cred, struct fileglob *fg, void *label, int p
     if (!anx_eval_on) return anx_h_file_check_mmap((uint64_t)cred, (uint64_t)fg, (uint64_t)label, (uint64_t)prot, (uint64_t)flags, pos);
     struct vnode *vp = (prot & ANX_PROT_EXEC) && fg ? fg_get_vnode(fg) : 0;
     static const int ops[] = { ANX_OP_FILE_MAP_EXECUTABLE };
-    return vp ? anx_file(ops, 1, vp, 0, 0, 0) : 0;
+    return vp ? anx_file(ops, 1, vp, 0, 0, 0, 0) : 0;
 }
 
 static struct proc *anx_find(int pid, uint64_t id, int check_id);
@@ -1119,10 +1122,10 @@ static struct proc *anx_find(int pid, uint64_t id, int check_id);
 
 /* these only ask about the user's folders (ask.h), after the profile of a program held through sandbox-exec (given.h) */
 #define ANX_ASK_HOOK(hook, args, pass, vp, ask) \
-    static int anx_k_##hook args { int e_ = anx_g_##hook pass; return e_ ? e_ : anx_ask_file(vp, ask); }
+    static int anx_k_##hook args { int e_ = anx_g_##hook pass; return e_ ? e_ : anx_ask_file(vp, ask, 0); }
 /* two files, either may be missing: both are asked about */
 #define ANX_ASK_HOOK2(hook, args, pass, v1, v2) \
-    static int anx_k_##hook args { int e_ = anx_g_##hook pass; if (!e_) e_ = anx_ask_file(v1, 1); return e_ ? e_ : anx_ask_file(v2, 1); }
+    static int anx_k_##hook args { int e_ = anx_g_##hook pass; if (!e_) e_ = anx_ask_file(v1, 1, 0); return e_ ? e_ : anx_ask_file(v2, 1, 0); }
 ANX_ASK_HOOK(vnode_check_getextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u), (c, vp, l, n, u), vp, 1)
 ANX_ASK_HOOK(vnode_check_setextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u), (c, vp, l, n, u), vp, 1)
 ANX_ASK_HOOK(vnode_check_deleteextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n), (c, vp, l, n), vp, 1)

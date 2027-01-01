@@ -58,9 +58,9 @@ static int anx_given_ask(struct anx_sbq *q, const int *ops, int nops, const char
     if (!ANX_ANY_GIVEN()) return anx_h_##hook stub; \
     __VA_ARGS__ }
 #define U(x) ((uint64_t)(x))
-#define ANX_ASK(vp, ...) do { static const int o_[] = { __VA_ARGS__ }; int e_ = anx_file_as(1, 0, o_, (int)(sizeof o_ / sizeof *o_), vp, 0, 0, 0); if (e_) return e_; } while (0)
-#define ANX_ASK_X(vp, x, ...) do { static const int o_[] = { __VA_ARGS__ }; return anx_file_as(1, x, o_, (int)(sizeof o_ / sizeof *o_), vp, 0, 0, 0); } while (0)
-#define ANX_ASK_NEW(dvp, cn, t, ...) do { static const int o_[] = { __VA_ARGS__ }; int e_ = (cn) ? anx_file_as(1, 0, o_, (int)(sizeof o_ / sizeof *o_), dvp, (cn)->cn_nameptr, (cn)->cn_namelen, t) : EPERM; if (e_) return e_; } while (0)
+#define ANX_ASK(vp, ...) do { static const int o_[] = { __VA_ARGS__ }; int e_ = anx_file_as(1, 0, o_, (int)(sizeof o_ / sizeof *o_), vp, 0, 0, 0, 0); if (e_) return e_; } while (0)
+#define ANX_ASK_X(vp, x, ...) do { static const int o_[] = { __VA_ARGS__ }; return anx_file_as(1, x, o_, (int)(sizeof o_ / sizeof *o_), vp, 0, 0, 0, 0); } while (0)
+#define ANX_ASK_NEW(dvp, cn, t, ...) do { static const int o_[] = { __VA_ARGS__ }; int e_ = (cn) ? anx_file_as(1, 0, o_, (int)(sizeof o_ / sizeof *o_), dvp, (cn)->cn_nameptr, (cn)->cn_namelen, t, 0) : EPERM; if (e_) return e_; } while (0)
 
 ANX_GF(vnode_check_stat, (kauth_cred_t c, kauth_cred_t fc, struct vnode *vp, void *l), (U(c), U(fc), U(vp), U(l), 0, 0),
        ANX_ASK(vp, 27); return 0;)

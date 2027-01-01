@@ -138,6 +138,7 @@ struct anx_sbq {
     int sock, dom, stype, proto; /* sock: the question is about a socket, of this domain, type and protocol */
     struct anx_sbaddr near, far;
     /* anything else about the subject or the process: 1 match, 0 no match, -1 not known (then: no match, logged) */
+    int would; /* the kext's own note: what was refused (anx_decide_as) */
     int (*filter)(void *cx, const struct anx_sbp *p, int id, int rx, uint16_t arg, uint32_t *unsure);
     /* the regex matcher's workspace: from ws_get(ws, words) for each match, given back with ws_put (rews.h), or, with no
      * ws, re_ws of re_wsn u32s. None or too small: deny with ENOMEM, as R.3 */

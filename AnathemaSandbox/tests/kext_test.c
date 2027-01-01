@@ -1676,6 +1676,12 @@ static void test_ask(void) {
         assert(open_e(evil, pick) == EPERM);
         assert(!issue(panel, ANX_EXT_FILE, pick->path, ANX_XI_INTENT | ANX_XI_PID | ANX_XI_PIDVER, evil->pid, evil->ver) && !consume(evil, &h));
         assert(!open_e(evil, pick) && open_e(evil, f) == EPERM); /* this file only */
+        struct vnode *dir = mkfile("/Users/u/Documents/made", VDIR), *in = mkfile("/Users/u/Documents/made/other.txt", VREG);
+        o = cur, cur = evil;
+        anx_k_vnode_notify_create(0, 0, 0, 0, 0, (uintptr_t)dir);
+        cur = o;
+        assert(!open_e(evil, dir) && open_e(evil, in) == EPERM); /* its own folder, not what others put there */
+        assert(!issue(panel, ANX_EXT_FILE, dir->path, ANX_XI_INTENT | ANX_XI_PID, evil->pid, 0) && !consume(evil, &h) && !open_e(evil, in)); /* a picked one is */
         /* no answer of its own that says yes (here: refused, then undecided): no use to anybody */
         assert(!issue(evil, ANX_EXT_FILE, help->path, 0, 0, 0) && !consume(evil, &h) && open_e(evil, help) == EPERM);
         assert(!call(sbd, 40, 0)), answer_ = 0x60;
@@ -1686,6 +1692,23 @@ static void test_ask(void) {
         answer_ = 0;
         assert(!issue(finder, ANX_EXT_FILE, help->path, 0, 0, 0) && !consume(evil, &h) && !open_e(evil, help) && open_e(evil, f) == EPERM);
         assert(nsent == asks + 4);
+        /* a program in a sandbox whose profile says no there: refused without a question, though such refusals are only
+         * reported elsewhere; what the user picked is let through; a profile that allows leaves it to the user */
+        struct proc *box = mkproc("boxed", 501), *box2 = mkproc("boxed2", 501);
+        runs_for(box, 3), runs_for(box2, 1);
+        mkprof(0, 0, 0, 0, 5, 5);
+        assert(!apply(box, 0) && !anx_enforcing(box, "boxed"));
+        answer_ = 0;
+        const int b0 = nsent;
+        assert(!call(sbd, 40, 0));
+        outn = 0;
+        assert(open_e(box, f) == EPERM && nsent == b0 && strstr(out_, "its own sandbox says no"));
+        assert(!open_e(box, home));
+        assert(!open_e(evil, f) && open_e(box, f) == EPERM); /* the same program without a sandbox may */
+        assert(!issue(panel, ANX_EXT_FILE, pick->path, ANX_XI_INTENT | ANX_XI_PID, box->pid, 0) && !consume(box, &h) && !open_e(box, pick));
+        mkprof(0, 0, 0, 0, 0, 0);
+        assert(!apply(box2, 0) && !open_e(box2, f));
+        exits(box), exits(box2);
         nsent = asks, answer_ = 0;
         exits(panel), exits(finder), exits(evil);
     }

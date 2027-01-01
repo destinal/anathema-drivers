@@ -101,15 +101,15 @@ static void anx_ask_whois(struct proc *p, struct anx_ask_who *w) {
         w->self = s ? anx_ask_hash(s, strlen(s), 0xcbf29ce484222325ull) | 1 : u << 1 | 1;
     }
 }
-/* the programs of the system an answer may depend on: asking about them could wait for itself */
+/* who is never asked (spec/24 D.2): launchd, the 22 programs of the system an answer may depend on, which could wait for
+ * themselves, and holders of an Apple entitlement. No exception for root; other programs of the system are asked about,
+ * and tccd knows their rights */
 static int anx_ask_deps(struct proc *p) {
     static const char *const names[] = {
-        "com.apple.sandboxd", "com.apple.tccd", "com.apple.opendirectoryd", "com.apple.cfprefsd", "com.apple.syspolicyd",
-        "com.apple.amfid", "com.apple.securityd", "com.apple.trustd", "com.apple.secd", "com.apple.lsd", "com.apple.launchservicesd",
-        "com.apple.coreservicesd", "com.apple.UserNotificationCenter", "com.apple.usernoted", "com.apple.notifyd", "com.apple.distnoted",
-        "com.apple.logd", "com.apple.WindowServer", "com.apple.loginwindow", "com.apple.runningboardd", "com.apple.containermanagerd",
-        "com.apple.secinitd", "com.apple.xpc.proxy", "com.apple.fseventsd", "com.apple.filecoordinationd", "com.apple.iconservicesagent",
-        "com.apple.coreservices.uiagent", "com.apple.SystemUIServer", "com.apple.kernelmanagerd", "com.apple.mds", "com.apple.apfsd",
+        "com.apple.UserNotificationCenter", "com.apple.appinstalld", "com.apple.automountd", "com.apple.cfprefsd", "com.apple.coreservicesd",
+        "com.apple.diagnosticd", "com.apple.dirhelper", "com.apple.distnoted", "com.apple.fileproviderd", "com.apple.logd", "com.apple.lsd",
+        "com.apple.notifyd", "com.apple.ocspd", "com.apple.pluginkit.pkd", "com.apple.sandboxd", "com.apple.secd", "com.apple.securityd",
+        "com.apple.syspolicyd", "com.apple.tccd", "com.apple.trustd", "com.apple.uncd", "com.apple.xpc.proxy",
     };
     if (proc_pid(p) <= 1 || proc_isinitproc(p)) return 1;
     if (!csproc_get_platform_binary(p)) return 0;
@@ -124,7 +124,7 @@ static lck_mtx_t *anx_Al;
 struct anx_ask_ans { struct anx_ask_who w; uint8_t place, v; };
 static struct anx_ask_ans anx_ask_cache[ANX_ASK_CACHE];
 static uint32_t anx_ask_gen; /* call 40 came: a question sent before it is answered, but the answer isn't kept */
-struct anx_ask_grant { uint64_t who, path; };
+struct anx_ask_grant { uint64_t who, path; int tree; /* a folder the user picked: with what is in it */ };
 static struct anx_ask_grant anx_ask_grants[ANX_ASK_GRANTS];
 static uint32_t anx_ask_gnext;
 struct anx_ask_wait {
@@ -165,16 +165,16 @@ static void anx_ask_keep(const struct anx_ask_who *w, int place, int v) {
 /* A file belongs to the program that answers for whoever made it: what `touch` made in the Terminal, `cat` may read there. */
 static uint64_t anx_ask_owner(const struct anx_ask_who *w) {
     struct anx_ask_who o = *w;
-    o.self = 0;
+    o.self = 0, o.uid = 0; /* the program, not the user: a Mac's mark is the same for root in ada's Terminal */
     return anx_ask_whash(&o);
 }
-/* path (folded): the program may have this file, or this folder with what is in it, without being asked: it made it, or the
- * user picked it. Kept until the restart, the oldest of 1024 goes first. */
-static void anx_ask_grant(const struct anx_ask_who *w, const char *path, uint32_t n) {
-    const struct anx_ask_grant g = { anx_ask_owner(w), anx_ask_hash(path, n, 0xcbf29ce484222325ull) };
+/* path (folded): the program may have this file without being asked: it made it, or the user picked it (a folder it made
+ * itself counts alone: what somebody else puts there isn't its own). Kept until the restart, the oldest of 1024 goes first. */
+static void anx_ask_grant(const struct anx_ask_who *w, const char *path, uint32_t n, int tree) {
+    const struct anx_ask_grant g = { anx_ask_owner(w), anx_ask_hash(path, n, 0xcbf29ce484222325ull), tree };
     lck_mtx_lock(anx_Al);
     int have = 0;
-    for (int i = 0; i < ANX_ASK_GRANTS && !have; i++) have = anx_ask_grants[i].path == g.path && anx_ask_grants[i].who == g.who;
+    for (int i = 0; i < ANX_ASK_GRANTS && !have; i++) if (anx_ask_grants[i].path == g.path && anx_ask_grants[i].who == g.who) have = 1, anx_ask_grants[i].tree |= tree;
     if (!have) anx_ask_grants[anx_ask_gnext++ % ANX_ASK_GRANTS] = g;
     lck_mtx_unlock(anx_Al);
 }
@@ -184,7 +184,8 @@ static int anx_ask_granted(const struct anx_ask_who *w, const char *path, uint32
     uint64_t h = 0xcbf29ce484222325ull;
     for (uint32_t i = 0; i <= n; i++) {
         if (i && (i == n || path[i] == '/'))
-            for (int k = 0; k < ANX_ASK_GRANTS; k++) if (anx_ask_grants[k].path == h && anx_ask_grants[k].who == who) return 1;
+            for (int k = 0; k < ANX_ASK_GRANTS; k++) 
+                if (anx_ask_grants[k].path == h && anx_ask_grants[k].who == who && (i == n || anx_ask_grants[k].tree)) return 1;
         if (i < n) h = anx_ask_hash(path + i, 1, h);
     }
     return 0;
@@ -306,9 +307,15 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
 }
 
 /* The question, after the program's own sandbox has allowed the access: ask 0 only looks (access(2)), 1 may ask the user.
- * vp is the file; its errno. */
-static int anx_ask_file(struct vnode *vp, int ask) {
+ * vp is the file; its errno.
+ * refused: what the program's own profile says though it is only reported so far (anx_file). A Mac refuses there without a
+ * question, and so do we, in these places only: a program could else put itself in a sandbox to be let in unasked. Where
+ * the evaluator isn't sure (-1) the user is asked. A file the user picked or the program made is its own before that. */
+static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     if (__builtin_expect(anx_ask_mode == ANX_ASK_OFF || !vp || !anx_Al, 1)) return 0;
+    /* most opens are of the system's own files: its sealed volume holds nobody's folders, and needs no path lookup */
+    const uint64_t vol = vnode_mount(vp) ? vfs_flags(vnode_mount(vp)) : 0;
+    if ((vol & (MNT_ROOTFS | 1 /* MNT_RDONLY */)) == (MNT_ROOTFS | 1)) return 0;
     struct proc *p = current_proc();
     if (proc_pid(p) <= 1) return 0;
     static int login; /* a user's program was here */
@@ -329,14 +336,14 @@ static int anx_ask_file(struct vnode *vp, int ask) {
     proc_selfname(who, sizeof who);
     lck_mtx_lock(anx_Al);
     struct anx_ask_ans *a = anx_ask_slot(&w, place, 0);
-    int v = a ? a->v : 0;
-    if (v != ANX_ASK_ALLOW) {
+    int v = a ? a->v : 0, own = 0;
+    if (v != ANX_ASK_ALLOW || refused > 0) {
         for (int i = 0; i < n; i++) if (path[i] >= 'A' && path[i] <= 'Z') path[i] = (char)(path[i] + 32);
-        if (anx_ask_granted(&w, path, (uint32_t)n)) v = ANX_ASK_ALLOW, anx_ask_inc(granted);
+        if (anx_ask_granted(&w, path, (uint32_t)n)) v = ANX_ASK_ALLOW, own = 1, anx_ask_inc(granted);
     }
     if (anx_ask_mode == ANX_ASK_REPORT && !v) anx_ask_keep(&w, place, ANX_ASK_WOULD);
     lck_mtx_unlock(anx_Al);
-    if (v == ANX_ASK_ALLOW) return 0;
+    if (v == ANX_ASK_ALLOW && (own || refused <= 0)) return 0;
     if (anx_ask_mode == ANX_ASK_REPORT) {
         if (!v) {
             anx_ask_inc(would);
@@ -344,7 +351,10 @@ static int anx_ask_file(struct vnode *vp, int ask) {
         }
         return 0;
     }
-    if (v == ANX_ASK_DENY) return anx_ask_inc(denied), EPERM;
+    if (v == ANX_ASK_DENY || refused > 0) {
+        if (refused > 0) anx_say(printf, "AnathemaSandbox: %s(%d) refused, %s: its own sandbox says no\n", who, proc_pid(p), anx_ask_places[place].service);
+        return anx_ask_inc(denied), refused > 0 ? refused : EPERM;
+    }
     if (v == ANX_ASK_WOULD && !ask) return 0;
     int e;
     anx_ask_inc(asked);
@@ -359,21 +369,21 @@ static int anx_ask_file(struct vnode *vp, int ask) {
 }
 
 /* process p may have the file at path (n bytes, changed here) without being asked, when it lies in one of the places */
-static void anx_ask_give(struct proc *p, char *path, uint32_t n) {
+static void anx_ask_give(struct proc *p, char *path, uint32_t n, int tree) {
     n = anx_path_strip_data(path, n);
     path[n] = 0;
     if (anx_ask_place(path) < 0 || anx_ask_deps(p)) return;
     struct anx_ask_who w;
     anx_ask_whois(p, &w);
     for (uint32_t i = 0; i < n; i++) if (path[i] >= 'A' && path[i] <= 'Z') path[i] = (char)(path[i] + 32);
-    anx_ask_grant(&w, path, n);
+    anx_ask_grant(&w, path, n, tree);
 }
 /* a file the program made itself is its own */
 static void anx_ask_made(struct vnode *vp) {
     if (anx_ask_mode == ANX_ASK_OFF || !vp || !anx_Al) return;
     char path[ANX_PATH_MAX];
     int n = anx_path_of(vp, path, 0, 0);
-    if (n >= 7) anx_ask_give(current_proc(), path, (uint32_t)n);
+    if (n >= 7) anx_ask_give(current_proc(), path, (uint32_t)n, 0);
 }
 
 /* A file extension hands a file on: the open panel's and drag and drop's to the app the user picked the file for, the
@@ -409,7 +419,7 @@ static void anx_ask_token(struct proc *p, const struct anx_token *k) {
     if (anx_ask_mode == ANX_ASK_OFF || !anx_Al || k->type != ANX_EXT_FILE || !(k->flags & ANX_XT_VOUCHED) || k->dl >= sizeof path) return;
     for (uint32_t i = 0; i < k->dl; i++) path[i] = k->data[i];
     path[k->dl] = 0;
-    anx_ask_give(p, path, k->dl);
+    anx_ask_give(p, path, k->dl, 1);
 }
 
 /* ---- sandboxd's calls ---- */
