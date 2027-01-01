@@ -322,15 +322,23 @@ kern_return_t thread_terminate(thread_t t) { assert(t == (thread_t)&kernel_ && !
 static int thread_wakes(void) { clock_ += 1000000000ull; if (thread_how == 1) thread_runs(); return 35; }
 
 /* ---- the kernel's dictionaries: here the XML itself ---- */
-static int ndict;
+static int ndict, nunser;
 static const char cls_ __asm("__ZN12OSDictionary10gMetaClassE") __attribute__((used)) = 1;
 void *fk_unser(const char *x, size_t n, void **e) __asm("__Z16OSUnserializeXMLPKcmPP8OSString");
-void *fk_unser(const char *x, size_t n, void **e) { assert(!x[n - 1]); ndict++; return strcpy(malloc(n), x); }
+void *fk_unser(const char *x, size_t n, void **e) { assert(!x[n - 1]); nunser++, ndict++; return strcpy(malloc(n), x); }
 void *fk_cast(void *o, const void *c) __asm("__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass");
 static const char cls_a_ __asm("__ZN7OSArray10gMetaClassE") __attribute__((used)) = 1, cls_s_ __asm("__ZN8OSString10gMetaClassE") __attribute__((used)) = 1;
 void *fk_cast(void *o, const void *c) { const char *t = c == &cls_a_ ? "<array>" : c == &cls_s_ ? "<string>" : "<dict>"; return !strncmp(o, t, strlen(t)) ? o : 0; }
 void *fk_get(const char *d, const char *k) __asm("__ZNK12OSDictionary9getObjectEPKc");
-void *fk_get(const char *d, const char *k) { char b[200]; sprintf(b, "<key>%s</key>", k); const char *v = strstr(d, b); return v ? (void *)(uintptr_t)(v + strlen(b)) : 0; }
+void *fk_get(const char *d, const char *k) { assert(!strncmp(d, "<dict>", 6)); char b[200]; sprintf(b, "<key>%s</key>", k); const char *v = strstr(d, b); return v ? (void *)(uintptr_t)(v + strlen(b)) : 0; }
+static int nodict; /* 1: no memory for a new one, 2: nothing can be put in */
+void *fk_new(unsigned n) __asm("__ZN12OSDictionary12withCapacityEj");
+void *fk_new(unsigned n) { if (nodict == 1) return 0; ndict++; return strcpy(malloc(400), "<dict>"); }
+bool fk_set(char *d, const char *k, const char *v) __asm("__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase");
+bool fk_set(char *d, const char *k, const char *v) {
+    const char *e = strncmp(v, "<array>", 7) ? strstr(v, "/>") + 2 : strstr(v, "</array>") + 8;
+    return nodict != 2 && sprintf(d + strlen(d), "<key>%s</key>%.*s", k, (int)(e - v), v);
+}
 void *fk_at(const char *a, unsigned i) __asm("__ZNK7OSArray9getObjectEj");
 void *fk_at(const char *a, unsigned i) { const char *e = strstr(a, "</array>"); for (a += 7;; a = strchr(a, '/') + 1, a = strchr(a, '>') + 1) if (a >= e) return 0; else if (!i--) return (void *)(uintptr_t)a; }
 unsigned fk_count(const char *a) __asm("__ZNK7OSArray8getCountEv");
@@ -1692,8 +1700,11 @@ static void test_resp(void) {
     _Static_assert(offsetof(struct ident, ents) == 0x70, "as in spec/20");
     anx_resp[0] = id_for, anx_resp[2] = id_release, anx_resp[4] = id_path, anx_resp[9] = id_ents;
     static struct vnode v = { "/A/Terminal", VREG }, v2 = { "/bin/ls", VREG };
-    char x[] = "\0\0\0\0\0\0\0\0<dict><key>com.apple.private.tcc.allow-prompting</key><array/></dict>";
-    struct cs_blob good = { x, sizeof x - 1, 0 }, plain = { "12345678<dict><key>other</key><true/></dict>", 44, 0 }, bad = { "12345678<array>com.apple.private.tcc.</array>", 45, 0 };
+    char x[] = "\0\0\0\0\0\0\0\0<dict><key>com.apple.private.tcc.allow</key><array><string>kTCCServiceAll</string></array><key>other</key><true/>"
+               "<key>com.apple.private.tcc.allow-prompting</key><array><string>kTCCServiceAll</string></array><key>more</key><true/></dict>";
+    char allows[] = "12345678<dict><key>com.apple.private.tcc.allow</key><array><string>kTCCServiceAll</string></array></dict>";
+    struct cs_blob good = { x, sizeof x - 1, 0 }, plain = { "12345678<dict><key>other</key><true/></dict>", 44, 0 }, bad = { "12345678<array>com.apple.private.tcc.</array>", 45, 0 },
+                   silent = { allows, sizeof allows - 1, 0 };
     struct proc *t = mkproc("Terminal", 501), *l = mkproc("ls", 501), *a = mkproc("app", 501);
     t->platform = l->platform = 2, t->exe = a->exe = &v, l->exe = &v2, v.csb = v2.csb = &good;
     strcpy(id_.path, "/A/Terminal");
@@ -1701,8 +1712,11 @@ static void test_resp(void) {
     anx_ask_mode = ANX_ASK_ON;
     anx_k_proc_notify_exec_complete(l); /* not its own identity */
     anx_k_proc_notify_exec_complete(a); /* no program of the system */
+    const int nun = nunser;
     v.csb = &plain, anx_k_proc_notify_exec_complete(t);
+    assert(nunser == nun); /* most programs: nothing of tccd's in the text, so it isn't even parsed */
     v.csb = &bad, anx_k_proc_notify_exec_complete(t);
+    v.csb = &silent, anx_k_proc_notify_exec_complete(t); /* may do things without a question: not handed on to its children */
     const size_t big = ANX_RESP_XML_MAX + 1;
     char *huge_x = calloc(1, big + 1);
     memcpy(huge_x, x, sizeof x - 1);
@@ -1714,9 +1728,13 @@ static void test_resp(void) {
         anx_k_proc_notify_exec_complete(t);
         assert(!id_.ents && !ndict && !id_.refs);
     }
-    anx_k_proc_notify_exec_complete(t);
-    void *d = id_.ents;
-    assert(d && ndict == 1 && strstr(d, "allow-prompting") && anx_resp_given == 1);
+    for (nodict = 1; nodict < 3; nodict++) {
+        anx_k_proc_notify_exec_complete(t);
+        assert(!id_.ents && !ndict && !id_.refs && !anx_resp_given && !anx_resp_ents_off);
+    }
+    nodict = 0, anx_k_proc_notify_exec_complete(t);
+    void *d = id_.ents; /* this one entitlement and nothing else */
+    assert(d && ndict == 1 && !strcmp(d, "<dict><key>com.apple.private.tcc.allow-prompting</key><array><string>kTCCServiceAll</string></array>") && anx_resp_given == 1);
     anx_k_proc_notify_exec_complete(t);
     assert(id_.ents == d && ndict == 1); /* once */
     osobject_release(d), id_.ents = 0, reader = 1;

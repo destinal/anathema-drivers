@@ -3,16 +3,20 @@
  * Quarantine keeps them with that program's identity, and tccd reads them there (call 182). Quarantine takes them from the
  * signature's entitlement object, which only Apple's AMFI makes: with ours every identity had none. So tccd refused, without
  * a question, what the user runs in the Terminal: a program of the system is only asked about when it holds
- * com.apple.private.tcc.allow-prompting, and the Terminal's was missing. Here the identity gets what the signature says,
- * the first time the program runs: from the same signature the kernel checked, only for programs of the system, only when
- * the entitlements name something of tccd's. Nobody else's keys are taken: tccd believes only Apple's, and those a program
- * may not claim without being Apple's end it at exec (AnathemaAMFI).
+ * com.apple.private.tcc.allow-prompting, and the Terminal's was missing. Here the identity gets this one entitlement, as the
+ * signature has it, the first time the program runs: from the same signature the kernel checked, only for programs of the
+ * system. It lets tccd ask the user and allows nothing by itself. On a Mac the identity holds all entitlements; the others
+ * stay out on purpose: com.apple.private.tcc.allow there would open files, camera or screen, without a question, to
+ * everything the program starts.
  *
  * The place in the identity is Quarantine's own (spec/20 §1, 27.3). It is written only when it is empty and Quarantine's
  * reader agrees, before and after; if the reader ever says something else the place is emptied again and never used. */
 extern void *anx_unserialize(const char *xml, size_t n, void **err) __asm("__Z16OSUnserializeXMLPKcmPP8OSString");
 extern void *anx_metacast(const void *obj, const void *cls) __asm("__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass");
 extern const char anx_osdictionary[] __asm("__ZN12OSDictionary10gMetaClassE");
+extern void *anx_dict_get(const void *dict, const char *key) __asm("__ZNK12OSDictionary9getObjectEPKc");
+extern void *anx_dict_new(unsigned capacity) __asm("__ZN12OSDictionary12withCapacityEj");
+extern bool anx_dict_set(void *dict, const char *key, const void *value) __asm("__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase");
 extern void osobject_release(void *obj);
 
 #define ANX_RESP_ENTS 0x70 /* in the identity: the dictionary, one reference is the identity's */
@@ -41,6 +45,16 @@ static void *anx_resp_dict(struct vnode *vp, struct proc *p) {
     if (d && !anx_metacast(d, anx_osdictionary)) osobject_release(d), d = 0;
     return d;
 }
+/* of those only the right to have the user asked; NULL when there is none */
+static void *anx_resp_asks(struct vnode *vp, struct proc *p) {
+    static const char key[] = "com.apple.private.tcc.allow-prompting";
+    void *all = anx_resp_dict(vp, p), *d = 0;
+    if (!all) return 0;
+    const void *v = anx_dict_get(all, key);
+    if (v && (d = anx_dict_new(1)) && !anx_dict_set(d, key, v)) osobject_release(d), d = 0;
+    osobject_release(all);
+    return d;
+}
 /* p has just become its program */
 static void anx_resp_exec(struct proc *p) {
     void *id = 0;
@@ -55,7 +69,7 @@ static void anx_resp_exec(struct proc *p) {
     /* only the program's own identity: of a child of the Terminal it is the Terminal's, which has been here before */
     if (!ents(id) && !__atomic_load_n(at, __ATOMIC_ACQUIRE) && own && (vp = proc_getexecutablevnode(p)) &&
         (b = IOMallocZeroData_external(ANX_PATH_MAX)) && anx_path_of(vp, b, 0, 0) > 0 && anx_streq0(b, own)) {
-        void *d = anx_resp_dict(vp, p);
+        void *d = anx_resp_asks(vp, p);
         if (d && !__atomic_compare_exchange_n(at, &none, d, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) osobject_release(d);
         else if (d && ents(id) != d) {
             anx_resp_ents_off = 1;
