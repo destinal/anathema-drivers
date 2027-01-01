@@ -7,11 +7,11 @@
 static int bad;
 #define CHECK(c, w) do { if (!(c)) { printf("FAIL: %s\n", w); bad = 1; } } while (0)
 
-static bool on = true;
+static bool on = true, lit = true;
 static void hear(uint32_t flags, uint32_t from, uint32_t to)
 {
 	PowerStep s = powerStep(flags, from, to);
-	if (s != PowerStep::none) on = s == PowerStep::on;
+	if (s != PowerStep::none) on = s != PowerStep::off, lit = s == PowerStep::on;
 }
 static void change(uint32_t from, uint32_t to) { hear(CAP_WILL, from, to); hear(CAP_DID, from, to); }
 
@@ -31,10 +31,17 @@ int main()
 	CHECK(!on, "on before the machine is");
 	hear(CAP_DID, 0, 9);
 	CHECK(on, "a dark wake leaves the card off, programs run in it");
+	CHECK(!lit, "a dark wake lights the screen");
+	hear(CAP_WILL, 9, 0xf);
+	CHECK(!lit, "lit before the full wake");
+	hear(CAP_DID, 9, 0xf);
+	CHECK(on && lit, "a dark wake that turned full leaves the screen dark");
+	change(0xf, 9);
+	CHECK(on && lit, "dark before the machine sleeps, a display that was lit");
 	change(9, 0);
 	CHECK(!on, "the second sleep, straight from the dark wake");
 	change(0, 0xf);
-	CHECK(on, "off after a full wake");
+	CHECK(on && lit, "off after a full wake");
 
 	// the glue around it, which only macOS can run
 	auto text = [](const char *p) {

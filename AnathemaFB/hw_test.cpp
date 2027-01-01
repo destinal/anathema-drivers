@@ -278,6 +278,9 @@ bool idFwKeep(IDisp *d, IDisp *was) { kept++; if (!keeps) return false; CHECK(d-
 bool idFwBack(IDisp *d, const IDisp *was) { returned++; *d = *was; return d->on = comesBack; }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
 bool idPanelArm(IDisp *d) { armed++; return d->g9.armed = d->trans == 3; }
+bool idShows(IDisp *d) { return d->on; }
+static int rests;
+bool idRest(IDisp *d) { rests++; d->on = false; return true; }
 static int resumeFails;
 bool idResume(IDisp *d) { return !(d->asleep = resumeFails && resumeFails--); }
 static void (*halfway)();          // while an output is set up: its clock runs already
@@ -641,11 +644,21 @@ static void testPulled()
 	// a sleep with it gone: no link is trained with an empty socket at the wake; one plugged in during the sleep is lit
 	CHECK(intelPower(&h, false));
 	sets = powers = 0;
-	CHECK(intelWake(&h) && !sets && !powers && !in->d.on && intelNoMonitor(&h) && intelReplug(&h) == 4);
+	CHECK(intelWake(&h, true) && !sets && !powers && !in->d.on && intelNoMonitor(&h) && intelReplug(&h) == 4);
 	CHECK(intelPower(&h, false));
 	back();
-	CHECK(intelWake(&h) && in->d.on);
+	CHECK(intelWake(&h, true) && in->d.on);
 	CHECK(intelReplug(&h) == 3 && in->d.on && intelPower(&h, false));
+	// dark wakes: ready and dark, a look at the sockets doesn't light it either, the display's own wake does
+	for (int i = 0; i < 10; i++) {
+		for (uint32_t k = 0; k < 3; k++) ggttWrite(&h, in->fbGGTT / 4096 + k, 0);
+		sets = 0;
+		CHECK(intelWake(&h, false) && !in->d.on && !intelShows(&h) && !sets && ggttRead(&h, in->fbGGTT / 4096) & 1 && ggttRead(&h, in->fbGGTT / 4096 + 2) & 1);
+		(void)intelReplug(&h);
+		CHECK(!in->d.on && !sets);
+		if (i == 4) CHECK(intelPower(&h, true) && in->d.on);
+		CHECK(intelPower(&h, false) && !in->d.on);
+	}
 	sockets(0, 0, 0, 0);
 	CHECK(intelPower(&h, true) && intelReplug(&h) == 4);
 	later(11);
@@ -1759,7 +1772,7 @@ static void testFlipGrows()
 	CHECK(a.picture() && plug(&h, 9, 3840, 2160) && a.picture() && a.flipped);
 	intelPower(&h, false);
 	for (uint32_t i = 0xa000000 >> 12; i < 65536; i++) reg(0x200000 + i * 4) = 0;
-	CHECK(!screensMapped(&h) && intelWake(&h) && a.picture() && a.flipped);
+	CHECK(!screensMapped(&h) && intelWake(&h, true) && a.picture() && a.flipped);
 	// the accelerator asks for its memory in the middle of the mode set, and has software's screen from then on
 	CHECK(plug(&h, 5, 1920, 1080) && a.picture());
 	intelStop(&h);
@@ -1902,17 +1915,17 @@ static void testTwo()
 	CHECK(intelReplug(&a) == 2 && a.ddi == 1 && intelReplug(&b) == 3 && b.ddi == 2 && !intelNoMonitor(&b) && I(&a)->d.on && I(&b)->d.on);
 	// each asleep and awake alone, a mode of each
 	CHECK(intelPower(&a, false) && !I(&a)->d.on && I(&b)->d.on && intelPower(&a, true) && intelSetMode(&b, 1) && b.modes[b.curMode].srcW == 1920 &&
-	      a.modes[a.curMode].srcW == 2560 && intelPower(&b, false) && I(&a)->d.on && intelWake(&b) && I(&b)->d.on);
+	      a.modes[a.curMode].srcW == 2560 && intelPower(&b, false) && I(&a)->d.on && intelWake(&b, true) && I(&b)->d.on);
 	// the PC slept: the first one awake brings the memory of all, macOS draws into the other one's before its turn
 	{
 		CHECK(intelPower(&a, false) && intelPower(&b, false));
 		const uint32_t from = I(&b)->fbGGTT / 4096, n = (uint32_t)(I(&b)->fbBytes / 4096);
 		std::vector<uint64_t> was;
 		for (uint32_t i = 0; i < n; i++) { was.push_back(ggttRead(&b, from + i)); ggttWrite(&b, from + i, 0); }
-		CHECK(n > 1000 && was[0] & 1 && was[n - 1] & 1 && intelWake(&a) && !I(&b)->d.on);
+		CHECK(n > 1000 && was[0] & 1 && was[n - 1] & 1 && intelWake(&a, true) && !I(&b)->d.on);
 		uint32_t same = 0;
 		for (uint32_t i = 0; i < n; i++) same += ggttRead(&b, from + i) == was[i];
-		CHECK(same == n && intelWake(&b) && I(&b)->d.on);
+		CHECK(same == n && intelWake(&b, true) && I(&b)->d.on);
 	}
 	// each its own colour table, the other pipe's planes and table stay as they are
 	{
@@ -1934,8 +1947,8 @@ static void testTwo()
 		socketsAre(0b1010, 1, 0, 5);
 		CHECK(two(&a, &b) && intelPower(&a, false) && intelPower(&b, false));
 		resumeFails = fails;
-		(void)intelWake(&a);
-		(void)intelWake(&b);
+		(void)intelWake(&a, true);
+		(void)intelWake(&b, true);
 		CHECK(fails == 1 ? I(&a)->d.on && I(&b)->d.on : !I(&a)->d.on && !I(&b)->d.on);
 		for (int i = 0; i < 8; i++) for (FBHW *h : {&a, &b}) if (intelSocketsChanged(h)) (void)intelReplug(h);
 		CHECK((I(&a)->d.on && I(&b)->d.on) == (fails < 1000) && !intelSocketsChanged(&a) == (fails < 1000));
@@ -2109,7 +2122,11 @@ static void testBroadwellPanel()
 		if (panel) {
 			reg(first + 5 * 8) = 0; reg(first + last * 8 + 4) = 0; reg(first + pages * 8) = 0x55;
 			reg(0x100000) = reg(0x100004) = 0;
-			CHECK(intelWake(&h) && I(&h)->d.on);
+			rests = 0;
+			CHECK(intelWake(&h, false) && !I(&h)->d.on && rests == 1 && reg(first + 5 * 8) == 0xC0000001 + 5 * 4096);
+			reg(first + 5 * 8) = 0;
+			reg(0x100000) = reg(0x100004) = 0;
+			CHECK(intelWake(&h, true) && I(&h)->d.on);
 			CHECK(reg(first + 5 * 8) == 0xC0000001 + 5 * 4096 && reg(first + last * 8 + 4) == 1 && reg(first + pages * 8) == 0x55);
 			CHECK(reg(0x100000) == (as == kTiled ? 1u : 0u) && reg(0x100004) == (as == kTiled ? 0x021ff02fu : 0u));
 			CHECK(intelPower(&h, false));
@@ -2176,7 +2193,7 @@ static void testBroadwellPanel()
 		for (int monitorFirst : {0, 1}) {
 			CHECK(intelPower(&b, false) && intelPower(&h, false));
 			reg(0x100000) = 0; reg(first + 7 * 8) = 0; reg(first + I(&b)->fbGGTT / 4096 * 8) = 0;
-			CHECK(intelWake(monitorFirst ? &b : &h) && intelWake(monitorFirst ? &h : &b));
+			CHECK(intelWake(monitorFirst ? &b : &h, true) && intelWake(monitorFirst ? &h : &b, true));
 			CHECK(same() && I(&h)->d.on && I(&b)->d.on == (bool)with && reg(first + I(&b)->fbGGTT / 4096 * 8) & 1);
 		}
 		// one that comes, or is pulled and comes back
@@ -2249,6 +2266,19 @@ static void paints()
 	paintStepNS = 130000000;                                  // 64 KB in 0.13 s
 	const uint64_t done = paintBlack((volatile uint8_t *)m, room, paintNow);
 	CHECK(done == 16 * kPaintStep && paintClock - t0 < 2 * kClearNS && !m[0] && !m[done / 8 - 1] && m[done / 8]);
+	// a quick chip, and a processor that something else holds up for 0.2 s at three steps of four: the whole picture all the same,
+	// but not when every step is that late, and never longer than kHeldNS
+	auto held = [&](uint64_t quick, uint64_t slow) {
+		for (uint64_t i = 0; i < 1 << 18; i++) m[i] = ~0ull;
+		const uint64_t from = paintClock;
+		int step = 0;
+		const uint64_t got = paintBlack((volatile uint8_t *)m, room, [&] { return paintClock += ++step & 3 ? slow : quick; });
+		CHECK(paintClock - from < kHeldNS + 2 * slow && !m[got / 8 - 1] && (got == room || m[got / 8]));
+		return got;
+	};
+	CHECK(held(20000, 200000000) == room);
+	CHECK(held(200000000, 200000000) < room / 2);
+	CHECK(held(20000, 1000000000) < room / 2);
 	paintStepNS = 10000;
 	CHECK(paintBlack((volatile uint8_t *)m, room - 100, paintNow) == room - 100 && !m[(room - 104) / 8 - 1] && m[(1 << 18) - 1]);
 }

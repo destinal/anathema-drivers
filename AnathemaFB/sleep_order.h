@@ -8,14 +8,15 @@
 #pragma once
 #include <stdint.h>
 
-enum class PowerStep { none, off, on };
-enum { CAP_CPU = 1, CAP_WILL = 1, CAP_DID = 2 };      // kIOPMSystemCapabilityCPU, ...WillChange, ...DidChange
+enum class PowerStep { none, off, dark, on };         // dark: the machine is awake, the display is to stay asleep
+enum { CAP_CPU = 1, CAP_GRAPHICS = 2, CAP_WILL = 1, CAP_DID = 2 };      // kIOPMSystemCapabilityCPU, ...Graphics, ...WillChange, ...DidChange
 
 // kIOMessageSystemCapabilityChange
 inline PowerStep powerStep(uint32_t flags, uint32_t from, uint32_t to)
 {
 	const bool was = from & CAP_CPU, is = to & CAP_CPU;
 	if ((flags & CAP_WILL) && was && !is) return PowerStep::off;
-	if ((flags & CAP_DID) && !was && is) return PowerStep::on;
+	if ((flags & CAP_DID) && is && to & CAP_GRAPHICS && !(was && from & CAP_GRAPHICS)) return PowerStep::on;
+	if ((flags & CAP_DID) && !was && is) return PowerStep::dark;
 	return PowerStep::none;
 }

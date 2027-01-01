@@ -285,6 +285,12 @@ bool adLamp(ADisp *d, bool on)
 	return lamp(d) == want;
 }
 
+bool adShows(ADisp *d)
+{
+	if (!d->taken || gone(d) || !(sr(d, kOtgCntl) & 1) || sr(d, kHubpCntl) & kHubpBlank) return false;
+	return d->fwLamp == kGone || (lamp(d) & (kLampOn | kLampOurs)) != kLampOurs;
+}
+
 bool adLampLeft(ADisp *d)
 {
 	const uint32_t off = (d->fwLamp & ~kLampOn) | kLampOurs;

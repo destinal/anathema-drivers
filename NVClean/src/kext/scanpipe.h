@@ -23,6 +23,7 @@ bool scan_home(ScanPipe *p);
 // Another size of the lit surface. scan_rest: the first surface is on the screen and no frame is copied until scan_resume; false: the card does
 // not do it. The newest frame waits meanwhile. scan_resize: between the two.
 bool scan_rest(ScanPipe *p);
+bool scan_forget(ScanPipe *p);                      // scan_rest, and the frame that waits is not shown any more: nothing from before is left but what the first surface holds
 void scan_resize(ScanPipe *p, uint32_t width, uint32_t height, uint32_t pitch);
 void scan_resume(ScanPipe *p);
 bool scan_begun(ScanPipe *p);                       // a picture that is not just black has been shown: the login screen

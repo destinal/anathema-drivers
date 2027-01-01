@@ -345,6 +345,7 @@ static struct head_state {
     int second_far;                                 /* the second surface is not in the mapping: only the card draws into it */
     NvU64 cap_first;                                /* surf_cap of the first start, and so of every start after a sleep; 0: none yet */
     NvU32 surf_w, surf_h, surf_pitch, surf_align;
+    int blank;                                      /* dark only because all are meant to be: nvc_display_dark lights it again */
     int shown2;                                     /* the second surface was the last one asked for */
     struct NvKmsKapiRequestedModeSetConfig *flip_req;
     NvU32 flip_head;
@@ -393,6 +394,7 @@ static mk_mutex *plug_lock;
 static mk_mutex *wait_lock;                         /* nvc_display_wait's own, so that it sleeps whoever holds the other */
 static volatile NvU64 plug_since;                   /* since when plug_lock is held (ns), 0: it is free */
 static volatile int plug_lost;                      /* the PC slept with an NVKMS call under way: the display is left alone until the next start */
+static volatile int plug_blank;                     /* the screens are meant to be dark (nvc_display_dark): nobody lights one */
 static volatile int plug_asleep;                    /* the PC sleeps with NVKMS suspended: nobody calls it, and nobody waits for that either */
 static volatile NvU32 plug_events;                  /* NVKMS says that something was plugged in or pulled */
 static volatile NvU32 plug_which;                   /* the displays it named, but for what our own mode set stirred up */
@@ -1540,6 +1542,8 @@ done:
 int nvc_display_start(nvc_display *out)
 {
     int rc;
+    plug_blank = 0;                                 /* a start lights */
+    for (rc = 0; rc < NVC_HEADS; rc++) heads[rc].blank = 0;
     if (nvc_mock()) return nvc_mock_display_start(out);
     if (!plug_lock) plug_lock = mk_mutex_alloc();
     if (!wait_lock) wait_lock = mk_mutex_alloc();
@@ -1681,7 +1685,7 @@ void nvc_display_leave(void)
     mk_wakeup((void *)&plug_events, 1);
 }
 
-int nvc_head_seen(int head) { struct head_state *hs = heads + head; return !hs->dark && !hs->plug.gone && !hs->plug.late; }
+int nvc_head_seen(int head) { struct head_state *hs = heads + head; return (!hs->dark || hs->blank) && !hs->plug.gone && !hs->plug.late; }
 uint32_t nvc_head_serial(int head) { struct head_state *hs = heads + head; return hs->display_serial; }
 
 /* No monitor on this screen's head any more. Until another one is lit nobody reports its flips. */
@@ -1753,6 +1757,7 @@ int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz)
     if (!plug_lock || (hs->mock_va && heads_n < 2 && !mock_swap()) || !(dyn = mk_alloc(sizeof(*dyn)))) return 0;
     mk_memset(out, 0, sizeof(*out));
     if (!plug_take()) { mk_free(dyn, sizeof(*dyn)); return 0; }
+    if (plug_blank) goto out;                                   /* the reports wait until the screens are meant to be lit */
     if (nvc_mock()) { rc = !plug_over && head < heads_n && (heads_n > 1 || mock_swap()) ? mock_look(hs, out, any_size, keep_mhz) : 0; goto out; }
     hs->next_ok = 0;
     if (plug_over || !kdev || (!hs->ksurf && hs == heads) || hs >= heads + heads_n || nvc_card_given_up() || !kapi.getDisplays(kdev, &n, displays)) goto out;
@@ -1823,6 +1828,7 @@ int nvc_head_light(int head, nvc_display *out)
     int rc = -1, resize = 0;
 
     if (!req || !reply || !plug_take()) goto freed;
+    if (plug_blank) { plug_give(); goto freed; }
     if (nvc_mock()) { rc = plug_over ? -1 : mock_light(hs, out); plug_give(); goto freed; }
     if (plug_over || !kdev || !hs->ksurf || !hs->next_ok) { plug_give(); goto freed; }
     hs->next_ok = 0;

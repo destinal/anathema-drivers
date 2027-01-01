@@ -15,6 +15,20 @@ struct SleepFacts {
 };
 static inline bool sleepAllowed(const SleepFacts &f) { return f.asked && (f.keeps || !f.drawsOnCard) && !f.tests; }
 
+// What macOS's power value asks of one framebuffer: 0 the system sleeps, 2 the display is on, 1 everything between. 1 after a sleep is a wake in the
+// background (powerd's dark wake), in which no screen may be lit; 2 follows when somebody is there.
+// resting: this framebuffer was told to sleep; dark: the card is in such a wake.
+struct PowerWord { bool sleeps, wakes, dark, lights; };
+static inline PowerWord powerWord(uintptr_t value, bool resting, bool dark)
+{
+    PowerWord w = { !value && !resting, value && resting, false, false };
+    w.dark = w.wakes && value == 1;
+    w.lights = value > 1 && (w.wakes || dark);
+    return w;
+}
+// Without RM's memory nobody waits for the card: it stays stopped through a background wake and is started once, for the display.
+static inline bool startsCard(const PowerWord &w, bool keeps) { return w.lights || (w.dark && keeps); }
+
 enum CardState { kCardAwake, kCardResting, kCardAway, kCardLost };
 enum { kWakeTries = 2, kWakeAnswerMs = 2000, kWakeKeptMs = 5000 };
 

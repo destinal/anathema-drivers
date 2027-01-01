@@ -2,6 +2,7 @@
 /* Host only. Replay XTX-04 through the current andrm and gate checks.
  * No kernel, IOKit, render node or real firmware. The fixture copies bytes
  * on the CPU and intentionally damages them in some scenarios. */
+#undef NDEBUG
 #include <assert.h>
 #include <errno.h>
 #include <stdlib.h>
@@ -275,6 +276,7 @@ static const char *expected(enum scenario which)
     case RESET_AFTER_LIST: case QUERY_ERROR_AFTER_LIST: case HANG_AFTER_LIST:
         return "context check failed before submission";
     case NO_LIST: return "residency list failed";
+    case PREFILLED_NO_OP: case PREFILLED_SHORT: return "pre-submit content mismatch";
     case NO_FENCE: case MAX_FENCE: return "submission failed or missing fence";
     case TIMEOUT: case TIMEOUT_COPIED: return "fence wait failed or timed out";
     case RESET: return "reset or fault reported";
@@ -354,8 +356,11 @@ int main(void)
         const char *want = expected(test);
         assert(want ? err && !strcmp(err, want) : !err);
         assert(mapped == released);
-        if (test == RESET_AFTER_LIST || test == QUERY_ERROR_AFTER_LIST || test == HANG_AFTER_LIST)
+        if (test == RESET_AFTER_LIST || test == QUERY_ERROR_AFTER_LIST || test == HANG_AFTER_LIST ||
+            test == PREFILLED_NO_OP || test == PREFILLED_SHORT)
             assert(lists == 1 && queries == 2 && released == NOBJ && !submitted && !waits);
+        if (test == PREFILLED_NO_OP || test == PREFILLED_SHORT)
+            check_prefill(0x12597631u + test);
         if (test == FAIL_DEVICE || test == IGPU || test == WRONG_BOARD)
             assert(requests == 1 && !created);
         else if (test == FAIL_GFX)

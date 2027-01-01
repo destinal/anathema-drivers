@@ -9,7 +9,7 @@ static const struct xtx_owner target={44,88,2,0x1002,0x744c};
 static const struct xtx_profile profile={2,4,6,8};
 static struct mock {
     struct xtx_owner owner;
-    unsigned reads, snapshots, status, lose_at;
+    unsigned reads, snapshots, status, lose_at, stalls, polls, change_at;
     uint32_t ready[2], mb[2];
     int no_window, reset, corrupt;
     uint8_t table[RP_DISCOVERY_TMR_SIZE];
@@ -53,12 +53,24 @@ static void fixture(void) {
 static int snap(void *ctx, struct xtx_owner *out) {
     struct mock *s=ctx;
     *out=s->owner;
-    if (s->reset==3 && s->snapshots==1) ++out->nub;
+    if (s->reset==3 && s->snapshots==3) ++out->nub;
     return ++s->snapshots==s->lose_at;
 }
 static uint32_t rd(void *ctx,uint32_t reg) {
     assert(ctx==&m && m.reads<=1 && m.status/2==m.reads);
-    assert(m.snapshots==m.reads+1);
+    assert(m.snapshots==m.polls+m.status+m.reads+1);
+    if (m.polls<m.stalls) {
+        assert(!m.reads && !m.status && reg==RP_mmMP0_SMN_C2PMSG_33);
+        return 0;
+    }
+    // The reader still samples the size after its last unsuccessful
+    // poll. No aperture or post-copy checks may follow that read.
+    if (m.polls==1000) {
+        assert(reg==RP_mmRCC_CONFIG_MEMSIZE && !m.status && !m.reads);
+        ++m.status;
+        return m.mb[0];
+    }
+    if (m.change_at==m.status+1) ++m.owner.nub;
     if (!(m.status++ & 1)) {
         assert(reg==RP_mmMP0_SMN_C2PMSG_33);
         return m.ready[m.reads];
@@ -69,7 +81,7 @@ static uint32_t rd(void *ctx,uint32_t reg) {
 }
 static int aper(void *ctx,uint64_t pos,uint8_t *buf,size_t len) {
     struct mock *s=ctx;
-    assert(s==&m && !s->reads && s->status==2 && s->snapshots==1);
+    assert(s==&m && !s->reads && s->status==2 && s->snapshots==s->polls+3);
     assert(pos==((uint64_t)s->mb[0]<<20)-RP_DISCOVERY_TMR_OFFSET && len==sizeof s->table);
     if (s->mb[0]<24512 || s->mb[0]>24576 || s->mb[0]%16) return -1;
     s->reads++;
@@ -82,8 +94,11 @@ static int aper(void *ctx,uint64_t pos,uint8_t *buf,size_t len) {
 static void wr(void *ctx,uint32_t reg,uint32_t val) {
     (void)ctx; (void)reg; (void)val; assert(0);
 }
-static void no_sleep(void *ctx,unsigned ms) { (void)ctx; (void)ms; assert(0); }
-static struct xtx_provider prov={{&m,rd,NULL,aper,no_sleep,0},snap};
+static void mock_wait(void *ctx,unsigned ms) {
+    assert(ctx==&m && ms==1 && m.polls<m.stalls);
+    ++m.polls;
+}
+static struct xtx_provider prov={{&m,rd,NULL,aper,mock_wait,0},snap};
 static uint8_t buf[RP_DISCOVERY_TMR_SIZE];
 static struct rp_result scratch;
 static int check(void) {
@@ -91,18 +106,39 @@ static int check(void) {
 }
 int main(void) {
     fixture();
-    assert(check() && m.reads==1 && m.snapshots==3 && m.status==4);
+    assert(check() && m.reads==1 && m.snapshots==6 && m.status==4);
     const struct rp_result valid=scratch;
     // Even with a prior successful record in scratch, reading must succeed again.
     fixture(); m.no_window=1; assert(!check());
     fixture(); m.corrupt=1; assert(!check());
-    fixture(); m.reset=1; assert(!check() && m.snapshots==2 && m.status==2);
-    fixture(); m.reset=2; assert(!check() && m.snapshots==3 && m.status==4);
-    fixture(); m.reset=3; assert(!check() && m.snapshots==2 && m.status==2);
-    for (unsigned fail=1; fail<=3; ++fail) {
+    fixture(); m.reset=1; assert(!check() && m.snapshots==4 && m.status==2);
+    fixture(); m.reset=2; assert(!check() && m.snapshots==6 && m.status==4);
+    fixture(); m.reset=3; assert(!check() && m.snapshots==4 && m.status==2);
+    // Ready, size, copy, both rereads and final publication. The
+    // underlying reader asks for size even after a failed ready read.
+    const unsigned status_before[]={0,1,2,2,3,4};
+    for (unsigned fail=1; fail<=6; ++fail) {
         fixture(); m.lose_at=fail;
-        assert(!check() && m.snapshots==fail && m.status==2*(fail-1));
+        assert(!check() && m.snapshots==fail && m.status==status_before[fail-1]);
+        assert(m.reads==(fail>3));
     }
+    for (unsigned word=1; word<=4; ++word) {
+        fixture(); m.change_at=word;
+        assert(!check() && m.status==word && m.reads==(word>2));
+        assert(m.snapshots==word+m.reads+1);
+    }
+    fixture(); m.stalls=3;
+    assert(check() && m.polls==3 && m.snapshots==9 && m.status==4 && m.reads==1);
+    for (unsigned fail=2; fail<=4; ++fail) {
+        fixture(); m.stalls=3; m.lose_at=fail;
+        assert(!check() && m.polls==fail-1 && m.snapshots==fail && !m.status && !m.reads);
+    }
+    fixture(); m.stalls=999;
+    assert(check() && m.polls==999 && m.snapshots==1005 && m.status==4 && m.reads==1);
+    fixture(); m.stalls=1000;
+    assert(!check() && m.polls==1000 && m.snapshots==1001 && m.status==1 && !m.reads);
+    fixture(); m.stalls=1000; m.lose_at=1001;
+    assert(!check() && m.polls==1000 && m.snapshots==1001 && !m.status && !m.reads);
     fixture(); m.ready[0]=UINT32_MAX; assert(!check() && !m.reads);
     fixture(); m.mb[0]=0; assert(!check() && !m.reads);
     fixture(); m.mb[0]=UINT32_MAX; assert(!check() && !m.reads);
@@ -115,9 +151,9 @@ int main(void) {
     const uint32_t changed[]={0,UINT32_MAX,0x80000001u};
     for (unsigned i=0; i<3; ++i) {
         fixture(); m.ready[1]=changed[i];
-        assert(!check() && m.reads==1 && m.status==3 && m.snapshots==2);
+        assert(!check() && m.reads==1 && m.status==3 && m.snapshots==4);
         fixture(); m.mb[1]=i==2 ? 24576 : changed[i];
-        assert(!check() && m.reads==1 && m.status==4 && m.snapshots==2);
+        assert(!check() && m.reads==1 && m.status==4 && m.snapshots==5);
     }
     fixture(); exclusions(0,0,0);
 #ifdef RADEON_P0_XTX_ONLY

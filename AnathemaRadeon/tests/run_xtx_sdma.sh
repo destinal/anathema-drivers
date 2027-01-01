@@ -63,8 +63,8 @@ first=$(grep -Em1 '^(AnathemaRadeon PCI |Unexpected PCI identity)' "$tmp/diagnos
 [[ $(grep -Fxc 'AnathemaRadeon PCI 2a:1b.0 1002:744c rev c8 subsystem 1eae:7901' "$tmp/diagnostics") == 1 ]]
 grep -Fxq 'AnathemaRadeon PCI 03:00.0 1002:744c rev c8 subsystem 1eae:7901' "$tmp/diagnostics"
 
-# 33 cases, minus two wrong devices and three failed queries. Zero data is a successful reply.
-[[ $(grep -c '^Mock XTX GC ' "$tmp/diagnostics") == 28 ]]
+# 35 cases, minus two wrong devices and three failed queries. Zero data is a successful reply.
+[[ $(grep -c '^Mock XTX GC ' "$tmp/diagnostics") == 30 ]]
 grep -Fxq 'Mock XTX GC 0.0 discovery 0x000000, SDMA 0.0 discovery 0x000000, SDMA ring mask 0x00000000, SDMA IB start/size alignment 0/0 bytes' "$tmp/diagnostics"
 report='Mock XTX GC 11.0 discovery 0x0b0000, SDMA 6.0 discovery 0x060000, SDMA ring mask'
 grep -Fxq "$report 0x00000000, SDMA IB start/size alignment 256/4 bytes" "$tmp/diagnostics"

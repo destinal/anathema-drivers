@@ -12,20 +12,17 @@ struct XtxDbFields {
 // for this observation and revalidate the live VGA provider at each step.
 struct XtxDbOwner {
 	PE_Video initial{};
+	XtxDesktop observed{};
 	bool current(const XtxRanges &ranges) const {
-		PE_Video v{};
-		if (PE_current_console(&v) || !v.v_rowBytes || !v.v_height ||
-		    v.v_baseAddr != initial.v_baseAddr || v.v_rowBytes != initial.v_rowBytes ||
-		    v.v_width != initial.v_width || v.v_height != initial.v_height ||
-		    v.v_depth != initial.v_depth || v.v_offset != initial.v_offset ||
-		    v.v_length != initial.v_length) return false;
+		XtxDesktop desktop{};
+		PE_Video &v = desktop.video;
+		if (PE_current_console(&v) || !v.v_rowBytes || !v.v_height || !xtxSameVideo(v, initial)) return false;
 		uint64_t picture, bytes, end;
 		if (__builtin_mul_overflow(v.v_rowBytes, v.v_height, &picture) ||
 		    __builtin_add_overflow(v.v_offset, v.v_length > picture ? v.v_length : picture, &bytes))
 			return false;
-		XtxDesktop desktop{};
 		uint64_t phys = uint64_t(v.v_baseAddr) & ~uint64_t(3);
-		return !xtxBootOwner(phys, bytes, desktop, true) &&
+		return !xtxBootOwner(phys, bytes, desktop, true) && observed.same(desktop) &&
 		       !xtx_guard_within(ranges.aperture, 32ULL << 30, desktop.base, desktop.bytes, &end);
 	}
 };

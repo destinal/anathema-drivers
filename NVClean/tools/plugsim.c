@@ -232,7 +232,7 @@ static struct NvKmsKapiSurface *f_surf(struct NvKmsKapiDevice *d, struct NvKmsKa
 }
 static void f_surffree(struct NvKmsKapiDevice *d, struct NvKmsKapiSurface *s) { (void)d; if (((struct made *)s)->magic == 0x107) luts--; else live--; ((struct made *)s)->magic = 0; }       /* not freed: a later use is seen */
 
-static NvBool f_crc(struct NvKmsKapiDevice *d, NvU32 h, struct NvKmsKapiCrcs *c) { (void)d; if (!on_heads) { printf("plugsim: a checksum of a head that is off\n"); bad++; } c->outputCrc32.value = 7 + h; c->outputCrc32.supported = 1; return 1; }
+static NvBool f_crc(struct NvKmsKapiDevice *d, NvU32 h, struct NvKmsKapiCrcs *c) { (void)d; if (!(on_heads >> h & 1)) return 0; /* as QueryDpyCRC32 */ c->outputCrc32.value = 7 + h; c->outputCrc32.supported = 1; return 1; }
 
 NvBool nvKmsKapiGetFunctionsTableInternal(struct NvKmsKapiFunctionsTable *t)
 {

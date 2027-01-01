@@ -1190,6 +1190,15 @@ bool intelInterrupts(FBHW *h) { return intelSetsModes(h) || intelSwitches(h); }
 bool intelPanel(FBHW *h) { return intelSwitches(h) && h->bdw; }
 bool intelDark(FBHW *h) { return intelSwitches(h) && !I(h)->d.on && !I(h)->d.dead && I(h)->d.g9.onFails < 6; }
 
+// what of ours the chip's page table lost in a system sleep
+static void memoryBack(FBHW *h)
+{
+	Intel *in = I(h);
+	flipBindAgain(h);
+	if (in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);
+	if (h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, curGuard(h));
+}
+
 // the output off (monitor sleeps) and on again. false: it came back at the firmware's mode, not at the current one
 bool intelPower(FBHW *h, bool on)
 {
@@ -1209,9 +1218,7 @@ bool intelPower(FBHW *h, bool on)
 	in->asleep = !on;
 	in->late = 0;
 	if (on && (!in->awayAt || ++in->relit <= 3)) in->litAt = nowNS();     // a WindowServer that starts over and over would put off the answer for ever
-	if (on) flipBindAgain(h);
-	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);   // gone after a system sleep
-	if (on && h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, curGuard(h));
+	if (on) memoryBack(h);
 	if (in->none) return true;
 	// macOS was told that this monitor is gone and nothing is in a socket: nobody to train a link with. intelLookEnd lights the next one
 	if (on && in->gone && !in->d.on && !socketsFor(&in->d)) return true;
@@ -1262,7 +1269,15 @@ static void othersMemory(FBHW *h)
 	}
 }
 
-bool intelWake(FBHW *h)
+bool intelShows(FBHW *h)
+{
+	Intel *in = I(h);
+	if (!in) return false;
+	ChipLock c(h);
+	return idShows(&in->d);
+}
+
+bool intelWake(FBHW *h, bool lit)
 {
 	Intel *in = I(h);
 	ChipLock c(h);
@@ -1272,7 +1287,11 @@ bool intelWake(FBHW *h)
 	if (in && in->setsModes && !idResume(&in->d)) FB_LOG("intel: the display engine doesn't start after the sleep");
 	if (in && intelPanel(h)) panelPages(h);
 	if (in) othersMemory(h);
-	return intelPower(h, true);
+	if (lit || !in) return intelPower(h, true);
+	// macOS and the programs run on in a dark wake and draw: the memory has to be there. The output is for the display's own wake
+	if (!in->setsModes) return h->staysLit || idRest(&in->d);
+	memoryBack(h);
+	return intelPower(h, false);
 }
 
 void intelIrqEnable(FBHW *h, bool on)

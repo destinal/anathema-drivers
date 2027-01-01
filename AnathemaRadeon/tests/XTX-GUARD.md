@@ -37,10 +37,13 @@ A match says nothing about training overlap, allocation or access to VRAM.
   Idle pipes with stale addresses require no XTX framebuffer reservation
   in that example. They give no information about copy engine readiness.
 * **Identity.** A provider change or reset invalidates the mock sample.
-  The CPU test checks the owner before and after the aperture copy and
-  again after comparing the firmware-ready and memory-size words. A
-  changed owner at the copy boundary stops both status rereads. A change
-  to either word ends the check even if both sizes are plausible or the
+  The CPU test checks the same owner before each status read, including
+  each new firmware poll, before copying the discovery window, and once
+  more before reporting success. A failure ends access to that provider
+  for this attempt. This cannot detect a swap and reversal entirely
+  between observations. The last allowed poll can succeed, but a
+  timeout never reaches the aperture. A change to either status word
+  ends the check even if both sizes are plausible or the
   ready bit stays set. The profile requires both SDMA engines. Only the
   XTX result layout can distinguish an empty harvest table from a missing
   one. A generic profile match cannot establish block availability.

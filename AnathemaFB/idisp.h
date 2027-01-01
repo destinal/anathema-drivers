@@ -223,6 +223,8 @@ bool idRestoreFirmware(IDisp *d);
 bool idRunning(IDisp *d, uint32_t *milliHz);   // the frame counter moves; measures the refresh rate
 bool idSetPower(IDisp *d, bool on);         // false: came back with the firmware's mode and surface
 bool idPanelArm(IDisp *d);                 // Broadwell's own panel: the same question
+bool idRest(IDisp *d);                     // out of a system sleep with the display to stay asleep. false: it may be lit
+bool idShows(IDisp *d);                    // as idLit, whatever was believed of the output. Only reads
 bool idGen9Arm(IDisp *d);                  // Gen9: may idSetPower() switch this output? Only reads. false: says why
 // Gen9, the firmware's picture for a start of our own: idFwKeep(), idColdStart(), and idFwBack() if nothing comes of that
 bool idFwKeep(IDisp *d, IDisp *was);       // is that picture one we could bring back, and does its monitor say what it is? Changes

@@ -57,6 +57,44 @@ static inline int xtx_blocks_match(const struct rp_result *r, const struct xtx_p
     return 1;
 }
 
+// rp_read_discovery can poll, read the size and enter the aperture
+// before it returns. Sample the same provider at each read, including
+// inside that call. Once the owner is lost, do not re-enter the provider
+// even if the reader requests another word on the error path.
+struct xtx_identity_source {
+    struct xtx_provider provider;
+    struct xtx_owner target;
+    int lost;
+};
+
+static inline int xtx_identity_current(struct xtx_identity_source *s)
+{
+    if (s->lost) return 0;
+    struct xtx_owner observed={0};
+    if (!s->provider.snapshot(s->provider.io.ctx,&observed) &&
+        xtx_same_owner(observed,s->target)) return 1;
+    s->lost=1;
+    return 0;
+}
+
+static inline uint32_t xtx_identity_read(void *ctx,uint32_t reg)
+{
+    struct xtx_identity_source *s=(struct xtx_identity_source *)ctx;
+    return xtx_identity_current(s) ? s->provider.io.rd(s->provider.io.ctx,reg) : UINT32_MAX;
+}
+
+static inline int xtx_identity_copy(void *ctx,uint64_t pos,uint8_t *dst,size_t n)
+{
+    struct xtx_identity_source *s=(struct xtx_identity_source *)ctx;
+    return xtx_identity_current(s) ? s->provider.io.aper(s->provider.io.ctx,pos,dst,n) : -1;
+}
+
+static inline void xtx_identity_wait(void *ctx,unsigned ms)
+{
+    struct xtx_identity_source *s=(struct xtx_identity_source *)ctx;
+    if (!s->lost) s->provider.io.sleep_ms(s->provider.io.ctx,ms);
+}
+
 // Scratch is temporary, caller-owned, disjoint and untrusted on every return.
 // Require a successful read in this call. No interface accepts saved records.
 // The owner must hold its provider reference and serialize reset/detach
@@ -67,21 +105,20 @@ static inline int xtx_identity_matches(const struct xtx_provider *provider,
 {
     if (!provider || !profile || !provider->snapshot || !scratch || !bytes ||
         capacity < RP_DISCOVERY_TMR_SIZE) return 0;
-    const struct rp_mmio io=provider->io;
-    if (!io.ctx || !io.rd || !io.aper || !io.sleep_ms || io.wr || io.allow_index)
+    const struct rp_mmio *raw=&provider->io;
+    if (!raw->ctx || !raw->rd || !raw->aper || !raw->sleep_ms || raw->wr || raw->allow_index)
         return 0;
-    struct xtx_owner before={0}, copied={0}, after={0};
-    if (provider->snapshot(io.ctx,&before) || !xtx_same_owner(before,target)) return 0;
+    struct xtx_identity_source source={*provider,target,0};
+    const struct rp_mmio io={&source,xtx_identity_read,NULL,xtx_identity_copy,xtx_identity_wait,0};
     uint32_t mb=0, msg=0;
     if (rp_read_discovery(&io,bytes,RP_DISCOVERY_TMR_SIZE,&mb,&msg,NULL,0)
             != RP_SRC_APERTURE) return 0;
     // A changed owner after the copy disallows even the two status
     // rereads. Equal owner samples alone cannot establish a stable window.
-    if (provider->snapshot(io.ctx,&copied) || !xtx_same_owner(copied,target) ||
-        io.rd(io.ctx,RP_mmMP0_SMN_C2PMSG_33) != msg ||
+    if (io.rd(io.ctx,RP_mmMP0_SMN_C2PMSG_33) != msg ||
         io.rd(io.ctx,RP_mmRCC_CONFIG_MEMSIZE) != mb ||
         rp_parse_discovery(bytes,RP_DISCOVERY_TMR_SIZE,scratch,NULL,0) ||
         !xtx_blocks_match(scratch,profile)) return 0;
-    return !provider->snapshot(io.ctx,&after) && xtx_same_owner(after,target);
+    return xtx_identity_current(&source);
 }
 #endif

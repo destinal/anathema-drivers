@@ -36,12 +36,16 @@ submission-copy function, gate rules and andrm library with test doubles.
 
 - Check 52 encoder plans and 160 refusals across SDMA 5.2 and 6.0.
 - Exercise 10 valid and 14 rejected submission copies. Count all 23 frees.
-- Exercise 35 mock transports, including rejected VM alignments of 0,
+- Exercise 37 mock transports, including rejected VM alignments of 0,
   3,072 and 8,192 bytes, failed queries, all-zero IP replies,
   an aliased mapping, a missing command-buffer mapping, invalid fence
   values, a reset, an unmap failure and corrupted bytes. A timeout must
   fail both with an untouched destination and with all 56 KiB visible.
-- Replay 33 cases through andrm with simulated IOKit calls. The two direct
+- During the last context query, prefill the destination with the source
+  payload or just its last byte. A no-op or a short copy could then
+  pass readback. Neither case may submit. Separately change each end
+  of every data page, including the guards, before submission.
+- Replay 35 cases through andrm with simulated IOKit calls. The two direct
   pointer failures stay in the transport test. The replay separately
   checks 11 service or identity refusals and fails each of the three
   mappings before any submission. Both timeout cases require a busy
@@ -131,8 +135,11 @@ both 4 KiB guards on each object outside the requested mappings. The
 command buffer stays mapped from byte zero for all 64 KiB. Only the
 first 32 bytes are submitted. The client clears the remaining 65,504
 bytes and checks the full command object immediately before submission
-and after a successful wait and context check. A write that leaves the
-same bytes cannot be detected by comparing their values.
+and after a successful wait and context check. After the final context
+query before submission, the client also checks that the source still
+matches its seed and that every destination byte still has the inverse
+value. This catches stale data at that checkpoint. It cannot rule out
+a later change or a write that leaves the same bytes.
 
 The client sets a two-second fence deadline. Driver calls can
 still stall beyond that deadline. Success requires a healthy context,

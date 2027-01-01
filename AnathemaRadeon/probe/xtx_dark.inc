@@ -9,15 +9,18 @@ constexpr UInt32 xtxGuardWords = xtxHub + XTX_FB_TOP + 1;
 // Check addresses without probing BAR sizes or enabling memory decoding.
 // The observed board has a 64-bit BAR0 and a 32-bit register BAR5.
 constexpr UInt32 xtxVgaId = 0x11111234; // QEMU standard VGA, 32-bit BAR0
-bool xtxPciRange(IOService *provider, UInt32 identity, unsigned offset, uint64_t expected)
+bool xtxPciRange(IOService *provider, UInt32 identity, unsigned offset, uint64_t expected,
+                 UInt32 expectedCommand = ~0u, UInt32 *observed = nullptr)
 {
 	auto pci = OSDynamicCast(IOPCIDevice, provider);
 	if (!pci || !expected || pci->configRead32(0) != identity) return false;
 	if (identity == 0x744c1002 &&
 	    (pci->configRead32(8) != 0x030000c8 || pci->configRead32(0x2c) != 0x79011eae)) return false;
 	UInt32 command = pci->configRead32(4);
-	if (command == ~0u || !(command & 2)) return false;
+	if (command == ~0u || !(command & 2) ||
+	    (identity == 0x744c1002 && (command & 0xffff) != expectedCommand)) return false;
 	UInt32 low = pci->configRead32(offset);
+	if (observed) *observed = command & 0xffff;
 	if (identity == xtxVgaId) {
 		return offset == 0x10 && low == (expected | 8u) && !(expected & 15u) &&
 		       pci->configRead32(offset) == low && pci->configRead32(0) == identity &&
@@ -30,13 +33,43 @@ bool xtxPciRange(IOService *provider, UInt32 identity, unsigned offset, uint64_t
 	       (offset != 0x10 || pci->configRead32(offset+4) == high) && pci->configRead32(0) == identity;
 }
 
+const char *xtxBars(IOService *pci, IODeviceMemory *&m0, IODeviceMemory *&m5)
+{
+	const UInt32 count = pci->getDeviceMemoryCount();
+	for (UInt32 i = 0; i < count; ++i) {
+		auto m = pci->getDeviceMemoryWithIndex(i);
+		if (!m) continue;
+		switch (m->getTag() & 0xff) {
+		case 0x10: if (m0) return "duplicate-bar0"; m0 = m; break;
+		case 0x24: if (m5) return "duplicate-bar5"; m5 = m; break;
+		}
+	}
+	return pci->getDeviceMemoryCount() == count ? nullptr : "board-changed";
+}
+
 struct XtxRanges {
 	IOService *pci;
 	uint64_t aperture, registers;
 	bool vga;
+	IODeviceMemory *bar0, *bar5;
+	uint64_t size0, size5;
+	UInt32 command, location;
+
+	// A descriptor can be replaced while mapping, even at the same
+	// address. Match both descriptors and bracket the PCI range checks
+	// with the original command word. The upper half is PCI status.
 	bool current() const {
-		return xtxBoard(pci) && xtxPciRange(pci, 0x744c1002, 0x10, aperture) &&
-		       xtxPciRange(pci, 0x744c1002, 0x24, registers);
+		auto dev = OSDynamicCast(IOPCIDevice, pci);
+		UInt32 where;
+		if (!dev || !xtxBoard(pci, &where) || where != location ||
+		    (dev->configRead32(4) & 0xffff) != command) return false;
+		IODeviceMemory *m0 = nullptr, *m5 = nullptr;
+		return !xtxBars(pci, m0, m5) && m0 && m5 && m0 == bar0 && m5 == bar5 &&
+		       m0->getPhysicalAddress() == aperture && m0->getLength() == size0 &&
+		       m5->getPhysicalAddress() == registers && m5->getLength() == size5 &&
+		       xtxPciRange(pci, 0x744c1002, 0x10, aperture, command) &&
+		       xtxPciRange(pci, 0x744c1002, 0x24, registers, command) &&
+		       (dev->configRead32(4) & 0xffff) == command;
 	}
 };
 
@@ -49,8 +82,22 @@ int xtxRegister(void *ctx, uint32_t word, uint32_t *out)
 
 // Check containment, not just non-overlap with the discrete card.
 // This is evidence for the boot framebuffer, not ownership after handoff.
+bool xtxSameVideo(const PE_Video &a, const PE_Video &b)
+{
+	return a.v_baseAddr == b.v_baseAddr && a.v_length == b.v_length && a.v_offset == b.v_offset &&
+	       a.v_width == b.v_width && a.v_height == b.v_height && a.v_depth == b.v_depth &&
+	       a.v_rowBytes == b.v_rowBytes;
+}
+
 struct XtxDesktop {
-	uint64_t base, bytes, row, height, width, depth, offset;
+	uint64_t base, bytes, entry;
+	UInt32 command;
+	PE_Video video;
+
+	bool same(const XtxDesktop &other) const {
+		return entry && entry == other.entry && command == other.command &&
+		       base == other.base && bytes == other.bytes && xtxSameVideo(video, other.video);
+	}
 };
 
 const char *xtxBootOwner(uint64_t phys, uint64_t span, XtxDesktop &desktop, bool vga)
@@ -82,7 +129,8 @@ const char *xtxBootOwner(uint64_t phys, uint64_t span, XtxDesktop &desktop, bool
 			++bars;
 			desktop.base = m->getPhysicalAddress();
 			desktop.bytes = m->getLength();
-			live = xtxPciRange(gpu, id, 0x10, desktop.base);
+			desktop.entry = gpu->getRegistryEntryID();
+			live = desktop.entry && xtxPciRange(gpu, id, 0x10, desktop.base, ~0u, &desktop.command);
 			// Match the observed WideLab BAR, not arbitrary emulated video.
 			if (vga && (desktop.base != 0x80000000ULL || desktop.bytes != (16ULL << 20)))
 				live = false;
@@ -155,7 +203,7 @@ const char *xtxCheckedDisplay(const xtx_guard_regs &io, const xtx_guard_memory &
 const char *xtxSample(Regs &regs, const xtx_guard_regs &io, uint32_t mb, xtx_offscreen_sample &s,
                       XtxDesktop &desktop, bool vga, XtxRequests &requests)
 {
-	PE_Video v{};
+	PE_Video &v = desktop.video;
 	uint64_t picture, bytes;
 	if (PE_current_console(&v) || !v.v_rowBytes || !v.v_height ||
 	    __builtin_mul_overflow(v.v_rowBytes, v.v_height, &picture) ||
@@ -166,16 +214,22 @@ const char *xtxSample(Regs &regs, const xtx_guard_regs &io, uint32_t mb, xtx_off
 	if (!phys || phys >= 0xffff800000000000ULL) return "console-unknown";
 	xtx_guard_memory mem{uint64_t(mb) << 20, regs.bar0mem->getPhysicalAddress(),
 	                      regs.bar0mem->getLength(), phys, bytes};
-	desktop.row = v.v_rowBytes;
-	desktop.height = v.v_height;
-	desktop.width = v.v_width;
-	desktop.depth = v.v_depth;
-	desktop.offset = v.v_offset;
 	uint64_t end;
 	if (const char *issue = xtxBootOwner(phys, bytes, desktop, vga)) return issue;
 	if (xtx_guard_within(mem.bar0, mem.bar0_bytes, desktop.base, desktop.bytes, &end) != 0)
 		return "bars-overlap";
-	return xtxCheckedDisplay(io, mem, s, requests);
+	if (!regs.current()) return "board-changed";
+	const char *issue = xtxCheckedDisplay(io, mem, s, requests);
+	// A refusal can still publish pipe and clock details. Recheck the
+	// console and its PCI provider before publishing either observation.
+	if (issue && strcmp(issue, "blank-status-only")) return issue;
+	XtxDesktop after{};
+	bool matched = !PE_current_console(&after.video) && xtxSameVideo(v, after.video) &&
+	               !xtxBootOwner(phys, bytes, after, vga) && desktop.same(after);
+	if (regs.current() && matched) return issue;
+	s.valid = 0;
+	requests = {};
+	return regs.changed ? "board-changed" : "console-changed";
 }
 
 // Publish only a complete control set from the sample that refused blanking.
@@ -198,7 +252,8 @@ const char *xtxReportGuard(IOService *service, const char *issue, const xtx_offs
 	return issue;
 }
 
-const char *xtxDark(IOService *service, Regs &regs, const rp_result &res, uint32_t mb, uint32_t msg, const XtxRanges &ranges)
+const char *xtxDark(IOService *service, Regs &regs, const rp_result &res, uint32_t mb, uint32_t msg, const XtxRanges &ranges,
+                    XtxDesktop &first)
 {
 	// Require independently observed segment bases before the first display read.
 	unsigned dcn = 0, hub = 0;
@@ -215,20 +270,20 @@ const char *xtxDark(IOService *service, Regs &regs, const rp_result &res, uint32
 	if (!res.has_harvest_table) return "missing-harvest";
 	xtx_guard_regs io{xtxRegister, &regs, uint64_t(regs.dwords)*4, xtxDcn, xtxHub};
 	xtx_offscreen_sample a{}, b{};
-	XtxDesktop first{}, last{};
+	XtxDesktop last{};
 	XtxRequests requests{};
-	if (!ranges.current() || regs.bar0mem->getPhysicalAddress() != ranges.aperture) return "board-changed";
+	if (!regs.current()) return "board-changed";
 	if (const char *issue = xtxSample(regs, io, mb, a, first, ranges.vga, requests))
 		return xtxReportGuard(service, issue, a, requests, 1);
 	IOSleep(20);
-	if (!ranges.current() || regs.bar0mem->getPhysicalAddress() != ranges.aperture) return "board-changed";
+	if (!regs.current()) return "board-changed";
 	if (rd(&regs, RP_mmRCC_CONFIG_MEMSIZE) != mb || rd(&regs, RP_mmMP0_SMN_C2PMSG_33) != msg)
 		return "status-changed";
-	if (const char *issue = xtxSample(regs, io, mb, b, last, ranges.vga, requests))
-		return xtxReportGuard(service, issue, b, requests, 2);
+	const char *issue = xtxSample(regs, io, mb, b, last, ranges.vga, requests);
+	if (issue && strcmp(issue, "blank-status-only")) return issue;
+	if (!first.same(last)) return "changed";
+	if (issue) return xtxReportGuard(service, issue, b, requests, 2);
 	if (rd(&regs, RP_mmRCC_CONFIG_MEMSIZE) != mb || rd(&regs, RP_mmMP0_SMN_C2PMSG_33) != msg ||
-	    first.base != last.base || first.bytes != last.bytes || first.row != last.row ||
-	    first.height != last.height || first.width != last.width || first.depth != last.depth ||
-	    first.offset != last.offset || !xtx_offscreen_stable(&a, &b)) return "changed";
-	return ranges.current() ? "idle-samples-only" : "board-changed";
+	    !xtx_offscreen_stable(&a, &b)) return "changed";
+	return regs.current() ? "idle-samples-only" : "board-changed";
 }

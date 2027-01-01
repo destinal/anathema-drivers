@@ -51,6 +51,8 @@ c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/strikescheck" "$HERE/tools/strikeschec
 "$W/strikescheck"
 c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/sleepcheck" "$HERE/tools/sleepcheck.cpp"
 "$W/sleepcheck"
+c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/displaysleepcheck" "$HERE/tools/displaysleepcheck.cpp"
+"$W/displaysleepcheck"
 c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/bootpiccheck" "$HERE/tools/bootpiccheck.cpp"
 "$W/bootpiccheck"
 c++ -std=gnu++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -o "$W/keepcheck" "$HERE/tools/keepcheck.cpp"

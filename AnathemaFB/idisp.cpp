@@ -1348,6 +1348,21 @@ bool idRunning(IDisp *d, uint32_t *milliHz)
 	return false;
 }
 
+bool idRest(IDisp *d)
+{
+	return idSetPower(d, false);
+}
+
+bool idShows(IDisp *d)
+{
+	const uint32_t what[] = {CONF + T(d), FUNC_CTL + T(d), BUF_CTL + D(d)};
+	for (uint32_t r : what) {
+		const uint32_t v = rd(d, r);
+		if (v == ~0u || !(v & ON)) return false;
+	}
+	return true;
+}
+
 static bool gen9On(IDisp *d, IDState *s)
 {
 	for (uint32_t skip = 0;; ) {

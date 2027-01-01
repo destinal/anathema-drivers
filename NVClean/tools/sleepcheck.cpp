@@ -91,6 +91,41 @@ static void plugs()
     { Card c; S s; CHECK(s.down(c)); c.startFails = 9; CHECK(!s.up(c) && s.state == kCardLost); auto w = watch(s, c, quiet); CHECK(!s.monitors(w) && !c.looks && !w.lit); }
 }
 
+// What a screen may show while macOS says 0 (asleep), 1 (in the background, after a sleep) and 2, in every order, with and without RM's memory,
+// and with a card that is away for some of the wakes. The same steps as in fb.cpp's setAttribute.
+static void darkWakes()
+{
+    for (int kept = 0; kept < 2; kept++) for (int order = 0; order < 243; order++) for (int away = 0; away < 2; away++) {
+        snprintf(now, sizeof(now), "dark wakes, kept %d, order %d, away %d", kept, order, away);
+        Card c; S s; c.kept = kept;
+        bool resting = false, dark = false, off = false, blank = false;
+        int o = order, was = 2;
+        for (int n = 0; n < 6; n++, o /= 3) {
+            const int v = n == 5 ? 2 : o % 3, starts = c.starts + c.agains;
+            const PowerWord w = powerWord((uintptr_t)v, resting, dark);
+            CHECK(w.sleeps + w.wakes <= 1 && !(w.dark && w.lights) && !(w.sleeps && (w.dark || w.lights)));
+            c.there = !(away && !kept && n == 2);
+            if (w.sleeps) { dark = false; resting = off = true; s.down(c); }
+            else if (w.wakes || w.lights) {
+                blank = !w.lights;
+                if (off && startsCard(w, kept)) { off = false; s.up(c); }
+                dark = w.dark; resting = false;
+            }
+            const bool lit = s.state == kCardAwake && !blank;
+            if (!v) CHECK(!c.started);
+            if (v == 1 && (was == 0 || dark)) CHECK(dark && !lit && (kept || !c.started));              // the background: dark, however often
+            if (v == 2) { CHECK(!dark && !off && (lit || !c.there || (away && s.state == kCardAway))); }
+            if (v == was) CHECK(c.starts + c.agains == starts || !lit);
+            CHECK(c.starts + c.agains <= starts + 1);
+            if (s.state == kCardAway && c.there && !off) { CHECK(s.up(c)); }                              // comeBack
+            was = v;
+        }
+        CHECK(!c.lostSaid && s.state == kCardAwake && !blank);
+    }
+    { const PowerWord w = powerWord(0, true, false); CHECK(!w.sleeps && !w.wakes && !w.dark && !w.lights); }      // told to sleep twice
+    { const PowerWord w = powerWord(1, false, false), x = powerWord(2, false, false); CHECK(!w.sleeps && !w.wakes && !w.dark && !w.lights && !x.wakes && !x.lights); }  // the display sleeps while the machine is awake
+}
+
 // n sleeps; the card loses everything in each
 static void naps(S &s, Card &c, int n)
 {
@@ -119,6 +154,7 @@ int main()
     for (int i = 0; i < 8; i++) CHECK(sleepAllowed({(i & 1) != 0, (i & 2) != 0, (i & 4) != 0, true}) == ((i & 5) == 1));   // nvc_sleep=2: under whoever draws, too
 
     plugs();
+    darkWakes();
     // nvc_sleep=2: RM and its clients stay; decided at the wake, one way or the other, and never twice
     for (int i = 0; i < 16; i++) {
         snprintf(now, sizeof(now), "kept, case %d", i);

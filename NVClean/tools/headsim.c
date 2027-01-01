@@ -146,6 +146,29 @@ int main(int argc, char **argv)
     /* flips asked while it sleeps: the last one asked for is what is shown */
     IS(nvc_display_rest(), 0); IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip(1, 0), 0); IS(nvc_display_wake(), 0); SHOWS(0, 1, 2, 3);
     IS(card[heads[0].khead].su == (const void *)heads[0].ksurf2, 1); IS(card[heads[1].khead].su == (const void *)heads[1].ksurf, 1);
+    /* awake in the background: RM and the memory are back, no head is on, flips count as done; then lit as they were, in no more sets than heads */
+    for (i = 0; i < 3; i++) {
+        IS(nvc_display_rest(), 0); IS(nvc_display_dark(1), 0); IS(nvc_display_wake(), 0); IS(on_card(), 0); IS(nvc_display_scans(), 0); n = sets;
+        for (h = 0; h < 4; h++) { IS(nvc_head_seen(h), 1); IS(nvc_head_flip(h, (h + i) & 1), 0); }
+        nap(50); for (h = 0; h < 4; h++) IS(nvc_head_flip_pending(h), 0);
+        report(1); rounds(3000); IS(on_card(), 0); IS(sets, n);
+        if (i == 1) continue;                                       /* asleep again at once, and awake in the background once more */
+        IS(nvc_display_dark(0), 0); SHOWS(0, 1, 2, 3); IS(sets, n + 4); IS(nvc_display_scans(), 15);
+        for (h = 0; h < 4; h++) IS(card[heads[h].khead].su == (const void *)((h + i) & 1 ? heads[h].ksurf2 : heads[h].ksurf), 1);
+        rounds(2000); IS(sets, n + 4); IS(nvc_display_dark(0), 0); IS(sets, n + 4);
+    }
+    /* somebody comes while it still wakes: the wish of before the wake counts */
+    IS(nvc_display_rest(), 0); IS(nvc_display_dark(1), 0); IS(nvc_display_dark(0), 0); IS(nvc_display_wake(), 0); SHOWS(0, 1, 2, 3);
+    /* the display sleeps, the machine too, a key */
+    IS(nvc_display_dark(1), 0); IS(on_card(), 0); IS(nvc_display_rest(), 0); IS(nvc_display_dark(0), 0); IS(nvc_display_wake(), 0); SHOWS(0, 1, 2, 3);
+    /* a monitor pulled in the dark and another one: looked at when they are to be lit, not before */
+    IS(nvc_display_rest(), 0); IS(nvc_display_dark(1), 0); IS(nvc_display_wake(), 0); plugit(2, 0); rounds(3000); IS(on_card(), 0);
+    nvc_display_dark(0); rounds(4000); SHOWS(0, 1, -1, 3); plugit(2, 1); rounds(4000); SHOWS(0, 1, 2, 3);
+    /* the card lights nothing when they are to be lit: dark, and they come once it does */
+    IS(nvc_display_dark(1), 0); fail_sets = 1; IS(nvc_display_dark(0), -1); IS(lit(), 0); fail_sets = 0; rounds(5000); SHOWS(0, 1, 2, 3);
+    /* the card is silent: nothing is asked of it */
+    sim_silent = 1; n = sets; IS(nvc_display_dark(1), -1); IS(sets, n); sim_silent = 0; SHOWS(0, 1, 2, 3);
+    IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip(1, 0), 0); nap(50);
     /* one pulled and one changed to a smaller monitor meanwhile; then it is back */
     IS(nvc_display_rest(), 0); sock[2].there = 0; sock[3].w = 1280; sock[3].h = 720; IS(nvc_display_wake(), 0); rounds(4000); IS(shows(2), -1); IS(shows(0), 0); IS(shows(1), 1); IS(shows(3), 3);
     plugit(2, 1); sock[3].w = 1920; sock[3].h = 1080; report(3); rounds(5000); SHOWS(0, 1, 2, 3);
@@ -153,7 +176,7 @@ int main(int argc, char **argv)
     IS(nvc_display_rest(), 0); fail_sets = 1; IS(nvc_display_wake(), 0); IS(lit(), 0); fail_sets = 0; rounds(5000); SHOWS(0, 1, 2, 3);
     /* asleep and awake with a report under way */
     slow_flips = 1; IS(nvc_head_flip(0, 0), 0); IS(nvc_display_rest(), 0); nap(100); IS(nvc_display_wake(), 0); slow_flips = 0; IS(nvc_head_flip_pending(0), 0); IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip_pending(0), 0); SHOWS(0, 1, 2, 3);
-    down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(core_naps, 7);
+    down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(core_naps, 13);
     /* another socket's plug has a loose contact; one that is pulled and back before anybody looks is lit again all the same, and only that one */
     down(); IS(up(), 0); SHOWS(0, 1, 2, 3); rounds(2000);
     for (i = 0; i < 10; i++) { plugit(5, 1); plugit(5, 0); rounds(500); }

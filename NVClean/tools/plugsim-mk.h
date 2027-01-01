@@ -113,6 +113,8 @@ void mk_timer_free(mk_timer *t) { free(t); }
 #endif
 
 int nvc_card_given_up(void) { return 0; }
+static int sim_silent;                      /* the card answers nothing */
+uint32_t nvc_card_peek(const nvc_gpu_desc *d) { (void)d; return sim_silent ? 0xffffffffu : 0x1f0210deu; }
 void nvc_display_failed(void) {}
 NvU32 nvc_enumerate_gpus(nv_gpu_info_t *i) { (void)i; return 1; }
 void nvc_kapi_memory(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvU32 *c, NvU32 *h, NvU64 *s) { (void)d; (void)m; *c = *h = 1; *s = 1ull << 30; }

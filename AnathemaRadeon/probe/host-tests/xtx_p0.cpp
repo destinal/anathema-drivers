@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include <initializer_list>
+#include <functional>
 // Exercise the real XTX-only P0 start path against synthetic IORegistry and BARs.
 #include <assert.h>
 #include <stdint.h>
@@ -19,16 +20,21 @@ static unsigned sleeps, allocs, frees, fail, mapped, released;
 struct PE_Video { uint64_t v_baseAddr, v_rowBytes, v_height, v_length, v_offset, v_width, v_depth; };
 static PE_Video console{0x90000001,7680,1080,0,0,1920,32};
 static bool moveAfterCapture, failCapture;
+static unsigned consoleAt;
+static std::function<void()> afterConsole;
 static int PE_current_console(PE_Video *v) {
     if (failCapture) { failCapture=false; return 1; }
     *v=console;
+    if (consoleAt && !--consoleAt) afterConsole();
     if (moveAfterCapture) { moveAfterCapture=false; console.v_baseAddr+=4; }
     return 0;
 }
 static uint32_t *flip;
 static bool changeRow;
+static uint32_t *changeOnPoll;
 static void IOSleep(unsigned n) {
     sleeps+=n;
+    if (changeOnPoll && n==1) { *changeOnPoll ^= 4; changeOnPoll=nullptr; }
     if (flip && n==20) *flip ^= 1;
     if (changeRow && n==20) console.v_rowBytes+=64;
 }
@@ -48,10 +54,17 @@ struct IOMemoryMap {
     bool held=false;
     uint64_t *changeConsole=nullptr;
     uint32_t *changeOnMap=nullptr;
-    uintptr_t getVirtualAddress() { return (uintptr_t)p; }
+    std::function<void()> onMap{}, onAddress{}, onRelease{};
+    bool rejectAddress=false;
+    uintptr_t getVirtualAddress() {
+        assert(!rejectAddress);
+        if (onAddress) onAddress();
+        return (uintptr_t)p;
+    }
     size_t getLength() { return n; }
     void release() {
         assert(held); held=false; ++released;
+        if (onRelease) onRelease();
         if (changeConsole) { *changeConsole ^= 4; changeConsole=nullptr; }
         if (changeOnRelease) { *changeOnRelease ^= 1; changeOnRelease=nullptr; }
     }
@@ -79,6 +92,7 @@ struct IODeviceMemory {
             assert(tag==0x24 && !pos && n==4*(guarded?0x1a8ee:RP_mmMP0_SMN_C2PMSG_33+1));
         }
         if (reject || !m) return nullptr;
+        if (m->onMap) m->onMap();
         if (m->changeOnMap) { *m->changeOnMap ^= 1; m->changeOnMap=nullptr; }
         assert(!m->held); m->held=true;
         ++mapped;
@@ -96,6 +110,8 @@ struct Registry {
     bool isValid() { return validRegistry; }
 };
 struct IOService {
+    uint64_t registry=1;
+    uint64_t getRegistryEntryID() { return registry; }
     UInt32 revision=0x030000c8, subsystem=0x79011eae;
     UInt32 lo=0xc, hi=0xf0, bar5=0xdd800000, command=2;
     UInt32 configRead32(unsigned offset) {
@@ -123,7 +139,7 @@ struct IOService {
     char harvestTable[16]={};
     char primary[80]={}, secondary[80]={};
     char runtimeDB[96]={};
-    bool sawScpm=false;
+    bool sawScpm=false, sawSize=false;
     virtual bool start(IOService *) { return true; }
     OSData *getProperty(const char *s) {
         const char *keys[]={"vendor-id","device-id","revision-id","subsystem-vendor-id",
@@ -151,6 +167,7 @@ struct IOService {
         if (!strcmp(key,"ProfileHWID")) { assert(bits==32); failedId=value; }
         if (!strcmp(key,"DiscoveryTableVersion")) { assert(bits==32); version=value; }
         if (!strcmp(key,"DiscoveryDies")) { assert(bits==32); dies=value; }
+        if (!strcmp(key,"VRAMMiB")) sawSize=true;
         if (!strcmp(key,"DiscoveryBlocks")) { assert(bits==32); blocks=value; }
     }
     unsigned getDeviceMemoryCount() { ++enumerations; return count; }
@@ -423,6 +440,7 @@ int main() {
     pci.props[1].v=0x744c; check("profile-match-only"); assert(zero.calls==1);
     check(nullptr,"off"); check(nullptr,"mmindex");
     IOService desktop;
+    desktop.registry=2;
     IODeviceMemory igpu{0x10,256ULL<<20,{nullptr,0}};
     igpu.address=0x90000000;
     desktop.props[1].v=0x13c0;
@@ -462,6 +480,119 @@ int main() {
     pci.command=0; check("xtx-bar-stale","xtx-dark"); assert(!five.calls && !zero.calls); pci.command=2;
     pci.hi++; check("xtx-bar-stale","xtx-dark"); assert(!five.calls); pci.hi--;
     pci.bar5+=4096; check("xtx-bar-stale","xtx-dark"); assert(!five.calls); pci.bar5-=4096;
+    // Mapping can drop the original PCI observation. No caller may request
+    // the virtual address of a mapping after detecting a different board.
+    for (auto mode:{"xtx-dark","xtx-vga","xtx-vga-db"}) {
+        for (auto m:{&five.map,&zero.map}) {
+            auto changed=[&](auto action) {
+                bool ran=false;
+                m->onMap=[&] { action(); ran=true; };
+                m->rejectAddress=true;
+                AnathemaRadeonP0 p;
+                start(p,"board-changed",mode);
+                assert(ran && !p.blocks && !p.source[0] && !p.sawScpm && !zero.dbCalls);
+                assert(five.calls==1 && zero.calls==(m==&zero.map) && !sleeps);
+                m->onMap={};
+                m->rejectAddress=false;
+            };
+            for (auto word:{&pci.props[1].v,&pci.hi,&pci.bar5,&pci.revision,&pci.subsystem,&pci.command}) {
+                auto saved=*word;
+                changed([&] { *word ^= word==&pci.command ? 4u : 1u; });
+                *word=saved;
+            }
+            // A different bus or slot can still describe a valid function zero.
+            for (auto bit:{1u<<11,1u<<16}) {
+                changed([&] { pci.props[6].v ^= bit; });
+                pci.props[6].v ^= bit;
+            }
+            for (unsigned n=0;n<2;++n) {
+                auto original=pci.bars[n];
+                IODeviceMemory same=*original;
+                changed([&] { pci.bars[n]=&same; }); pci.bars[n]=original;
+                changed([&] { ++original->size; }); --original->size;
+                changed([&] { original->address+=4096; }); original->address-=4096;
+                changed([&] { pci.bars[2]=original; pci.count=3; }); pci.count=2; pci.bars[2]=nullptr;
+            }
+        }
+        for (auto word:{&pci.hi,&pci.bar5,&pci.command}) {
+            auto saved=*word;
+            zero.map.changeOnRelease=word;
+            AnathemaRadeonP0 p;
+            start(p,"board-changed",mode);
+            assert(!zero.map.changeOnRelease && !p.blocks && !p.source[0] && !zero.dbCalls);
+            *word=saved;
+        }
+        for (unsigned n=0;n<2;++n) {
+            auto original=pci.bars[n];
+            IODeviceMemory same=*original;
+            zero.map.onRelease=[&] { pci.bars[n]=&same; };
+            AnathemaRadeonP0 p;
+            start(p,"board-changed",mode);
+            assert(pci.bars[n]==&same && !p.blocks && !p.source[0] && !zero.dbCalls);
+            zero.map.onRelease={}; pci.bars[n]=original;
+        }
+        // A new, plausible size or ready word can disappear on release.
+        // Never obtain the window pointer when the initial pair changed.
+        for (bool restore:{false,true}) for (auto word:{&msg,&mb}) {
+            uint32_t saved=*word;
+            uint32_t alternate=word==&msg ? msg^1u : (mb==24576 ? 24560u : 24576u);
+            for (uint32_t value:{0u,~0u,alternate}) {
+                assert(value!=saved);
+                zero.map.rejectAddress=true;
+                zero.map.onMap=[&] { *word=value; };
+                zero.map.onRelease=[&] { if (restore) *word=saved; };
+                AnathemaRadeonP0 p;
+                start(p,"unstable-status",mode);
+                assert(zero.calls==1 && !p.blocks && !p.source[0] && !zero.dbCalls);
+                assert(!p.sawSize && *word==(restore ? saved : value));
+                zero.map.onMap={}; zero.map.onRelease={};
+                zero.map.rejectAddress=false;
+                *word=saved;
+            }
+        }
+        for (auto word:{&msg,&mb}) {
+            uint32_t saved=*word;
+            zero.map.changeOnRelease=word;
+            AnathemaRadeonP0 p;
+            start(p,"unstable-status",mode);
+            assert(!zero.map.changeOnRelease && !p.sawSize && !p.source[0] && !p.blocks && !zero.dbCalls);
+            *word=saved;
+        }
+        // Change after the first check, then restore on release. The
+        // second check must discard the copy before the mapping is gone.
+        for (auto word:{&msg,&mb,&pci.command,&pci.hi}) {
+            uint32_t saved=*word;
+            bool changed=false;
+            zero.map.onAddress=[&] { *word^=word==&pci.command ? 4u : 1u; changed=true; };
+            zero.map.onRelease=[&] { *word=saved; };
+            AnathemaRadeonP0 p;
+            start(p,(word==&msg || word==&mb) ? "unstable-status" : "board-changed",mode);
+            assert(changed && *word==saved && !p.sawSize && !p.source[0] && !p.blocks && !zero.dbCalls);
+            zero.map.onAddress={}; zero.map.onRelease={};
+        }
+        {
+            uint32_t saved=mb;
+            mb=256;
+            AnathemaRadeonP0 p;
+            start(p,"unexpected-vram",mode);
+            assert(p.sawSize && !strcmp(p.source,"none") && !zero.calls);
+            mb=saved;
+        }
+        msg=0; changeOnPoll=&pci.command;
+        check("board-changed",mode);
+        assert(!changeOnPoll && sleeps==1 && !zero.calls);
+        pci.command=2; msg=0x80000000;
+    }
+    // PCI status above the command word can change independently.
+    zero.map.onMap=[&] { pci.command ^= 1u<<16; };
+    {
+        AnathemaRadeonP0 p;
+        guard="idle-samples-only";
+        start(p,"offscreen-observed-only","xtx-dark");
+        assert(p.sawSize && !strcmp(p.source,"BAR0"));
+        guard="";
+    }
+    zero.map.onMap={}; pci.command=2;
     flip=&pci.hi; dark("board-changed"); flip=nullptr; pci.hi=0xf0;
     flip=&desktop.hi; dark("apu-bar-stale"); flip=nullptr; desktop.hi=0;
     dark("idle-samples-only"); assert(sleeps==20);
@@ -540,6 +671,11 @@ int main() {
         moveAfterCapture=true; db(0); assert(!moveAfterCapture); console.v_baseAddr-=4;
         db(2,true);
         for (unsigned i=0;i<2;i++) {
+            // The VGA provider can be replaced without moving its BAR.
+            copies[i].onMap=[&] { ++desktop.registry; };
+            db(i+1); copies[i].onMap={}; --desktop.registry;
+            copies[i].onRelease=[&] { ++desktop.registry; };
+            db(i+1); copies[i].onRelease={}; --desktop.registry;
             zero.dbMaps[i]=nullptr; db(i+1); zero.dbMaps[i]=&copies[i];
             copies[i].p=nullptr; db(i+1); copies[i].p=data[i];
             --copies[i].n; db(i+1); ++copies[i].n;
@@ -647,6 +783,38 @@ int main() {
     }
     runtimeDBTests();
     vga("blank-status-only");
+    // Change the desktop just after the first console read of each
+    // sample, or the provider during the second, after the display reads.
+    // The harness also checks that neither optional property appeared.
+    for (unsigned pass=1;pass<=2;++pass) {
+        auto prepare=[&] {
+            if (pass==2) {
+                for (unsigned i=0;i<4;++i) regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE] |= 1;
+                flip=&regs[xtxDcn+XTX_HUBP_CNTL];
+            }
+        };
+        auto stale=[&](unsigned capture, const char *reason) {
+            prepare();
+            consoleAt=2*(pass-1)+capture;
+            vga(reason);
+            assert(!consoleAt && !zero.dbCalls && sleeps==20*(pass-1));
+            afterConsole={}; flip=nullptr;
+        };
+        for (auto word:{&console.v_baseAddr,&console.v_rowBytes,&console.v_height,
+                       &console.v_width,&console.v_length,&console.v_depth,&console.v_offset}) {
+            auto saved=*word;
+            afterConsole=[&] { *word ^= 4; };
+            stale(1,"console-changed"); *word=saved;
+        }
+        afterConsole=[&] { ++desktop.registry; };
+        stale(2,"console-changed"); --desktop.registry;
+        afterConsole=[&] { desktop.command ^= 4; };
+        stale(2,"console-changed"); desktop.command ^= 4;
+        afterConsole=[&] { pci.command ^= 4; };
+        stale(2,"board-changed"); pci.command ^= 4;
+    }
+    for (unsigned i=0;i<4;++i) regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE] &= ~1u;
+    vga("blank-status-only");
     checkPower();
     auto fault=[&](unsigned off,unsigned value,const char *issue) {
         auto &v=regs[xtxDcn+off]; unsigned save=v;
@@ -699,6 +867,7 @@ int main() {
     }
     vga("idle-samples-only");
     apus=2; vga("vga-ambiguous"); apus=1;
+    desktop.registry=0; vga("vga-bar-stale"); desktop.registry=2;
     desktop.command=0; vga("vga-bar-stale"); desktop.command=2;
     desktop.lo|=4; vga("vga-bar-stale"); desktop.lo=0x80000008;
     igpu.size*=2; vga("vga-bar-stale"); igpu.size/=2;

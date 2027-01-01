@@ -305,6 +305,7 @@ static void works(bool b)
 	int live0 = kit::live;
 	FBHW h;
 	CHECK(beginServed(h) && virtioStart(&h), "start");
+	CHECK(h.picture == headOf(&h)->fbva, "the picture is not the driver's own memory");
 	((uint32_t *)headOf(&h)->fbva)[5] = 1;
 	bool sent = false;
 	CHECK(virtioRefresh(&h, &sent) && sent, "refresh");

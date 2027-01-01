@@ -226,7 +226,12 @@ static void lateWrite(IOReturn failure, int prior)
 	R(0x625) = front;
 	deaf = false;
 	pass(0);
-	CHECK(amdPower(&h, false)); CHECK(amdPower(&h, true));
+	CHECK(amdPower(&h, false));
+	drawIn(amdFlipMemory(&h)->p, 13);               // one more on the way, or the last from before
+	amdFlipPush(&h);
+	CHECK(amdPower(&h, true));
+	pass(17000);
+	CHECK(R(0x625) == p.home && !screenIs(13) && !screenIs(9) && !screenIs(12));     // none of them is lit again
 	shown(10); CHECK(screenIs(10));
 	amdSleep(&h); pass(17000); CHECK(amdWake(&h));
 	shown(11); CHECK(screenIs(11));

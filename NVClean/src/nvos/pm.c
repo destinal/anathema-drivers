@@ -139,8 +139,15 @@ void nvc_pm_unprepare(void)
 {
     __atomic_store_n(&unwanted, 1, __ATOMIC_SEQ_CST);
     if (__atomic_exchange_n(&making, 1, __ATOMIC_SEQ_CST)) return;      /* whoever is at it does it */
-    if (__atomic_exchange_n(&unwanted, 0, __ATOMIC_SEQ_CST) && !slept && !file.open) nvc_file_drop(&file, file_put);
+    if (__atomic_exchange_n(&unwanted, 0, __ATOMIC_SEQ_CST) && !slept) nvc_file_done(&file, file_put);
     __atomic_store_n(&making, 0, __ATOMIC_SEQ_CST);
+}
+
+/* macOS says nothing before it sleeps again out of a wake in the background: without this the second sleep finds no memory, and the card is lost. */
+void nvc_pm_keep(int on)
+{
+    __atomic_store_n(&file.keep, on, __ATOMIC_SEQ_CST);
+    if (!on) nvc_pm_unprepare();
 }
 
 /* 0: at rest. Otherwise it is lost at the wake; macOS sleeps all the same */

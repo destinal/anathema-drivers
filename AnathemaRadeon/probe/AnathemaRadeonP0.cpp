@@ -7,7 +7,7 @@
 // Writes: none by default. BAR5 is mapped read-only and the table is read through the BAR0 aperture when it lies inside.
 // boot-arg radeonprobe=mmindex additionally allows the MM_INDEX/MM_DATA window (two index registers, restored
 // afterwards), which is how amdgpu itself reads the table (amdgpu_device_mm_access); radeonprobe=off skips everything.
-// The dedicated xtx-dark observation also compares live PCI configuration with the nub's BAR records.
+// The three XTX display options also compare live PCI configuration with the nub's BAR records.
 #ifdef RADEON_P0_XTX_ONLY
 #include <IOKit/pci/IOPCIDevice.h>
 #endif
@@ -44,10 +44,20 @@ public:
 OSDefineMetaClassAndStructors(AnathemaRadeonP0, IOService)
 
 namespace {
+#ifdef RADEON_P0_XTX_ONLY
+struct XtxRanges;
+#endif
 struct Regs {
 	volatile UInt32 *base;
 	UInt32 dwords;
 	IODeviceMemory *bar0mem;  // not mapped as a whole; aper() maps the one window it needs
+#ifdef RADEON_P0_XTX_ONLY
+	const XtxRanges *ranges = nullptr;
+	bool changed = false, unstable = false;
+	UInt32 ready = ~0u;
+	bool current();
+	bool discoveryCurrent(uint64_t pos);
+#endif
 };
 
 #ifndef RADEON_P0_XTX_ONLY
@@ -84,12 +94,18 @@ int aper(void *c, uint64_t pos, uint8_t *buf, size_t len)
 	if (pos > size || len > size - pos) return -1;
 	IOMemoryMap *m = r->bar0mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly, pos, len);
 	if (!m) return -1;
+#ifdef RADEON_P0_XTX_ONLY
+	if (!r->discoveryCurrent(pos)) { m->release(); return -1; }
+#endif
 	volatile UInt32 *p = (volatile UInt32 *)m->getVirtualAddress();
 	if (!p || m->getLength() < len) { m->release(); return -1; }
 	for (size_t i = 0; i < len / 4; i++) {
 		UInt32 v = p[i];
 		memcpy(buf + 4 * i, &v, 4);
 	}
+#ifdef RADEON_P0_XTX_ONLY
+	if (!r->discoveryCurrent(pos)) { m->release(); return -1; }
+#endif
 	m->release();
 	return 0;
 }

@@ -138,8 +138,12 @@ static const char *run_copy_with_report(struct transport *t,int submit,uint32_t 
     // This observation cannot replace kernel-side reset synchronization.
     error="context check failed before submission";
     if (!ctx_ok(t,ctx)) goto done;
+    // Even a completed fence and correct readback cannot distinguish a
+    // no-op or short copy if the destination already held matching bytes.
+    atomic_thread_fence(memory_order_seq_cst);
     error="pre-submit content mismatch";
-    if (!command_ok(o[IB].cpu,cmd,sizeof cmd)) goto done;
+    if (!command_ok(o[IB].cpu,cmd,sizeof cmd) ||
+        xtx_check(o[SOURCE].cpu,o[DEST].cpu,seed,0)) goto done;
     error="submission failed or missing fence";
     if (REQUEST(CS,cs) || !cs.out.handle || cs.out.handle==UINT64_MAX) goto done;
     union drm_amdgpu_wait_cs w={0};

@@ -236,6 +236,11 @@ class AnathemaFB : public IOFramebuffer {
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
 	AnathemaPanelPWM *light;       // Intel: a laptop panel's PWM, where ACPI has none
+	IOWorkLoop *wakeLoop;          // the one wakeLook is on, not retained
+	IOTimerEventSource *wakeLook;  // Intel, Radeon: looks at the chip all through a dark wake, in which no output may be lit
+	bool darkWake;                 // awake, and macOS hasn't asked for the display since
+	uint64_t darkWakeAt;
+	uint32_t darkLooks, darkLit;
 	IOTimerEventSource *darkTimer; // Gen9: the output is to be on and isn't, the next try
 	static void stillDark(OSObject *owner, IOTimerEventSource *t);
 	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
@@ -261,6 +266,11 @@ class AnathemaFB : public IOFramebuffer {
 	static IOReturn systemPower(void *target, void *, UInt32 message, IOService *, void *, vm_size_t);
 	void hardwareSleep();
 	void hardwareWake(bool lit = true);                        // lit: not for a wake that leaves the display asleep
+	void displayPower(bool on);
+	bool oldPicture;               // the display went off: what the memory holds is from before
+	void dropPicture(const char *when);
+	void darkWakeOver(const char *how);
+	static void darkWakeLook(OSObject *owner, IOTimerEventSource *t);
 	bool initHead(AnathemaFB *primary, uint32_t index);
 	void startHeads(IOService *provider);
 	uint64_t updatesAt, updatesSeen;   // VMware: when "AnathemaFBUpdates" was published last, and how many frames it said
@@ -615,6 +625,10 @@ bool AnathemaFB::start(IOService *provider)
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBSvga) { s3dPublish(this, &hw); svgaMarksPublish(this, &hw); }             // VMware's 3D, with ansvga3d=1 only
+	// Radeon: on its own loop. On the family's the timer never came during a dark wake (seen in a VM on a quiet host, 2027-01-01: 0 looks in 4.9 s)
+	wakeLoop = hw.kind == kFBAmd ? refreshLoop : hw.intel ? getWorkLoop() : nullptr;
+	if (wakeLoop && (wakeLook = IOTimerEventSource::timerEventSource(this, darkWakeLook)) &&
+	    wakeLoop->addEventSource(wakeLook) != kIOReturnSuccess) OSSafeReleaseNULL(wakeLook);
 	if (hw.intel && intelSwitches(&hw) && getWorkLoop() && (darkTimer = IOTimerEventSource::timerEventSource(this, stillDark)) &&
 	    getWorkLoop()->addEventSource(darkTimer) != kIOReturnSuccess) OSSafeReleaseNULL(darkTimer);
 	if ((hw.kind == kFBIntelHSW || hasVblank()) && (flipLoop = IOWorkLoop::workLoop())) {
@@ -707,6 +721,11 @@ void AnathemaFB::stop(IOService *provider)
 	if (colours) colours->stop();        // before the chip lets go of the memory it shows
 	panelLightStop(light);
 	stopInterrupts();
+	if (wakeLook) {
+		wakeLook->cancelTimeout();
+		wakeLoop->removeEventSource(wakeLook);
+		OSSafeReleaseNULL(wakeLook);
+	}
 	if (darkTimer) {
 		darkTimer->cancelTimeout();
 		getWorkLoop()->removeEventSource(darkTimer);
@@ -925,7 +944,7 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 void AnathemaFB::stillDark(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
-	if (fb->poweredOff || !intelDark(&fb->hw)) return;
+	if (fb->poweredOff || fb->darkWake || !intelDark(&fb->hw)) return;
 	if (intelPower(&fb->hw, true)) FB_LOG("intel: display on after all");
 	else if (intelDark(&fb->hw)) t->setTimeoutMS(5000);
 }
@@ -1401,9 +1420,34 @@ IOReturn AnathemaFB::getAttribute(IOSelect attribute, uintptr_t *value)
 	return r;
 }
 
+// What the chip itself says all through a dark wake: one look at its end, or before the driver's own wake, says nothing of the time between
+void AnathemaFB::darkWakeLook(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (!fb->darkWake || fb->poweredOff) return;
+	fb->darkLooks++;
+	if ((fb->hw.intel ? intelShows(&fb->hw) : amdShows(&fb->hw)) && !fb->darkLit++) FB_LOG("dark wake: output %u is LIT after %llu ms", fb->hw.head, (unsigned long long)(fb->uptimeMS() - fb->darkWakeAt));
+	t->setTimeoutMS(250);
+}
+
+void AnathemaFB::darkWakeOver(const char *how)
+{
+	if (!darkWake) return;
+	darkWake = false;
+	if (!hw.intel && hw.kind != kFBAmd) return;
+	if (wakeLook) wakeLook->cancelTimeout();
+	const uint64_t ms = uptimeMS() - darkWakeAt;
+	setProperty("AnathemaFBDarkWakeMS", ms, 32);
+	setProperty("AnathemaFBDarkWakeLooks", darkLooks, 32);
+	setProperty("AnathemaFBDarkWakeLit", darkLit, 32);
+	FB_LOG("dark wake: output %u: %s after %llu ms, lit in %u of %u looks", hw.head, how, (unsigned long long)ms, darkLit, darkLooks);
+}
+
 void AnathemaFB::hardwareSleep()
 {
 	if (poweredOff) return;
+	darkWakeOver("asleep again");
+	dropPicture("system sleep");       // IOFramebuffer has saved it by now
 	if (colours) colours->setAwake(false);
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
@@ -1423,15 +1467,72 @@ void AnathemaFB::hardwareWake(bool lit)
 	if (!poweredOff) return;
 	// Intel: the firmware does not light the display on an S3 resume, and this driver only takes over a running pipe
 	// unless it sets modes itself (idisp); otherwise the picture does not come back
-	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : hw.kind == kFBSvga ? svgaWake(&hw) : hw.powerStays ? amdRise(&hw, lit) : hw.kind == kFBAmd ? amdWake(&hw) :
-	          intelSetsModes(&hw) || intelSwitches(&hw) ? intelWake(&hw) :     // Gen9: if its clocks are still there
+	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : hw.kind == kFBSvga ? svgaWake(&hw) : hw.powerStays ? amdRise(&hw, lit) : hw.kind == kFBAmd ? amdWake(&hw, lit) :
+	          intelSetsModes(&hw) || intelSwitches(&hw) ? intelWake(&hw, lit) :     // Gen9: if its clocks are still there
 	          intelFenceBack(&hw) && false;                                    // the firmware's picture, should it come back by itself
 	if (hw.intel && (ok || intelSetsModes(&hw))) intelIrqEnable(&hw, true);       // the firmware's output: only with its power there
 	poweredOff = false;
-	panelLightAgain(light);
-	if (plugTimer) plugTimer->setTimeoutMS(2000);              // pulled during the sleep: no interrupt told
+	darkWake = !lit;
+	darkWakeAt = uptimeMS();
+	darkLooks = darkLit = 0;
+	if (lit) panelLightAgain(light);
+	if (lit && plugTimer) plugTimer->setTimeoutMS(2000);       // pulled during the sleep: no interrupt told
 	if (colours) colours->setAwake(true);
-	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
+	if (colours && !lit) colours->setLit(false);
+	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH,
+	       !ok ? "NOT restored" : lit || (!hw.intel && hw.kind != kFBAmd) ? "set again" : "ready, the display stays asleep");
+	if (!lit && wakeLook) wakeLook->setTimeoutMS(1);
+	if (!lit && darkTimer) darkTimer->cancelTimeout();
+	if (lit && !ok && darkTimer && intelDark(&hw)) darkTimer->setTimeoutMS(2000);      // without a WindowServer nobody else asks for it again
+}
+
+// What macOS drew stays in the memory while the display is off, and the wake shows it until WindowServer has drawn again. It
+// does so in one go, whether the screen locks or not, so nothing counts on the old rows. Through the family's mapping: with a
+// colour table in use macOS draws into other memory than the card shows.
+void AnathemaFB::dropPicture(const char *when)
+{
+	if (!fFrameBuffer || poweredOff || !cardAnswers()) return;
+	const uint64_t bytes = (uint64_t)hw.stride * hw.modes[hw.curMode].srcH, t0 = uptimeNS();
+	const uint64_t done = paintBlack(hw.picture ? hw.picture : (volatile uint8_t *)fFrameBuffer, bytes, uptimeNS);
+	// others write this memory uncached: no line may stay behind in a cache and come out later, over what they have drawn since
+	for (uint64_t o = 0; hw.picture && o < done; o += 64) __builtin_ia32_clflush(hw.picture + o);
+	__sync_synchronize();
+	FB_LOG("output %u: %s, %u of %u KB black in %u us", hw.head, when, (uint32_t)(done >> 10), (uint32_t)(bytes >> 10), (uint32_t)((uptimeNS() - t0) / 1000));
+	// a screen flipped to is not that memory: this one is shown again. Intel at the firmware's mode has no intelPower to do it
+	if (hw.kind == kFBVirtio) virtioPipeRelease(&hw);
+	if (hw.kind == kFBIntelHSW) intelFlipHome(&hw, true);
+}
+
+// The display alone goes to sleep or wakes, the machine is awake: power state 1 or 2 of the family, or the end of a dark wake
+void AnathemaFB::displayPower(bool on)
+{
+	const bool first = on && darkWake;
+	if (on) darkWakeOver("the display wakes");
+	// before the output goes off, and again before it is lit: WindowServer may have drawn one more frame on the way. Not at the
+	// first start, where nothing was off and the boot screen stands
+	if (!on || oldPicture) dropPicture(on ? "display on" : "display asleep");
+	oldPicture = !on;
+	if (hw.intel && (intelSetsModes(&hw) || intelSwitches(&hw))) {
+		// the output goes off so the monitor sleeps too
+		if (on) displayOn = true;
+		if (displayOn) {
+			bool ok = intelPower(&hw, on);
+			if (intelSetsModes(&hw)) FB_LOG("intel: display %s%s", on ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
+			else FB_LOG("intel: display %s%s", on ? "on" : "asleep", ok ? "" : on ? ", but the output is dark" : ", but the output stays on");
+			if (darkTimer) {
+				darkTimer->cancelTimeout();
+				if (on && !ok && intelDark(&hw)) darkTimer->setTimeoutMS(2000);
+			}
+		}
+	}
+	if (first && plugTimer) plugTimer->setTimeoutMS(2000);     // pulled during the sleep: no interrupt told
+	if (on && darkAt) panelLightAgain(light);
+	darkAt = on ? 0 : darkAt ? darkAt : uptimeMS();
+	if (colours) colours->setLit(on);
+	if (hw.kind == kFBAmd) {
+		if (on) displayOn = true;
+		if (displayOn && amdPower(&hw, on)) FB_LOG("radeon: display %s", on ? "on" : "asleep");
+	}
 }
 
 // Before anything has opened the framebuffer (no WindowServer: a headless machine) the family does not manage its
@@ -1443,7 +1544,9 @@ IOReturn AnathemaFB::systemPower(void *target, void *, UInt32 message, IOService
 	const IOPMSystemCapabilityChangeParameters *c = (const IOPMSystemCapabilityChangeParameters *)argument;
 	const PowerStep step = powerStep(c->changeFlags, c->fromCapabilities, c->toCapabilities);
 	if (step == PowerStep::off) fb->hardwareSleep();
-	else if (step == PowerStep::on) fb->hardwareWake();
+	else if (step == PowerStep::dark) fb->hardwareWake(false);
+	else if (step == PowerStep::on && fb->poweredOff) fb->hardwareWake();
+	else if (step == PowerStep::on && fb->darkWake) fb->displayPower(true);
 	return kIOReturnSuccess;        // acknowledged: nothing to wait for
 }
 
@@ -1522,26 +1625,8 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		if (hw.kind == kFBVirtio && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) virtioPipeRelease(&hw);
 		return kIOReturnSuccess;
 	}
-	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.intel && (intelSetsModes(&hw) || intelSwitches(&hw))) {
-		// 1 is display sleep: the output goes off so the monitor sleeps too, 2 is on
-		if (value >= 2) displayOn = true;
-		if (displayOn) {
-			bool ok = intelPower(&hw, value >= 2);
-			if (intelSetsModes(&hw)) FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
-			else FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : value >= 2 ? ", but the output is dark" : ", but the output stays on");
-			if (darkTimer) {
-				darkTimer->cancelTimeout();
-				if (value >= 2 && !ok && intelDark(&hw)) darkTimer->setTimeoutMS(2000);
-			}
-		}
-	}
-	if (attribute == kIOPowerAttribute && value >= 2 && darkAt && !poweredOff) panelLightAgain(light);
-	if (attribute == kIOPowerAttribute) darkAt = value >= 2 ? 0 : darkAt ? darkAt : uptimeMS();
-	if (attribute == kIOPowerAttribute && value && !poweredOff && colours) colours->setLit(value >= 2);
-	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.kind == kFBAmd) {
-		if (value >= 2) displayOn = true;
-		if (displayOn && amdPower(&hw, value >= 2)) FB_LOG("radeon: display %s", value >= 2 ? "on" : "asleep");
-	}
+	if (attribute == kIOPowerAttribute && value && !poweredOff) displayPower(value >= 2);
+	else if (attribute == kIOPowerAttribute) darkAt = value >= 2 ? 0 : darkAt ? darkAt : uptimeMS();
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
 	if (off) {

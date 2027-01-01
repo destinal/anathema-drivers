@@ -731,6 +731,22 @@ int main(int argc, char **argv)
         const uint8_t *at = (uint8_t *)two[onScreen];
         CHECK(scan_shown(p) == before + 1 && at[0] == 0x77 && at[32 * 256 - 1] == 0x77 && !at[32 * 256]);
         for (int i = 0; i < 4; i++) { wait(give(64, 32, 0x50 + i, &f), &f); displayRuns(); CHECK(((uint8_t *)two[onScreen])[100] == 0x50 + i); }
+        md = give(64, 32, 0x66, &f);                        // what is under way or waits when a display sleeps is never shown
+        CHECK(scan_forget(p));
+        displayRuns();
+        CHECK(!onScreen);
+        IOMemoryDescriptor *held = give(64, 32, 0x67, &f);
+        CHECK(scan_forget(p) && scan_done(p, f.seq));
+        memset(two, 0, sizeof two);
+        const uint64_t slept = scan_shown(p);
+        scan_resume(p);
+        usleep(20000);
+        displayRuns();
+        CHECK(scan_shown(p) == slept && !two[0][0] && !two[1][0] && md->getRetainCount() == 1 && held->getRetainCount() == 1);
+        md->release(); held->release();
+        wait(give(64, 32, 0x68, &f), &f);
+        displayRuns();
+        CHECK(scan_shown(p) == slept + 1 && ((uint8_t *)two[onScreen])[100] == 0x68);
         CHECK(scan_home(p));                                // for good: a resume after it starts nothing
         scan_resume(p);
         const uint64_t last = scan_shown(p);

@@ -42,6 +42,9 @@ struct FBHW {
 	IOPhysicalAddress apertureBase;
 	uint64_t apertureLen;
 	IOMemoryMap *apertureMap;      // mapped on demand (clearing the screen on a mode change)
+	// The same picture through the kernel's own cached mapping, where it lies in main memory (virtio), else null. Every mapping of
+	// fFrameBuffer is uncached there (cached_map.h), and on an AMD host that is real: 4 MB of black took 0.4 to 3 s, this way under 1 ms
+	uint8_t *picture;
 
 	// scanout surface inside the aperture: offset, and how many bytes from there we may use
 	uint64_t surfOffset;
@@ -185,7 +188,8 @@ bool amdStart(FBHW *h);
 void amdStop(FBHW *h);
 void amdFree(FBHW *h);
 bool amdSleep(FBHW *h, bool dark = false);     // dark: the PC sleeps and the chip's power goes. The answer: the lamp is off
-bool amdWake(FBHW *h);
+bool amdWake(FBHW *h, bool lit = true);   // after amdSleep; not lit: awake in the background, the panel stays dark until amdPower
+bool amdShows(FBHW *h);                   // the chip sends a picture to a lit panel, whatever this driver believes. Only reads
 bool amdPower(FBHW *h, bool on);          // display sleep and back
 bool amdRest(FBHW *h);                    // sleep with the chip's power on (powerStays)
 bool amdRise(FBHW *h, bool lit);          // and back; lit: the display is to be on, too
@@ -214,7 +218,8 @@ bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Hasw
 bool intelPower(FBHW *h, bool on);
 struct PanelIO intelPanelIO(FBHW *h);  // the display registers, for the panel's light (panel_light.h)
 bool intelFenceBack(FBHW *h);     // Broadwell's tiled picture: true where there is none
-bool intelWake(FBHW *h);          // intelPower(on) out of a system sleep
+bool intelWake(FBHW *h, bool lit);  // out of a system sleep. lit: intelPower(on), else all is ready for it and the output stays off (a dark wake)
+bool intelShows(FBHW *h);         // the chip sends a picture, whatever this driver believes. Only reads
 bool intelInterrupts(FBHW *h);    // a vertical blank from the chip; hot plug only with real mode sets
 bool intelPanel(FBHW *h);         // Broadwell's own panel, and it can be switched
 bool intelSwitches(FBHW *h);      // Gen9 with kANFBGen9Off: only the output's power, at the firmware's timing

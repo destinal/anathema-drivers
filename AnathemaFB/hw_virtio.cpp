@@ -1168,6 +1168,7 @@ bool virtioStart(FBHW *h)
 	v->shadow = (uint8_t *)IOMallocPageable((vm_size_t)len, PAGE_SIZE);
 	v->shadowLen = v->shadow ? len : 0;
 	h->apertureBase = v->fbpa;
+	h->picture = v->fbva;
 	h->apertureLen = h->surfMax = v->fbLen;
 	h->surfOffset = 0;
 	h->stride = virtioStride(h->native.srcW);
@@ -2191,6 +2192,7 @@ void virtioFree(FBHW *h)
 		}
 		if (v->stage) IOFree(v->stage, CURSOR_DIM * CURSOR_DIM * 4);
 		vgDmaFree(v->cursorMem);
+		h->picture = nullptr;
 		vgDmaFree(v->fbmem);
 		if (v->shadow) IOFreePageable(v->shadow, (vm_size_t)v->shadowLen);
 		if (v->modeLock) IOLockFree(v->modeLock);

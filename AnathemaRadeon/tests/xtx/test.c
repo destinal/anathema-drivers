@@ -7,7 +7,8 @@
 enum scenario { OK,PROBE,IGPU,NO_RING,NO_BLOCKS,FAIL_DEVICE,FAIL_GFX,FAIL_DMA,
     WRONG_ENGINE,MISSING_IP,MIXED_IP,WRONG_BOARD,SHORT_VM,BAD_ALIGN,
     ZERO_VM_ALIGN,LARGE_VM_ALIGN,ODD_VM_ALIGN,ALIAS,CPU_ALIAS,MAP_NULL,NO_LIST,
-    RESET_AFTER_LIST,QUERY_ERROR_AFTER_LIST,HANG_AFTER_LIST,NO_FENCE,MAX_FENCE,TIMEOUT,TIMEOUT_COPIED,RESET,NO_OP,SHORT_COPY,
+    RESET_AFTER_LIST,QUERY_ERROR_AFTER_LIST,HANG_AFTER_LIST,
+    PREFILLED_NO_OP,PREFILLED_SHORT,NO_FENCE,MAX_FENCE,TIMEOUT,TIMEOUT_COPIED,RESET,NO_OP,SHORT_COPY,
     SOURCE_HIT,GUARD_HIT,COMMAND_HIT,UNMAP_FAIL,COUNT };
 static enum scenario test;
 static unsigned busy_fence(void) { return test==TIMEOUT || test==TIMEOUT_COPIED; }
@@ -16,6 +17,7 @@ static struct drm_amdgpu_gem_va views[NOBJ];
 static unsigned fail_object;
 static int list_ready;
 static unsigned command_byte=19;
+static unsigned data_object=NOBJ, data_byte;
 static int damage_before;
 static unsigned alias_at=DEST, alias_of=SOURCE;
 static unsigned long fail_ioctl;
@@ -84,6 +86,15 @@ static int call(int fd,unsigned long cmd,void *arg) {
             memset(q,0,sizeof *q);
             if (list_ready && !submitted) {
                 if (damage_before) data[IB][command_byte]^=1;
+                if (data_object!=NOBJ) data[data_object][data_byte]^=1;
+                // Change the data after the initial check, while reporting
+                // a healthy context. Leave both guards intact.
+                if (test==PREFILLED_NO_OP)
+                    memcpy(data[DEST]+XTX_GUARD,data[SOURCE]+XTX_GUARD,XTX_BYTES);
+                if (test==PREFILLED_SHORT) {
+                    unsigned last=XTX_GUARD+XTX_BYTES-1;
+                    data[DEST][last]=data[SOURCE][last];
+                }
                 if (test==QUERY_ERROR_AFTER_LIST) return -1; // zeroed output is invalid
                 if (test==RESET_AFTER_LIST) q->out.state.flags=AMDGPU_CTX_QUERY2_FLAGS_RESET;
                 if (test==HANG_AFTER_LIST) q->out.state.hangs=1;
@@ -144,19 +155,31 @@ static int call(int fd,unsigned long cmd,void *arg) {
         assert(w->in.ip_type==AMDGPU_HW_IP_DMA && !w->in.ring && w->in.timeout>ticks());
         // TIMEOUT_COPIED makes the whole payload visible without completion.
         w->out.status=busy_fence();
-        if (test==TIMEOUT || test==NO_OP) return 0;
+        if (test==TIMEOUT || test==NO_OP || test==PREFILLED_NO_OP) return 0;
         uint32_t p[8]; memcpy(p,data[IB],sizeof p);
         assert(p[0]==1 && !p[2] && !p[7] && p[1]+1==XTX_BYTES);
         uint64_t a=p[3]|((uint64_t)p[4]<<32), b=p[5]|((uint64_t)p[6]<<32);
         assert(a==views[SOURCE].va_address && b==views[DEST].va_address);
         assert(p[1]+1==views[SOURCE].map_size && p[1]+1==views[DEST].map_size);
         memcpy(data[DEST]+views[DEST].offset_in_bo,data[SOURCE]+views[SOURCE].offset_in_bo,
-               p[1]+1-(test==SHORT_COPY));
+               p[1]+1-(test==SHORT_COPY || test==PREFILLED_SHORT));
         if (test==SOURCE_HIT) data[SOURCE][1234]^=1;
         if (test==GUARD_HIT) data[DEST][XTX_SIZE-1]^=1;
         if (test==COMMAND_HIT) data[IB][command_byte]^=1;
     } else assert(0);
     return 0;
+}
+// Check the injection independently of the client error. The mock
+// keeps the arrays available after the CPU mappings have been released.
+static inline void check_prefill(uint32_t seed) {
+    assert(test==PREFILLED_NO_OP || test==PREFILLED_SHORT);
+    unsigned end=XTX_GUARD+XTX_BYTES;
+    unsigned start=test==PREFILLED_NO_OP ? XTX_GUARD : end-1;
+    for (unsigned i=0;i<XTX_SIZE;++i) {
+        uint8_t source=expect_byte(i,seed);
+        uint8_t dest=(i>=start && i<end) ? source : (uint8_t)(source^255);
+        assert(data[SOURCE][i]==source && data[DEST][i]==dest);
+    }
 }
 int main(void) {
     struct transport t={7,call,map_mock,drop};
@@ -184,6 +207,11 @@ int main(void) {
             assert(list_ready && released==NOBJ && !submitted && !waited);
             assert(e && !strcmp(e,"context check failed before submission"));
         }
+        if (test==PREFILLED_NO_OP || test==PREFILLED_SHORT) {
+            assert(list_ready && released==NOBJ && !submitted && !waited);
+            assert(e && !strcmp(e,"pre-submit content mismatch"));
+            check_prefill(0x12597631u+test);
+        }
         if (busy_fence()) {
             assert(e && !strcmp(e,"fence wait failed or timed out"));
             assert(submitted==1 && waited==1 && mapped==NOBJ && released==NOBJ);
@@ -199,6 +227,21 @@ int main(void) {
         assert(submitted==(test==OK||test>=NO_FENCE));
         assert(waited==(test==OK||test>=TIMEOUT));
     }
+    // One changed byte at either end of every source and destination
+    // page, including guards. A correct copy could hide a destination hit.
+    test=OK;
+    for (data_object=SOURCE;data_object<=DEST;++data_object) {
+        for (unsigned page=0;page<XTX_SIZE;page+=XTX_GUARD) {
+            for (unsigned edge=0;edge<2;++edge) {
+                data_byte=page+edge*(XTX_GUARD-1);
+                created=mapped=released=submitted=waited=0;
+                const char *e=run_copy(&t,1,0x12597631u);
+                assert(e && !strcmp(e,"pre-submit content mismatch"));
+                assert(list_ready && released==NOBJ && !submitted && !waited);
+            }
+        }
+    }
+    data_object=NOBJ;
     // Each packet byte, the first unused byte, and both ends of every
     // page. Damage at the last context check must prevent submission.
     test=COMMAND_HIT;

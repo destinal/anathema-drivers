@@ -548,6 +548,14 @@ static bool goHome(ScanPipe *p, bool over)
 
 bool scan_rest(ScanPipe *p) { return !p || goHome(p, false); }
 
+bool scan_forget(ScanPipe *p)
+{
+    if (!p) return true;
+    const bool rests = goHome(p, false);
+    clear(p);                                           // after it: the thread takes none any more
+    return rests;
+}
+
 void scan_resize(ScanPipe *p, uint32_t width, uint32_t height, uint32_t pitch)
 {
     if (!p) return;

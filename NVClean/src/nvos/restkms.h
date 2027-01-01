@@ -67,6 +67,78 @@ static int head_again(struct head_state *hs, struct NvKmsKapiRequestedModeSetCon
     return 0;
 }
 
+/* A head that is meant to be lit is, or its monitor is looked for like a new one. 0: lit */
+static int head_back(struct head_state *hs, struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply)
+{
+    const int bad = head_again(hs, req, reply);
+    hs->blank = 0;
+    hs->dark = bad != 0;
+    if (!bad) { DLOG("wake: screen %d: %ux%u, lit again on the %s surface", (int)(hs - heads), hs->surf_w, hs->surf_h, hs->shown2 ? "second" : "first"); return 0; }
+    DFAIL("wake: screen %d can't be lit again: dark until its monitor is found", (int)(hs - heads));
+    hs->dark_flip_at = mk_now_ns();
+    plug_init(&hs->plug, -1);
+    return -1;
+}
+
+static int head_can(const struct head_state *hs) { return hs->mock_va || (hs->flip_req && hs->flip_req->headsMask); }
+static void head_blank(struct head_state *hs)
+{
+    hs->blank = hs->dark = 1;
+    hs->dark_flip_at = mk_now_ns();
+    hs->flips_done = hs->flips_asked;
+    hs->flip_held = 0;
+    if (hs->mock_va) mock_head_of(hs)->pitch = 0;
+}
+
+int nvc_display_dark(int dark)
+{
+    struct NvKmsKapiRequestedModeSetConfig *req;
+    struct NvKmsKapiModeSetReplyConfig *reply;
+    struct head_state *hs;
+    int rc = 0;
+    if (!plug_lock) return 0;
+    if (plug_asleep) { plug_blank = dark; return 0; }       /* the wake, which comes from the same caller, follows it */
+    if (!nvc_mock() && (nvc_card_given_up() || nvc_card_peek(&nvc_the_dev->desc) == 0xffffffffu)) return -1;
+    req = mk_alloc(sizeof(*req));
+    reply = mk_alloc(sizeof(*reply));
+    if (!req || !reply || !plug_take()) { rc = -1; goto freed; }
+    plug_blank = dark;
+    plug_own = ~0ULL;
+    for (hs = heads; hs < heads + heads_n; hs++) {
+        if (dark ? hs->dark || !head_can(hs) : !hs->blank) continue;
+        if (!dark) { if (head_back(hs, req, reply)) rc = -1; continue; }
+        if (!hs->mock_va) {
+            mk_memset(req, 0, sizeof(*req));
+            mk_memset(reply, 0, sizeof(*reply));
+            req->headsMask = 1u << hs->khead;
+            req->headRequestedConfig[hs->khead].flags.activeChanged = req->headRequestedConfig[hs->khead].flags.displaysChanged = NV_TRUE;
+            if (!kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE)) { DFAIL("display: screen %d stays on", (int)(hs - heads)); rc = -1; continue; }
+        }
+        head_blank(hs);
+    }
+    plug_own = mk_now_ns() + PLUG_OWN_NS;
+    plug_give();
+    if (!dark) nvc_display_ask();                   /* other monitors may be there than before */
+freed:
+    if (req) mk_free(req, sizeof(*req));
+    if (reply) mk_free(reply, sizeof(*reply));
+    return rc;
+}
+
+unsigned nvc_display_scans(void)
+{
+    struct head_state *hs;
+    unsigned on = 0;
+    if (!plug_take()) return 0;
+    for (hs = heads; hs < heads + heads_n; hs++) {
+        struct NvKmsKapiCrcs c;
+        mk_memset(&c, 0, sizeof(c));
+        if (hs->mock_va ? mock_head_of(hs)->pitch != 0 : kdev && head_can(hs) && kapi.getCRC32(kdev, hs->khead, &c)) on |= 1u << (hs - heads);
+    }
+    plug_give();
+    return on;
+}
+
 /* 0: NVKMS runs again. A screen that can't be lit (its monitor was pulled meanwhile) is no failure: it is dark and looked for as after any unplugging. */
 int nvc_display_wake(void)
 {
@@ -97,13 +169,9 @@ int nvc_display_wake(void)
     }
     plug_own = ~0ULL;
     for (hs = heads; hs < heads + heads_n; hs++) {
-        const int h = (int)(hs - heads);
-        if (hs->dark || (!hs->mock_va && !(hs->flip_req && hs->flip_req->headsMask))) continue;
-        if (!head_again(hs, req, reply)) { DLOG("wake: screen %d: %ux%u, lit again on the %s surface", h, hs->surf_w, hs->surf_h, hs->shown2 ? "second" : "first"); continue; }
-        DFAIL("wake: screen %d can't be lit again: dark until its monitor is found", h);
-        hs->dark = 1;
-        hs->dark_flip_at = mk_now_ns();
-        plug_init(&hs->plug, -1);
+        if ((hs->dark && !hs->blank) || !head_can(hs)) continue;
+        if (plug_blank) head_blank(hs);
+        else head_back(hs, req, reply);
     }
     plug_own = mk_now_ns() + PLUG_OWN_NS;
     plug_asleep = 0;

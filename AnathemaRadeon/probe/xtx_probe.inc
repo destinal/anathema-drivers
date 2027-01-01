@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Included in P0's private namespace only in the dedicated board diagnostic.
 // A matching profile is informational. No path from here to driver admission.
-bool xtxBoard(IOService *pci)
+bool xtxBoard(IOService *pci, UInt32 *location = nullptr)
 {
 	const struct { const char *key; UInt32 value; } ids[] = {
 		{"vendor-id", 0x1002}, {"device-id", 0x744c}, {"revision-id", 0xc8},
@@ -18,7 +18,9 @@ bool xtxBoard(IOService *pci)
 	UInt32 hi;
 	if (!reg || reg->getLength() < 20 || reg->getLength() % 20) return false;
 	memcpy(&hi, reg->getBytesNoCopy(), sizeof(hi));
-	return !(hi & 0xff0007ffu); // first OF tuple config space, function zero
+	if (hi & 0xff0007ffu) return false; // first OF tuple config space, function zero
+	if (location) *location = hi;
+	return true;
 }
 
 const char *xtxProfileIssue(const rp_result &r, unsigned &hwid)
@@ -62,7 +64,8 @@ bool xtxPosition(uint64_t pos)
 
 int xtxAper(void *ctx, uint64_t pos, uint8_t *buf, size_t len)
 {
-	if (!xtxPosition(pos) || len != RP_DISCOVERY_TMR_SIZE) return -1;
+	if (!xtxPosition(pos) || len != RP_DISCOVERY_TMR_SIZE || !static_cast<Regs *>(ctx)->current())
+		return -1;
 	return aper(ctx, pos, buf, len);
 }
 
@@ -92,18 +95,61 @@ void xtxCopyBlock(IOService *service, const rp_result &res, unsigned id, const c
 #include "xtx_dark.inc"
 #include "xtx_runtime.inc"
 
+// Only the display opt-ins have a live PCI range contract. Once it
+// breaks, a subsequent successful check cannot revive this observation.
+bool Regs::current()
+{
+	if (!changed && ranges && !ranges->current()) changed = true;
+	return !changed;
+}
+
+uint32_t xtxStatus(void *ctx, uint32_t word)
+{
+	auto r = static_cast<Regs *>(ctx);
+	if (!r->current()) return ~0u;
+	UInt32 value = rd(ctx, word);
+	if (word == RP_mmMP0_SMN_C2PMSG_33) r->ready = value;
+	return value;
+}
+
+// The discovery offset came from the initial size. The PCI mapping
+// can remain stable while either status word changes during map creation.
+// Check on both sides of the copy. Remember a change that is visible
+// at either endpoint, even if it disappears on release.
+bool Regs::discoveryCurrent(uint64_t pos)
+{
+	if (!ranges) return true;
+	const UInt32 expected = ready;
+	if (xtxStatus(this, RP_mmMP0_SMN_C2PMSG_33) != expected ||
+	    xtxOffset(xtxStatus(this, RP_mmRCC_CONFIG_MEMSIZE)) != pos) unstable = true;
+	return !unstable && current();
+}
+
 const char *xtxRead(IOService *service, Regs &regs, uint8_t *bytes, rp_result &res, const XtxRanges *guardProvider, bool runtime)
 {
-	rp_mmio ops = {&regs, rd, nullptr, xtxAper, sleepms, 0};
+	rp_mmio ops = {&regs, xtxStatus, nullptr, xtxAper, sleepms, 0};
 	uint32_t mb = 0, msg = 0;
 	int src = rp_read_discovery(&ops, bytes, RP_DISCOVERY_TMR_SIZE, &mb, &msg, nullptr, 0);
-	service->setProperty("DiscoverySource", src == RP_SRC_APERTURE ? "BAR0" : "none");
+	// Recheck after the discovery window has been released, before
+	// rereading either status word or publishing the source.
+	if (!regs.current()) return "board-changed";
+	if (regs.unstable) return "unstable-status";
+	const char *source = src == RP_SRC_APERTURE ? "BAR0" : "none";
+	// Keep raw diagnostic fields for an unavailable window. After a
+	// display-mode copy, publish them only after status is stable.
+	const bool defer = guardProvider && src == RP_SRC_APERTURE;
+	if (!defer) service->setProperty("DiscoverySource", source);
 	if (mb == ~0u || msg == ~0u) return "status-unreadable";
 	if (!(msg & 0x80000000u)) return "firmware-timeout";
-	service->setProperty("VRAMMiB", mb, 32);
+	if (!defer) service->setProperty("VRAMMiB", mb, 32);
 	if (!mb || !xtxPosition(xtxOffset(mb))) return "unexpected-vram";
-	if (rd(&regs, RP_mmMP0_SMN_C2PMSG_33) != msg || rd(&regs, RP_mmRCC_CONFIG_MEMSIZE) != mb)
-		return "unstable-status";
+	if (xtxStatus(&regs, RP_mmMP0_SMN_C2PMSG_33) != msg || xtxStatus(&regs, RP_mmRCC_CONFIG_MEMSIZE) != mb)
+		return regs.changed ? "board-changed" : "unstable-status";
+	if (defer) {
+		if (!regs.current()) return "board-changed";
+		service->setProperty("DiscoverySource", source);
+		service->setProperty("VRAMMiB", mb, 32);
+	}
 	if (regs.bar0mem->getLength() < xtxOffset(mb) + RP_DISCOVERY_TMR_SIZE) return "outside-bar0";
 	if (src != RP_SRC_APERTURE) return "aperture-failed";
 	if (rp_parse_discovery(bytes, RP_DISCOVERY_TMR_SIZE, &res, nullptr, 0)) return "invalid-table";
@@ -127,7 +173,7 @@ const char *xtxRead(IOService *service, Regs &regs, uint8_t *bytes, rp_result &r
 	if (guardProvider) {
 		XtxDbOwner owner{};
 		bool captured = runtime && !PE_current_console(&owner.initial);
-		const char *guard = xtxDark(service, regs, res, mb, msg, *guardProvider);
+		const char *guard = xtxDark(service, regs, res, mb, msg, *guardProvider, owner.observed);
 		service->setProperty("OffscreenGuard", guard);
 		if (runtime) {
 			char text[96]{};
@@ -146,24 +192,24 @@ const char *xtxInspect(IOService *service, IOService *pci, bool dark, bool vga, 
 	// Never wait for mapper attachment. This property cannot establish DMA safety.
 	service->setProperty("IOMMUParentProperty", pci->getProperty("iommu-parent") ? "present" : "absent");
 	IODeviceMemory *m0 = nullptr, *m5 = nullptr;
-	for (UInt32 i = 0; i < pci->getDeviceMemoryCount(); ++i) {
-		auto m = pci->getDeviceMemoryWithIndex(i);
-		if (!m) continue;
-		switch (m->getTag() & 0xff) {
-		case 0x10: if (m0) return "duplicate-bar0"; m0 = m; break;
-		case 0x24: if (m5) return "duplicate-bar5"; m5 = m; break;
-		}
-	}
+	if (const char *issue = xtxBars(pci, m0, m5)) return issue;
 	if (!m0 || !m0->getLength()) return "missing-bar0";
 	service->setProperty("BAR0Bytes", m0->getLength(), 64);
 	const UInt32 needed = dark ? xtxGuardWords : RP_mmMP0_SMN_C2PMSG_33 + 1;
 	if (!m5 || m5->getLength() < needed * 4) return "short-or-missing-bar5";
-	XtxRanges ranges{pci, m0->getPhysicalAddress(), m5->getPhysicalAddress(), vga};
-	if (dark && !ranges.current()) return "xtx-bar-stale";
+	XtxRanges ranges{pci, m0->getPhysicalAddress(), m5->getPhysicalAddress(), vga,
+	                 m0, m5, m0->getLength(), m5->getLength(), 0, 0};
+	if (dark) {
+		auto dev = OSDynamicCast(IOPCIDevice, pci);
+		if (!dev || !xtxBoard(pci, &ranges.location)) return "xtx-bar-stale";
+		ranges.command = dev->configRead32(4) & 0xffff;
+		if (ranges.command == 0xffff || !ranges.current()) return "xtx-bar-stale";
+	}
 	auto map = m5->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly,
 	                                   0, needed * 4);
 	if (!map) return "bar5-map-failed";
-	Regs regs = {(volatile UInt32 *)map->getVirtualAddress(), needed, m0};
+	if (dark && !ranges.current()) { map->release(); return "board-changed"; }
+	Regs regs = {(volatile UInt32 *)map->getVirtualAddress(), needed, m0, dark ? &ranges : nullptr};
 	const char *status = "invalid-bar5-map";
 	if (regs.base && map->getLength() >= needed * 4) {
 		auto bytes = (uint8_t *)IOMalloc(RP_DISCOVERY_TMR_SIZE);

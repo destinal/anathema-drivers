@@ -72,7 +72,7 @@ static int late(void) { return --late_n < 0; }
 static void file(void)
 {
     static unsigned char a[3 << 20], b[3 << 20];
-    struct nvc_file f = { 0, 0, 0, 0 };
+    struct nvc_file f = { 0, 0, 0, 0, 0 };
     unsigned i;
     long k;
     now = "file";
@@ -87,6 +87,11 @@ static void file(void)
     CHECK(!nvc_file_copy(&f, b, 0, sizeof(a), 0));
     nvc_file_drop(&f, put);
     CHECK(!out && !nvc_file_size(&f) && !f.open);
+    /* asleep, a wake in the background, asleep again without a word: the same memory; gone once the display is on */
+    CHECK(!nvc_file_make(&f, sizeof(a), get, put, never));
+    for (f.keep = 1, i = 0; i < 3; i++) { f.open = 1; CHECK(!nvc_file_copy(&f, a, sizeof(a), 0, 1)); f.open = 0; nvc_file_done(&f, put); CHECK(nvc_file_size(&f) == sizeof(a)); }
+    f.keep = 0; f.open = 1; nvc_file_done(&f, put); CHECK(nvc_file_size(&f) == sizeof(a));
+    f.open = 0; nvc_file_done(&f, put); CHECK(!out && !nvc_file_size(&f));
     for (k = 0; k < 4; k++) { until = k; CHECK(nvc_file_make(&f, sizeof(a), get, put, never) && !out && !f.piece); }        /* no memory at the kth */
     until = -1;
     for (k = 0; k < 3; k++) { late_n = (int)k; CHECK(nvc_file_make(&f, sizeof(a), get, put, late) && !out); }

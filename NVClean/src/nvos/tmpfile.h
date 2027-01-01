@@ -5,7 +5,7 @@
 #define NVCLEAN_TMPFILE_H
 
 #define NVC_FILE_PIECE (1ull << 20)
-struct nvc_file { unsigned char **piece; unsigned long long n, room; int open; };
+struct nvc_file { unsigned char **piece; unsigned long long n, room; int open, keep; };
 
 static inline unsigned long long nvc_file_size(const struct nvc_file *f) { return f->n * NVC_FILE_PIECE; }
 
@@ -17,6 +17,9 @@ static inline void nvc_file_drop(struct nvc_file *f, void (*release)(void *, uns
     f->room = 0;
     f->open = 0;
 }
+
+/* A sleep is over. keep: the next one may come without a word before it (a wake in the background), so the pieces stay for it. */
+static inline void nvc_file_done(struct nvc_file *f, void (*release)(void *, unsigned long long)) { if (!f->open && !f->keep) nvc_file_drop(f, release); }
 
 /* 0: bytes are there. -1: not all of them, and none is kept; stop() says that it takes too long. */
 static inline int nvc_file_make(struct nvc_file *f, unsigned long long bytes, void *(*get)(unsigned long long), void (*release)(void *, unsigned long long),

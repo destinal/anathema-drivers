@@ -8,7 +8,7 @@ sed -n '/^bool AnathemaFB::start(/,/kFBVirtio || hw.kind == kFBSvga || hw.kind =
 printf '\treturn true;\n}\n' >> "$1/fb_parts.inc"
 # the first open shows a group to its accelerator
 sed -n '/^IOReturn AnathemaFB::enableController()/,/^}/p' AnathemaFB.cpp | grep -q '^	showToAccelerator();' || { echo "glue_parts: enableController doesn't show the outputs to the accelerator"; exit 1; }
-for f in showToAccelerator irqFilter mirrorLook flipTick pullLeft monitorBack swapLeft noMonitor probeAsk setAttributeForConnection plugSettled registerForInterruptType unregisterInterrupt getDDCBlock setCursorImage close requestProbe; do
+for f in hardwareSleep hardwareWake dropPicture displayPower darkWakeLook darkWakeOver stillDark showToAccelerator irqFilter mirrorLook flipTick pullLeft monitorBack swapLeft noMonitor probeAsk setAttributeForConnection plugSettled registerForInterruptType unregisterInterrupt getDDCBlock setCursorImage close requestProbe; do
 	sed -n "/^[a-zA-Z0-9_]* AnathemaFB::$f(/,/^}/p" AnathemaFB.cpp > "$1/one.inc"
 	[ -s "$1/one.inc" ] || { echo "glue_parts: no $f in AnathemaFB.cpp"; exit 1; }
 	cat "$1/one.inc" >> "$1/fb_parts.inc"

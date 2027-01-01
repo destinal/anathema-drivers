@@ -294,6 +294,24 @@ int main()
 		}
 		down();
 	}
+	// the same, but macOS wakes in the background and the firmware has lit its own picture (a virtual machine's reset does): dark, however often, then lit as ever.
+	// k & 1: the display slept before; k & 2: the chip answers late
+	for (int k = 0; k < 4; k++) {
+		static char name[48]; snprintf(name, sizeof name, "power stays, lit by the firmware, background %d", k);
+		OK(up(name)); const int l0 = panel().lamp; OK(show(1)); live(300);
+		for (int n = 0; n < 4; n++) {
+			if (k & 1 && n != 2) { OK(amdPower(&h, false)); live(300); }
+			OK(amdRest(&h)); OK(!panel().lamp);
+			pass(100000); cez_reset(chip, 1);
+			if (k & 2) { sw("gone=1"); OK(!amdRise(&h, false)); live(700); sw("gone=0"); live(2500); }
+			else { OK(amdRise(&h, false)); OK(!panel().lamp); }
+			live(300); OK(!panel().lamp); OK(!amdShows(&h));
+			if (n & 1) continue;                            // asleep again without having been lit
+			OK(amdPower(&h, true)); live(700); OK(panel().lamp == l0); OK(amdShows(&h));
+			amdFlipServer(&h, true); OK(show(80 + n)); live(700); OK(seen(80 + n));
+		}
+		amdStop(&h); OK(panel().lamp == l0); down();
+	}
 	{ OK(up("power stays, gone for good")); OK(show(1)); OK(amdRest(&h)); sw("gone=1"); OK(!amdRise(&h, true)); show(2); live(5000); OK(amdRest(&h) == false); OK(!amdRise(&h, true)); down(); }
 	{ OK(up("power stays, back without its mode")); OK(show(1)); OK(amdRest(&h)); sw("dark=1"); const uint32_t w = writes; OK(!amdRise(&h, true)); live(3000); OK(writes == w); down(); }
 	OK(up("asleep while the screen is off")); OK(show(1)); OK(amdPower(&h, false)); amdSleep(&h); OK(amdWake(&h)); OK(panel().lit && panel().lamp); OK(!amdPower(&h, true)); amdFlipServer(&h, true); OK(show(2) && seen(2)); down();
@@ -378,6 +396,27 @@ int main()
 			amdFlipServer(&h, true); live(300); OK(show(50 + n)); live(700); OK(seen(50 + n)); OK(panel().lamp == l0);
 		}
 		amdStop(&h); OK(panel().lamp == l0); down();
+	}
+	// the same, but macOS wakes in the background: dark and no flash of the lamp by us, however often, then lit as ever. k & 1: the display slept before; k & 2: the
+	// sleep was called off; k & 4: the firmware lit nothing this driver knows
+	for (int k = 0; k < 8; k++) {
+		static char name[40]; snprintf(name, sizeof name, "power goes, background %d", k);
+		OK(up(name)); const int l0 = panel().lamp;
+		for (int n = 0; n < 4; n++) {
+			if (k & 1 && n != 2) { OK(amdPower(&h, false)); live(300); }
+			OK(amdSleep(&h, true)); OK(!amdShows(&h));
+			if (!(k & 2)) { pass(100000); cez_reset(chip, 1); }
+			if (k & 4) sw("dark=1");
+			const bool ok = amdWake(&h, false);
+			OK(ok == !(k & 4));
+			if (k & 4) { OK(!amdShows(&h)); sw("dark=0"); break; }
+			live(300); OK(!panel().lamp); OK(!amdShows(&h));
+			if (!(k & 1)) { amdFlipServer(&h, true); show(60 + n); live(1500); OK(!panel().lamp); OK(!amdShows(&h)); }
+			if (n & 1) continue;                            // asleep again without having been lit
+			OK(amdPower(&h, true)); live(300); OK(panel().lamp == l0); OK(amdShows(&h));
+			amdFlipServer(&h, true); OK(show(70 + n)); live(700); OK(seen(70 + n));
+		}
+		amdStop(&h); down();
 	}
 	{ OK(up("power goes, a silent chip")); OK(show(1)); sw("gone=1"); OK(!amdSleep(&h, true)); OK(!amdWake(&h)); sw("gone=0"); down(); }
 
