@@ -114,12 +114,12 @@ int proc_ppid(struct proc *p) { return p->ppid; }
 int proc_isinitproc(struct proc *p) { return p->pid == 1; }
 static struct proc *platform_;
 /* tc: 1 platform code by the trust list, 2 by Apple's certificate (CS_ENTITLEMENTS_VALIDATED) */
-int csproc_get_platform_binary(struct proc *p) { return p == platform_ || p->tc; }
+int csproc_get_platform_binary(struct proc *p) { return p == platform_ || p->tc || p->platform == 2; }
 struct cs_blob *csproc_get_blob(struct proc *p) { static struct cs_blob b[3]; return p->tc ? &b[p->tc] : 0; }
 unsigned int csblob_get_flags(struct cs_blob *b) { return b == csproc_get_blob(&(struct proc){ .tc = 2 }) ? 0x24004300 : 0x24000300; }
 boolean_t proc_is_translated(struct proc *p) { return 0; }
 bool proc_is_rsr(struct proc *p) { return 0; }
-const char *cs_identity_get(struct proc *p) { return p->ident; }
+const char *cs_identity_get(struct proc *p) { return p->platform == 2 ? p->name : p->ident; } /* platform 2: a program of the system, its name its identifier */
 static struct proc *swaps_; /* it execs another program just before somebody asks which one it runs */
 static struct vnode *swaps_to;
 struct vnode *proc_getexecutablevnode(struct proc *p) { if (p == swaps_) p->exe = swaps_to, p->ver++, swaps_ = 0; if (p->exe) p->exe->refs++; return p->exe; }
@@ -202,6 +202,38 @@ int utf8_normalizeOptCaseFoldToUTF8ForPath(const char *s, size_t n, bool cs, cha
     return *ol = n, 0;
 }
 
+/* ---- sandboxd at the other end of host special port 14 ---- */
+static int no_port, send_error, nsent, ncopies;
+static uint8_t sent[512]; /* the last message */
+static uint32_t sent_n;
+void *kernel_map = &no_port;
+int host_get_special_port(void *h, int node, int which, void **port) { assert(node == -1 && which == 14); *port = no_port ? 0 : &no_port; return no_port ? 5 : 0; }
+void *host_priv_self(void) { return &no_port; }
+void ipc_port_release_send(void *p) { assert(p == &no_port); }
+int vm_map_copyin(void *m, uint64_t at, uint64_t n, int destroy, void **copy) { assert(m == kernel_map && !destroy && at && n); ncopies++; *copy = malloc(1); return 0; }
+int mach_msg_send_from_kernel_proper(void *m, uint32_t n) {
+    void *c;
+    assert(!locked && n <= sizeof sent); /* never while a lock is held */
+    memcpy(sent, m, sent_n = n), memcpy(&c, sent + 0x24, 8), free(c), ncopies--, nsent++;
+    return send_error;
+}
+int task_info(task_t t, uint32_t f, void *o, uint32_t *n) {
+    struct proc *p = (struct proc *)t;
+    assert(f == 15 && *n == 8);
+    uint32_t a[8] = { (uint32_t)p->uid, (uint32_t)p->uid, 20, (uint32_t)p->uid, 20, (uint32_t)p->pid, 7, (uint32_t)p->ver };
+    return memcpy(o, a, sizeof a), 0;
+}
+static int (*while_asleep)(void); /* what happens meanwhile; its value is the sleep's */
+static int wakes;
+int msleep(void *c, lck_mtx_t *l, int pri, const char *w, struct timespec *ts) {
+    assert(l->held && (pri & 0x100) && ts && ts->tv_sec); /* a signal ends it, and it looks at the clock */
+    lck_mtx_unlock(l);
+    int e = while_asleep ? while_asleep() : 35;
+    lck_mtx_lock(l);
+    return e;
+}
+void wakeup(void *c) { wakes++; }
+
 /* ---- the rest ---- */
 static void (*in_copyin)(void); /* runs in the middle of the copyin of in_copyin_at */
 static const void *in_copyin_at;
@@ -218,7 +250,8 @@ int copyinstr(const user_addr_t u, void *k, size_t n, size_t *d) {
     return *d = n, ENAMETOOLONG; /* as the kernel leaves it */
 }
 int copyoutstr(const void *k, user_addr_t u, size_t n, size_t *d) { size_t l = strlen(k) + 1; if (l > n) return ENAMETOOLONG; memcpy((void *)u, k, l); return *d = l, 0; }
-uint64_t mach_absolute_time(void) { static uint64_t t; return t += 1000000; }
+static uint64_t clock_;
+uint64_t mach_absolute_time(void) { return clock_ += 1000000; }
 static char out_[1 << 20];
 static size_t outn;
 static int plines;
@@ -1509,6 +1542,198 @@ static void test_signal_self(void) {
     anx_enforce = was;
 }
 
+/* ---- asking before Documents, Desktop, Downloads (ask.h) ---- */
+static struct proc *sbd;
+static int answer_, tickles;
+static int32_t sent_id(void) { int32_t i; memcpy(&i, sent + 0x5c, 4); return i; }
+static uint32_t at32(uint32_t o) { uint32_t v; memcpy(&v, sent + o, 4); return v; }
+static int verdict(struct proc *p, int32_t id, int32_t v) { int32_t a[4] = { id, 0, v, 0 }; return call(p, 33, a); }
+static int says(void) { assert(!verdict(sbd, sent_id(), answer_)); return 0; }
+static int silent(void) { clock_ += 1000000000ull; return 35; } /* a second goes by */
+static int thinks(void) { /* the question stands on the screen for 100 s, then the answer */
+    int32_t a[2] = { sent_id(), 0 };
+    clock_ += 1000000000ull;
+    if (tickles++ < 100) { if (tickles % 10 == 0) assert(!call(sbd, 41, a)); return 35; }
+    return says();
+}
+static int signalled(void) { return EINTR; }
+static int changes_then_says(void) { assert(!call(sbd, 40, 0)); return says(); }
+static int accesses(struct proc *p, struct vnode *v) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_access(0, v, 0, 2 << 6); cur = o; assert(!locked); return e; }
+/* copyfile(2), clonefile(2), link(2): src is read, old is what the copy writes over */
+static int copies(struct proc *p, struct vnode *src, struct vnode *old) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_copyfile(0, V, 0, old, 0, src, 0, 0, 0, 0); cur = o; assert(!locked); return e; }
+static int clones(struct proc *p, struct vnode *src) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_clone(0, V, 0, src, 0, 0); cur = o; assert(!locked); return e; }
+static int links(struct proc *p, struct vnode *src) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_link(0, V, 0, src, 0, 0); cur = o; assert(!locked); return e; }
+static int open_e(struct proc *p, struct vnode *v) { struct proc *o = cur; cur = p; int e = anx_v_open(0, v, 0, ANX_FREAD); cur = o; assert(!locked); return e; }
+/* Quarantine: the program that answers for a process is the one its `exe` name says, else itself */
+struct resp { uint8_t id[23]; int refs; };
+static struct resp resp_[4];
+static struct proc *resp_p[8]; static int resp_i[8], nresp;
+static int resp_for(struct proc *p, int fl, void **out) { for (int i = 0; i < nresp; i++) if (resp_p[i] == p) return resp_[resp_i[i]].refs++, *out = &resp_[resp_i[i]], 0; return ENOMEM; }
+static void resp_release(void *r) { ((struct resp *)r)->refs--; }
+static void *resp_pid(void *r, int which) { return which ? 0 : ((struct resp *)r)->id; }
+static void runs_for(struct proc *p, int i) { resp_p[nresp] = p, resp_i[nresp++] = i, resp_[i].id[0] = (uint8_t)(i + 1); }
+
+static void test_ask(void) {
+    int n0;
+    struct vnode *d = mkfile("/Users/u/Documents", VDIR), *f = mkfile("/Users/u/Documents/a.txt", VREG), *big = mkfile("/USERS/u/DOCUMENTS/B.txt", VREG),
+                 *desk = mkfile("/Users/u/Desktop/x", VREG), *home = mkfile("/Users/u/DocumentsX/x", VREG), *own = mkfile("/Users/u/Documents/Own.txt", VREG),
+                 *data = mkfile("/System/Volumes/Data/Users/u/Downloads/z", VREG), *shared = mkfile("/Users/Shared/Documents/x", VREG);
+    void *was0 = anx_resp[0], *was2 = anx_resp[2], *was8 = anx_resp[8];
+    anx_resp[0] = resp_for, anx_resp[2] = resp_release, anx_resp[8] = resp_pid;
+    anx_ask_mode = ANX_ASK_ON;
+    sbd = mkproc("com.apple.sandboxd", 0);
+    sbd->platform = 2, sbd->ents[0] = "com.apple.private.security.sandbox-user-authority";
+    struct proc *app = mkproc("app", 501), *child = mkproc("ls", 501), *other = mkproc("other", 501), *u2 = mkproc("app", 502), *root = mkproc("daemon", 0);
+    runs_for(app, 0), runs_for(child, 0), runs_for(other, 1), runs_for(u2, 0), runs_for(root, 2);
+    child->platform = 1;
+
+    /* before any user is logged in nobody is asked */
+    while_asleep = says, answer_ = 1, nsent = 0;
+    assert(!open_e(root, f) && !nsent);
+
+    /* sandboxd has never answered: allowed after 5 s, said in the log, then a minute without trying; the program isn't told apart */
+    while_asleep = silent;
+    uint64_t t0 = clock_;
+    outn = 0;
+    assert(!open_e(app, f) && nsent == 1 && (clock_ - t0) / 1000000000ull >= 5 && (clock_ - t0) / 1000000000ull <= 7 && strstr(out_, "ASK FAILED") && !anx_ask_waits);
+    t0 = clock_;
+    assert(!open_e(app, f) && !open_e(other, d) && nsent == 1 && clock_ - t0 < 1000000000ull && anx_ask_st.unproven == 3);
+    clock_ += 61000000000ull;
+    no_port = 1; /* sandboxd's port isn't there */
+    assert(!open_e(app, f) && nsent == 1 && !anx_ask_waits && !ncopies);
+    no_port = 0, clock_ += 61000000000ull;
+    send_error = 1;
+    assert(!open_e(app, f) && nsent == 2 && !anx_ask_waits && !ncopies);
+    send_error = 0, clock_ += 61000000000ull;
+
+    /* the question, answered with no: refused; remembered for the program with all it starts, not for other programs and users */
+    while_asleep = says, nsent = 0;
+    assert(open_e(app, f) == EPERM && nsent == 1 && !anx_ask_waits);
+    assert(at32(0) == 0x80000011 && at32(4) == sent_n && at32(0x1c) == 0x13392f78 && at32(0x20) == 1 && at32(0x30) == 16);
+    assert(at32(0x3c) == 501 && at32(0x3c + 20) == (uint32_t)app->pid && at32(0x3c + 28) == (uint32_t)app->ver);
+    assert(at32(0x64) == 39 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDocumentsFolder") && sent_n == 0x68 + 40 + 8 && at32(sent_n - 8) == 1 && at32(sent_n - 4) == 16);
+    assert(open_e(app, d) == EPERM && open_e(app, big) == EPERM && open_e(child, f) == EPERM && accesses(app, f) == EPERM && nsent == 1);
+    answer_ = 0;
+    assert(!open_e(app, desk) && nsent == 2 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDesktopFolder")); /* a place of its own */
+    assert(!open_e(other, f) && nsent == 3 && !open_e(u2, f) && nsent == 4 && !open_e(other, d) && nsent == 4);
+    assert(!open_e(other, data) && nsent == 5 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDownloadsFolder"));
+    assert(!open_e(app, home) && !open_e(app, shared) && nsent == 5);
+    /* a program of the system counts for itself: the Terminal's no isn't its no, its yes not the Terminal's yes */
+    child->platform = 2;
+    assert(!open_e(child, f) && nsent == 6 && open_e(app, f) == EPERM && nsent == 6);
+
+    /* System Settings changed something: all is asked again */
+    assert(!call(sbd, 40, 0) && !open_e(app, f) && nsent == 7 && !open_e(app, f) && nsent == 7);
+    /* ... also while a question is on its way: its answer holds once, but isn't kept */
+    assert(!call(sbd, 40, 0));
+    while_asleep = changes_then_says;
+    assert(!open_e(app, f) && nsent == 8);
+    while_asleep = says, answer_ = 1;
+    assert(open_e(app, f) == EPERM && nsent == 9);
+
+    /* access(2) only looks: no question; undecided is yes and stays so, but isn't taken for an answer to an open */
+    assert(!call(sbd, 40, 0));
+    answer_ = 0x60;
+    assert(!accesses(app, f) && nsent == 10 && at32(sent_n - 8) == 0 && !accesses(app, f) && nsent == 10);
+    answer_ = 1;
+    assert(open_e(app, f) == EPERM && nsent == 11 && at32(sent_n - 8) == 1 && accesses(app, f) == EPERM && nsent == 11);
+
+    /* what the program makes is its own, its folder with what is in it; not another program's */
+    struct proc *o = cur;
+    cur = app;
+    anx_k_vnode_notify_create(0, 0, 0, 0, 0, (uintptr_t)own);
+    cur = o;
+    assert(!open_e(app, own) && open_e(app, f) == EPERM && nsent == 11);
+    assert(open_e(root, own) == EPERM && nsent == 12); /* after a login root is asked about like the rest */
+
+    assert(!open_e(child, own)); /* a program of the system run by it (the Terminal's cat) reads it too */
+    n0 = nsent;
+
+    /* a question that stands for 100 s: sandboxd says so every 10, the program waits on */
+    assert(!call(sbd, 40, 0));
+    while_asleep = thinks, tickles = 0, answer_ = 0, t0 = clock_;
+    assert(!open_e(app, f) && nsent == n0 + 1 && clock_ - t0 > 99000000000ull);
+
+    /* no answer once it has answered before: refused after 30 s, not remembered, and not everybody waits 30 s in turn */
+    assert(!call(sbd, 40, 0));
+    while_asleep = silent, t0 = clock_, outn = 0;
+    assert(open_e(app, f) == EPERM && nsent == n0 + 2 && clock_ - t0 >= 30000000000ull && clock_ - t0 < 33000000000ull && strstr(out_, "ASK FAILED"));
+    t0 = clock_;
+    assert(open_e(app, f) == EPERM && nsent == n0 + 2 && clock_ - t0 < 1000000000ull && anx_ask_st.lost == 2 && !anx_ask_waits);
+    clock_ += 11000000000ull, while_asleep = says;
+    assert(!open_e(app, f) && nsent == n0 + 3);
+
+    /* a file handed on in an extension (open panel, drag and drop, a document's app): the one who consumes it isn't asked.
+     * The user's intent counts, and an issuer that has the place itself; an app cannot help itself or another that way */
+    {
+        struct vnode *pick = mkfile("/Users/u/Documents/Pick.txt", VREG), *help = mkfile("/Users/u/Documents/help.txt", VREG);
+        struct proc *panel = mkproc("panel", 501), *finder = mkproc("finder", 501), *evil = mkproc("evil", 501);
+        uint64_t h;
+        panel->platform = finder->platform = 2, panel->ents[0] = "com.apple.private.security.user-intent-authority";
+        runs_for(evil, 3);
+        const int asks = nsent;
+        answer_ = 1;
+        assert(open_e(evil, pick) == EPERM);
+        assert(!issue(panel, ANX_EXT_FILE, pick->path, ANX_XI_INTENT | ANX_XI_PID | ANX_XI_PIDVER, evil->pid, evil->ver) && !consume(evil, &h));
+        assert(!open_e(evil, pick) && open_e(evil, f) == EPERM); /* this file only */
+        /* no answer of its own that says yes (here: refused, then undecided): no use to anybody */
+        assert(!issue(evil, ANX_EXT_FILE, help->path, 0, 0, 0) && !consume(evil, &h) && open_e(evil, help) == EPERM);
+        assert(!call(sbd, 40, 0)), answer_ = 0x60;
+        assert(!issue(evil, ANX_EXT_FILE, help->path, 0, 0, 0) && at32(sent_n - 8) == 0 && !consume(evil, &h));
+        answer_ = 1;
+        assert(open_e(evil, help) == EPERM);
+        /* the Finder may read there, so what it opens an app with is that app's */
+        answer_ = 0;
+        assert(!issue(finder, ANX_EXT_FILE, help->path, 0, 0, 0) && !consume(evil, &h) && !open_e(evil, help) && open_e(evil, f) == EPERM);
+        assert(nsent == asks + 4);
+        nsent = asks, answer_ = 0;
+        exits(panel), exits(finder), exits(evil);
+    }
+
+    /* a signal ends the wait, nothing is remembered; the late verdict finds nobody */
+    assert(!call(sbd, 40, 0));
+    while_asleep = signalled;
+    assert(open_e(app, f) == EINTR && nsent == n0 + 4 && !anx_ask_waits && verdict(sbd, sent_id(), 0) == ESRCH);
+    while_asleep = says, answer_ = 1;
+    assert(open_e(app, f) == EPERM && nsent == n0 + 5);
+    /* a copy, a clone or a link of the file is no way around the no, nor is writing over it with a copy */
+    assert(copies(app, f, 0) == EPERM && copies(app, V, f) == EPERM && clones(app, f) == EPERM && links(app, f) == EPERM);
+    assert(!copies(app, V, 0) && !clones(app, V) && !links(app, V) && nsent == n0 + 5);
+
+    /* who may answer: sandboxd. Not another program of the system, not one that only says it has the right */
+    int32_t a[4] = { 1, 1, 0, 0 };
+    assert(verdict(app, 1, 0) == EPERM && call(app, 40, 0) == EPERM && call(app, 41, a) == EPERM);
+    other->ents[0] = "com.apple.private.security.sandbox-user-authority";
+    assert(verdict(other, 1, 0) == EPERM && verdict(child, 1, 0) == EPERM);
+    other->ents[0] = 0;
+    assert(call(sbd, 33, a) == 84 && verdict(sbd, 1, -35) == EINVAL && verdict(sbd, 99999, 0) == ESRCH);
+
+    /* nobody asks about sandboxd itself, launchd, and what the answer depends on */
+    sbd->uid = 501;
+    assert(!open_e(sbd, f) && nsent == n0 + 5);
+    sbd->uid = 0;
+
+    /* report: says it once, asks nobody, refuses nobody */
+    anx_ask_mode = ANX_ASK_REPORT, memset(anx_ask_cache, 0, sizeof anx_ask_cache);
+    outn = 0, anx_ask_st.would = 0;
+    assert(!open_e(app, f) && !open_e(app, f) && nsent == n0 + 5 && strstr(out_, "would ask about app") && anx_ask_st.would == 1);
+    char m[2] = "0", b[500];
+    struct sysctl_req q = { b, sizeof b, 0, m };
+    cur = root;
+    assert(anx_sysctl_ask(0, 0, 0, &q) == EPERM); /* not looser while macOS runs */
+    m[0] = '2';
+    assert(!anx_sysctl_ask(0, 0, 0, &q) && anx_ask_mode == ANX_ASK_ON);
+    cur = o, q.newptr = 0;
+    assert(!anx_sysctl_ask(0, 0, 0, &q) && strstr(b, "on service=answers looked="));
+    anx_ask_mode = ANX_ASK_OFF;
+    assert(!open_e(app, f) && nsent == n0 + 5);
+    for (int i = 0; i < 4; i++) assert(!resp_[i].refs);
+    assert(!ncopies);
+    anx_resp[0] = was0, anx_resp[2] = was2, anx_resp[8] = was8, while_asleep = 0;
+    for (int i = 0; i < nproc_; i++) assert(!P[i].refs);
+    exits(sbd), exits(app), exits(child), exits(other), exits(u2), exits(root);
+}
+
 int main(void) {
     const int own_default = anx_enforce_own;
     cur = mkproc("kernel_task", 0);
@@ -1534,7 +1759,7 @@ int main(void) {
     assert(on_screen && slept >= 30000 && strstr(out_, "app protection (AnathemaSandbox) did not start, error 17") && strstr(out_, "anathema.summyt.net/help"));
     reg_error = 0;
     /* the real one; two programs are enforced */
-    bootargs = "ansb_enforce=1 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
+    bootargs = "ansb_enforce=1 ansb_ask=2 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
     anx_off = 0, anx_eval_on = anx_enforce_self = 1, anx_conf.ops = anx_ops, anx_L = (struct anx_log){ 0 };
     /* the sum arrives as it was given: 2 is not 1 */
     static const char *const sums[] = { "ansb_enforce_own=0", "ansb_enforce_own=1", "ansb_enforce_own=2", "ansb_enforce_own=3", "ansb_enforce_own=2" /* with ansb_eval=0 */, "ansb_enforce_own=7" };
@@ -1550,6 +1775,8 @@ int main(void) {
     }
     bootargs = real, anx_enforce_own = 0, anx_eval_on = 1;
     assert(!anx_sbx_start(0, 0) && reg == anx_ops && anx_eval_on && reg[158] == (const void *)anx_fork_check);
+    assert(anx_ask_mode == ANX_ASK_ON);
+    anx_ask_mode = ANX_ASK_OFF; /* until test_ask */
     test_exec_names();
     test_exec_line();
     test_reinit();
@@ -1578,6 +1805,7 @@ int main(void) {
     test_map();
     test_sysctls();
     test_long_container();
+    test_ask();
     test_full_log();
     /* nothing is left but the last profile, the entries put by for forks and the shared buffers */
     while (anx_P.spare) { struct anx_proc *e = anx_P.spare; anx_P.spare = e->next; anx_mem_free(e, sizeof *e); }

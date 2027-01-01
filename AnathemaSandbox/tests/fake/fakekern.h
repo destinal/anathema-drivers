@@ -7,7 +7,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include <sys/types.h>
+#include <time.h>
 
 typedef int boolean_t, kern_return_t;
 #define KERN_SUCCESS 0
@@ -92,7 +94,9 @@ typedef char *caddr_t_;
 #define SF_NOUNLINK 0x100000
 uint32_t proc_platform(struct proc *p);
 
-struct sysctl_req { char *out; size_t cap, len; };
+struct sysctl_req { char *out; size_t cap, len; const void *newptr; };
+#define SYSCTL_IN(req, p, n) (memcpy(p, (req)->newptr, n), 0)
+#define CTLFLAG_ANYBODY 0x100
 struct sysctl_oid { int (*handler)(struct sysctl_oid *, void *, int, struct sysctl_req *); };
 int fk_out(struct sysctl_req *req, const void *p, size_t n);
 #define SYSCTL_OUT(req, p, n) fk_out(req, p, n)

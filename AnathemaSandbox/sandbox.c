@@ -860,16 +860,37 @@ static int anx_file(const int *ops, int nops, struct vnode *vp, const char *name
     return anx_file_as(0, 0, ops, nops, vp, name, nlen, vtype);
 }
 
+/* the user a process runs as */
+static uint32_t anx_uid(struct proc *p) {
+    kauth_cred_t c = kauth_cred_proc_ref(p);
+    const uint32_t u = kauth_cred_getuid(c);
+    kauth_cred_unref(&c);
+    return u;
+}
+/* Quarantine's functions about the program that answers for a process (sandbox_set_responsibility_functions) */
+typedef void *(*anx_resp_ptr_fn)(void *identity);
+typedef void *(*anx_resp_pid_fn)(void *identity, int which);
+static void *anx_resp[ANX_RESP_SLOTS];
+static int anx_resp_set;
+
+static int anx_off; /* below */
+#include "ask.h"
+
 #define ANX_FREAD 0x1
 #define ANX_FWRITE 0x2
 #define ANX_O_CREAT 0x200
 #define ANX_O_TRUNC 0x400
-static int anx_v_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc) {
+static int anx_s_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc) {
     if (!anx_eval_on) return anx_h_vnode_check_open((uint64_t)cred, (uint64_t)vp, (uint64_t)label, (uint64_t)acc, 0, 0);
     int ops[2], n = 0;
     if (acc & ANX_FREAD) ops[n++] = ANX_OP_FILE_READ_DATA;
     if (acc & (ANX_FWRITE | ANX_O_CREAT | ANX_O_TRUNC)) ops[n++] = ANX_OP_FILE_WRITE_DATA;
     return n ? anx_file(ops, n, vp, 0, 0, 0) : 0;
+}
+/* the program's own sandbox first: what it refuses never raises a question. O_EVTONLY asks too (27.3) */
+static int anx_v_open(kauth_cred_t cred, struct vnode *vp, void *label, int acc) {
+    int e = anx_s_open(cred, vp, label, acc);
+    return e ? e : anx_ask_file(vp, 1);
 }
 static int anx_v_create(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct componentname *cnp,
                         struct vnode_attr *vap) {
@@ -878,14 +899,19 @@ static int anx_v_create(kauth_cred_t cred, struct vnode *dvp, void *dlabel, stru
     int t = vap && VATTR_IS_ACTIVE(vap, va_type) ? (int)vap->va_type : 1;
     return cnp ? anx_file(ops, 1, dvp, cnp->cn_nameptr, cnp->cn_namelen, t >= 1 && t <= 7 ? t : 0) : 0;
 }
-static int anx_v_unlink(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
+static int anx_s_unlink(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
                         struct componentname *cnp) {
     if (!anx_eval_on) return anx_h_vnode_check_unlink((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)vp, (uint64_t)label, (uint64_t)cnp);
     static const int ops[] = { ANX_OP_FILE_WRITE_UNLINK };
     return anx_file(ops, 1, vp, 0, 0, 0);
 }
+static int anx_v_unlink(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
+                        struct componentname *cnp) {
+    int e = anx_s_unlink(cred, dvp, dlabel, vp, label, cnp);
+    return e ? e : anx_ask_file(vp, 1);
+}
 /* rename: the source goes away (unlink), the destination is created, and replaced (unlink) when it exists */
-static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
+static int anx_s_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
                         struct componentname *cnp, struct vnode *tdvp, void *tdlabel, struct vnode *tvp, void *tlabel,
                         struct componentname *tcnp) {
     if (!anx_eval_on) return anx_h_vnode_check_rename((uint64_t)cred, (uint64_t)dvp, (uint64_t)dlabel, (uint64_t)vp, (uint64_t)label, (uint64_t)cnp);
@@ -893,6 +919,14 @@ static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, stru
     int e = anx_file(src, 1, vp, 0, 0, 0);
     if (!e && tcnp) e = anx_file(dst, tvp ? 2 : 1, tdvp, tcnp->cn_nameptr, tcnp->cn_namelen, anx_vtype(vp));
     return e;
+}
+/* moving something into such a folder is free, as making a file there; taking it out or putting it over a file isn't */
+static int anx_v_rename(kauth_cred_t cred, struct vnode *dvp, void *dlabel, struct vnode *vp, void *label,
+                        struct componentname *cnp, struct vnode *tdvp, void *tdlabel, struct vnode *tvp, void *tlabel,
+                        struct componentname *tcnp) {
+    int e = anx_s_rename(cred, dvp, dlabel, vp, label, cnp, tdvp, tdlabel, tvp, tlabel, tcnp);
+    if (!e) e = anx_ask_file(vp, 1);
+    return e || !tvp ? e : anx_ask_file(tvp, 1);
 }
 /* ---- exec: the posix_spawn "Sandbox" attribute (spec/17 §1) ----
  * xpcproxy passes it when it starts a launchd job that has a sandbox profile or container (app extensions:
@@ -1059,11 +1093,15 @@ static int anx_v_exec(kauth_cred_t cred, struct vnode *vp, struct vnode *scriptv
     static const int ops[] = { ANX_OP_PROCESS_EXEC };
     return anx_file(ops, 1, vp, 0, 0, 0);
 }
-static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label) {
+static int anx_s_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label) {
     if (!anx_eval_on) return anx_h_vnode_check_truncate((uint64_t)active, (uint64_t)file, (uint64_t)vp, (uint64_t)label, 0, 0);
     if (file) return 0; /* ftruncate: the open was asked. 27.3 lets a program that may only create files size the one it made */
     static const int ops[] = { ANX_OP_FILE_WRITE_DATA };
     return anx_file(ops, 1, vp, 0, 0, 0);
+}
+static int anx_v_truncate(kauth_cred_t active, kauth_cred_t file, struct vnode *vp, void *label) {
+    int e = anx_s_truncate(active, file, vp, label);
+    return e || file ? e : anx_ask_file(vp, 1);
 }
 
 /* mmap of a file. dyld maps a library's code this way, so this is what stops one from a folder the profile does not name.
@@ -1079,17 +1117,38 @@ static int anx_f_mmap(kauth_cred_t cred, struct fileglob *fg, void *label, int p
 static struct proc *anx_find(int pid, uint64_t id, int check_id);
 #include "given.h"
 
+/* these only ask about the user's folders (ask.h), after the profile of a program held through sandbox-exec (given.h) */
+#define ANX_ASK_HOOK(hook, args, pass, vp, ask) \
+    static int anx_k_##hook args { int e_ = anx_g_##hook pass; return e_ ? e_ : anx_ask_file(vp, ask); }
+/* two files, either may be missing: both are asked about */
+#define ANX_ASK_HOOK2(hook, args, pass, v1, v2) \
+    static int anx_k_##hook args { int e_ = anx_g_##hook pass; if (!e_) e_ = anx_ask_file(v1, 1); return e_ ? e_ : anx_ask_file(v2, 1); }
+ANX_ASK_HOOK(vnode_check_getextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u), (c, vp, l, n, u), vp, 1)
+ANX_ASK_HOOK(vnode_check_setextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n, void *u), (c, vp, l, n, u), vp, 1)
+ANX_ASK_HOOK(vnode_check_deleteextattr, (kauth_cred_t c, struct vnode *vp, void *l, const char *n), (c, vp, l, n), vp, 1)
+ANX_ASK_HOOK(vnode_check_setacl, (kauth_cred_t c, struct vnode *vp, void *l, void *a), (c, vp, l, a), vp, 1)
+ANX_ASK_HOOK(vnode_check_setattrlist, (kauth_cred_t c, struct vnode *vp, void *l, struct attrlist *a), (c, vp, l, a), vp, 1)
+ANX_ASK_HOOK(vnode_check_setflags, (kauth_cred_t c, struct vnode *vp, void *l, unsigned long f), (c, vp, l, f), vp, 1)
+ANX_ASK_HOOK(vnode_check_setmode, (kauth_cred_t c, struct vnode *vp, void *l, mode_t m), (c, vp, l, m), vp, 1)
+ANX_ASK_HOOK(vnode_check_setowner, (kauth_cred_t c, struct vnode *vp, void *l, uid_t u, gid_t g), (c, vp, l, u, g), vp, 1)
+ANX_ASK_HOOK(vnode_check_setutimes, (kauth_cred_t c, struct vnode *vp, void *l, struct timespec a, struct timespec m), (c, vp, l, a, m), vp, 1)
+/* access(2) never raises the question: yes while nobody has decided, no once the user has said no (27.3) */
+ANX_ASK_HOOK(vnode_check_access, (kauth_cred_t c, struct vnode *vp, void *l, int m), (c, vp, l, m), vp, 0)
+/* the source of a link, a clone, a copy; a copy may also write over a file that is there (tvp) */
+ANX_ASK_HOOK(vnode_check_link, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *vp, void *l, struct componentname *n), (c, dvp, dl, vp, l, n), vp, 1)
+ANX_ASK_HOOK(vnode_check_clone, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *vp, void *l, struct componentname *n), (c, dvp, dl, vp, l, n), vp, 1)
+ANX_ASK_HOOK2(vnode_check_copyfile, (kauth_cred_t c, struct vnode *dvp, void *dl, struct vnode *tvp, void *tl, struct vnode *vp, void *l, struct componentname *n, mode_t m, int f),
+              (c, dvp, dl, tvp, tl, vp, l, n, m, f), vp, tvp)
+ANX_ASK_HOOK2(vnode_check_exchangedata, (kauth_cred_t c, struct vnode *a, void *al, struct vnode *b, void *bl), (c, a, al, b, bl), a, b)
+ANX_ASK_HOOK2(vnode_check_swap, (kauth_cred_t c, struct vnode *a, void *al, struct vnode *b, void *bl), (c, a, al, b, bl), a, b)
+static int anx_k_vnode_notify_create(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5) {
+    anx_ask_made((struct vnode *)a5);
+    return anx_h_vnode_notify_create(a0, a1, a2, a3, a4, a5);
+}
+
 /* ---- call 0: load a profile ---- */
 static struct anx_prof *anx_last; /* the last profile loaded, for sysctl security.mac.sandbox.profile */
 static int anx_profile_pid;
-
-/* the user a process runs as */
-static uint32_t anx_uid(struct proc *p) {
-    kauth_cred_t c = kauth_cred_proc_ref(p);
-    const uint32_t u = kauth_cred_getuid(c);
-    kauth_cred_unref(&c);
-    return u;
-}
 
 /* copies in and parses len bytes at ub, or finds the loaded profile with the same bytes; one reference for the
  * caller. NULL with *err (and why for EINVAL). */
@@ -1814,7 +1873,8 @@ static int anx_ext_issue_call(struct proc *p, const uint64_t *a) {
     if (vp) vnode_put(vp);
     size_t n = 0;
     if (!e) {
-        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type, anx_ext_token_flags(r.flags), r.pid, r.pidver, cls, strlen(cls),
+        n = anx_token_make(anx_ext_key, tok, ANX_TOKEN_MAX, type,
+                           anx_ext_token_flags(r.flags) | (type == ANX_EXT_FILE ? anx_ask_vouch(p, dp, !!(r.flags & ANX_XI_INTENT)) : 0), r.pid, r.pidver, cls, strlen(cls),
                            dp, dp ? strlen(dp) : 0);
         if (!n) e = ENAMETOOLONG;
         else if (copyout(tok, a[4], n + 1)) e = EFAULT;
@@ -1859,6 +1919,7 @@ static int anx_ext_consume_call(struct proc *p, const uint64_t *a) {
         if (anx_ext_bind) goto out;
         e = 0;
     }
+    anx_ask_token(p, &k); /* also a program without a sandbox gets the file that way (ask.h) */
     if (!boxed) {
     unboxed:
         /* 27.3 says handle 0 here. Some programs take 0 for a failure (sharingd asks again and again): they get a handle
@@ -2206,6 +2267,7 @@ int anx_sbx_syscall(struct proc *p, int call, user_addr_t arg) {
         return 0;
     }
     if (call == 4) return anx_container_path(p, arg);
+    if (anx_ask_mode != ANX_ASK_OFF && (call == 33 || call == 40 || call == 41)) return anx_ask_call(p, call, arg);
     if (call == 51 && anx_eval_on) return anx_spawnattrs_query(p, arg);
     if (call == 75 && anx_eval_on) return anx_register_app_container(p, arg);
     if (call == 66) return anx_set_container(p, arg);
@@ -2299,10 +2361,6 @@ static void anx_export_note(int id, uint64_t sub, const char *name, const char *
     anx_note(ANX_EXPORT, id, sub, name, args, answer, ans);
 }
 
-typedef void *(*anx_resp_ptr_fn)(void *identity);
-typedef void *(*anx_resp_pid_fn)(void *identity, int which);
-static void *anx_resp[ANX_RESP_SLOTS];
-static int anx_resp_set;
 
 /* Called once, from Quarantine's policy_init, with a 16-pointer table on its stack: the first 15 are copied (the
  * table itself does not outlive the call), and only the first registration counts. */
@@ -2467,6 +2525,42 @@ static int anx_sysctl_profile SYSCTL_HANDLER_ARGS {
 SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, profile, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
             anx_sysctl_profile, "S", "");
 
+/* the questions before the user's folders: mode, counters. "2" makes it stricter while macOS runs (tests); never looser */
+static int anx_sysctl_ask SYSCTL_HANDLER_ARGS {
+    if (req->newptr) {
+        int v = 0;
+        if (proc_suser(current_proc())) return EPERM;
+        char c[2] = { 0 };
+        int e = SYSCTL_IN(req, c, 1);
+        if (e) return e;
+        v = c[0] - '0';
+        if (v < anx_ask_mode || v > ANX_ASK_ON || anx_off) return EPERM;
+        if (v != anx_ask_mode) {
+            lck_mtx_lock(anx_Al);
+            __builtin_memset(anx_ask_cache, 0, sizeof anx_ask_cache);
+            lck_mtx_unlock(anx_Al);
+            anx_ask_mode = v;
+        }
+        return 0;
+    }
+    char b[400];
+    const uint32_t *v = &anx_ask_st.looked;
+    static const char *const names[] = { "looked", "asked", "sent", "allowed", "denied", "unproven", "lost", "interrupted", "would", "granted", "waiting" };
+    _Static_assert(sizeof names / sizeof names[0] == sizeof anx_ask_st / 4, "a name per counter");
+    size_t at = anx_strlcpy(b, anx_ask_mode == ANX_ASK_ON ? "on" : anx_ask_mode ? "report" : "off", sizeof b);
+    at = anx_cat(b, sizeof b, at, anx_ask_proven ? " service=answers" : " service=no-answer-yet");
+    for (unsigned i = 0; i < sizeof names / sizeof names[0]; i++) {
+        at = anx_cat(b, sizeof b, at, " ");
+        at = anx_cat(b, sizeof b, at, names[i]);
+        at = anx_cat(b, sizeof b, at, "=");
+        at += anx_fmt_u(b + at, sizeof b - at, __atomic_load_n(&v[i], __ATOMIC_RELAXED));
+    }
+    at = anx_cat(b, sizeof b, at, "\n");
+    return SYSCTL_OUT(req, b, at + 1);
+}
+SYSCTL_PROC(_security_mac_sandbox, OID_AUTO, ask, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, 0, 0, anx_sysctl_ask,
+            "A", "AnathemaSandbox: asking before the user's folders: mode and counters");
+
 /* mpo_policy_initbsd: sysctls exist from here on, before launchd */
 static void anx_initbsd(void *conf) {
     sysctl_register_oid(&sysctl__security_mac_sandbox);
@@ -2475,6 +2569,7 @@ static void anx_initbsd(void *conf) {
     sysctl_register_oid(&sysctl__security_mac_sandbox_unimpl_serial);
     sysctl_register_oid(&sysctl__security_mac_sandbox_denies);
     sysctl_register_oid(&sysctl__security_mac_sandbox_eval);
+    sysctl_register_oid(&sysctl__security_mac_sandbox_ask);
     sysctl_register_oid(&sysctl__security_mac_sandbox_profile_pid);
     sysctl_register_oid(&sysctl__security_mac_sandbox_profile);
     sysctl_register_oid(&sysctl__security_mac_sandbox_signal_target);
@@ -2509,24 +2604,24 @@ static const void *const anx_ops[512] = {
     [281] = (const void *)anx_g_vnode_check_stat,
     [259] = (const void *)anx_g_vnode_check_getattrlist,
     [265] = (const void *)anx_g_vnode_check_listextattr,
-    [252] = (const void *)anx_g_vnode_check_access,
-    [260] = (const void *)anx_g_vnode_check_getextattr,
-    [276] = (const void *)anx_g_vnode_check_setextattr,
-    [256] = (const void *)anx_g_vnode_check_deleteextattr,
-    [275] = (const void *)anx_g_vnode_check_setattrlist,
-    [277] = (const void *)anx_g_vnode_check_setflags,
-    [278] = (const void *)anx_g_vnode_check_setmode,
-    [279] = (const void *)anx_g_vnode_check_setowner,
-    [280] = (const void *)anx_g_vnode_check_setutimes,
-    [320] = (const void *)anx_g_vnode_check_setacl,
+    [252] = (const void *)anx_k_vnode_check_access,
+    [260] = (const void *)anx_k_vnode_check_getextattr,
+    [276] = (const void *)anx_k_vnode_check_setextattr,
+    [256] = (const void *)anx_k_vnode_check_deleteextattr,
+    [275] = (const void *)anx_k_vnode_check_setattrlist,
+    [277] = (const void *)anx_k_vnode_check_setflags,
+    [278] = (const void *)anx_k_vnode_check_setmode,
+    [279] = (const void *)anx_k_vnode_check_setowner,
+    [280] = (const void *)anx_k_vnode_check_setutimes,
+    [320] = (const void *)anx_k_vnode_check_setacl,
     [273] = (const void *)anx_g_vnode_check_revoke,
     [254] = (const void *)anx_g_vnode_check_chroot,
     [312] = (const void *)anx_g_vnode_check_searchfs,
-    [264] = (const void *)anx_g_vnode_check_link,
-    [248] = (const void *)anx_g_vnode_check_clone,
-    [82] = (const void *)anx_g_vnode_check_copyfile,
-    [257] = (const void *)anx_g_vnode_check_exchangedata,
-    [78] = (const void *)anx_g_vnode_check_swap,
+    [264] = (const void *)anx_k_vnode_check_link,
+    [248] = (const void *)anx_k_vnode_check_clone,
+    [82] = (const void *)anx_k_vnode_check_copyfile,
+    [257] = (const void *)anx_k_vnode_check_exchangedata,
+    [78] = (const void *)anx_k_vnode_check_swap,
     [305] = (const void *)anx_g_vnode_check_uipc_bind,
     [306] = (const void *)anx_g_vnode_check_uipc_connect,
     [177] = (const void *)anx_g_socket_check_create,
@@ -2540,6 +2635,7 @@ static const void *const anx_ops[512] = {
     [270] = (const void *)anx_g_vnode_check_readlink,
     [169] = (const void *)anx_g_proc_check_signal,
     [118] = (const void *)anx_g_system_check_sysctlbyname,
+    [303] = (const void *)anx_k_vnode_notify_create,
 #pragma clang diagnostic pop
 };
 /* ansb_off=1, for a PC that does not start or runs badly: the least a boot needs, and NO PROTECTION. Only the sysctls (the
@@ -2581,6 +2677,8 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
     PE_parse_boot_argn("ansb_spawnattr", &anx_spawnattr_on, sizeof anx_spawnattr_on);
+    PE_parse_boot_argn("ansb_ask", &anx_ask_mode, sizeof anx_ask_mode);
+    if (anx_off || anx_ask_mode < ANX_ASK_OFF || anx_ask_mode > ANX_ASK_ON) anx_ask_mode = ANX_ASK_OFF;
     anx_enforce = anx_eval_on && anx_enforce;
     anx_enforce_self = anx_eval_on && anx_enforce_self;
     anx_read_enforce_own();
@@ -2593,6 +2691,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     anx_Pl = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
     for (int i = 0; i < ANX_WS_BIG; i++) anx_Wl[i] = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
     anx_lock = lck_spin_alloc_init(g, LCK_ATTR_NULL);
+    anx_Al = lck_mtx_alloc_init(g, LCK_ATTR_NULL);
 #ifdef ANX_SBX_REAL_AMFI
     e = amfi_register_mac_policy();
     printf("AnathemaSandbox: amfi_register_mac_policy: %d\n", e);
