@@ -1619,12 +1619,19 @@ static void test_resp(void) {
     struct proc *t = mkproc("Terminal", 501), *l = mkproc("ls", 501), *a = mkproc("app", 501);
     t->platform = l->platform = 2, t->exe = a->exe = &v, l->exe = &v2, v.csb = v2.csb = &good;
     strcpy(id_.path, "/A/Terminal");
+    const int mode = anx_ask_mode;
+    anx_ask_mode = ANX_ASK_ON;
     anx_k_proc_notify_exec_complete(l); /* not its own identity */
     anx_k_proc_notify_exec_complete(a); /* no program of the system */
     v.csb = &plain, anx_k_proc_notify_exec_complete(t);
     v.csb = &bad, anx_k_proc_notify_exec_complete(t);
     assert(!id_.ents && !ndict);
-    v.csb = &good, anx_k_proc_notify_exec_complete(t);
+    v.csb = &good;
+    for (anx_ask_mode = ANX_ASK_OFF; anx_ask_mode < ANX_ASK_ON; anx_ask_mode++) { /* questions not on: nobody gets anything */
+        anx_k_proc_notify_exec_complete(t);
+        assert(!id_.ents && !ndict && !id_.refs);
+    }
+    anx_k_proc_notify_exec_complete(t);
     void *d = id_.ents;
     assert(d && ndict == 1 && strstr(d, "allow-prompting") && anx_resp_given == 1);
     anx_k_proc_notify_exec_complete(t);
@@ -1634,7 +1641,7 @@ static void test_resp(void) {
     assert(!id_.ents && !ndict && anx_resp_ents_off && !id_.refs && !v.refs && !v2.refs);
     reader = 0, anx_k_proc_notify_exec_complete(t);
     assert(!id_.ents);
-    anx_resp_ents_off = 0;
+    anx_resp_ents_off = 0, anx_ask_mode = mode;
     memcpy(anx_resp, was, sizeof was);
     exits(t), exits(l), exits(a);
 }
