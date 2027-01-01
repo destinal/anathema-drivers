@@ -77,8 +77,6 @@ static int anx_ask_place(const char *p) {
  * rights of its own (com.apple.private.tcc.allow), so its answers count for itself only, not for the Terminal it runs in,
  * nor the other way round: `self` is a hash of its signing identifier then. */
 struct anx_ask_who { uint8_t id[ANX_ASK_PID]; uint8_t kind; uint32_t uid; uint64_t self; };
-#define ANX_RESP_FOR_PROC 0
-#define ANX_RESP_RELEASE 2
 static uint64_t anx_ask_hash(const void *d, size_t n, uint64_t h) {
     const uint8_t *b = d;
     while (n--) h = (h ^ *b++) * 0x100000001b3ull;
@@ -89,8 +87,8 @@ static void anx_ask_whois(struct proc *p, struct anx_ask_who *w) {
     const uint8_t *b = 0;
     __builtin_memset(w, 0, sizeof *w);
     w->uid = anx_uid(p);
-    if (anx_resp[ANX_RESP_FOR_PROC] && anx_resp[ANX_RESP_GET_PERSISTENT_IDENTIFIER] &&
-        !((int (*)(struct proc *, int, void **))anx_resp[ANX_RESP_FOR_PROC])(p, 0, &id) && id) {
+    if (anx_resp[ANX_RESP_GET_ATTRIBUTION_FOR_PROC] && anx_resp[ANX_RESP_GET_PERSISTENT_IDENTIFIER] &&
+        !((int (*)(struct proc *, int, void **))anx_resp[ANX_RESP_GET_ATTRIBUTION_FOR_PROC])(p, 0, &id) && id) {
         b = ((const uint8_t *(*)(void *, int))anx_resp[ANX_RESP_GET_PERSISTENT_IDENTIFIER])(id, 0);
         if (b) __builtin_memcpy(w->id, b, ANX_ASK_PID), w->kind = 1;
         if (anx_resp[ANX_RESP_RELEASE]) ((void (*)(void *))anx_resp[ANX_RESP_RELEASE])(id);
@@ -194,35 +192,6 @@ static int anx_ask_granted(const struct anx_ask_who *w, const char *path, uint32
 
 /* ---- the message (spec/24 A.1; the 32 bytes at 0x3c are the subject's audit token, tried) ---- */
 #define ANX_ASK_HEAD 0x68
-/* what sandboxd's own log lines name the program by (E.1): 8 zero bytes, then tagged items of a multiple of 8 bytes: the
- * name (301), the pid (300), the program's path (402). Into b (zeroed, ANX_ASK_CTX bytes); its length */
-#define ANX_ASK_CTX (8 + 8 + 64 + 8 + 8 + ANX_PATH_MAX)
-static uint32_t anx_ask_item(uint8_t *b, uint32_t at, uint16_t type, uint16_t tag, uint32_t v) {
-    const uint16_t h[2] = { type, tag };
-    __builtin_memcpy(b + at, h, 4), __builtin_memcpy(b + at + 4, &v, 4);
-    return at + 8;
-}
-static uint32_t anx_ask_ctx(struct proc *p, uint8_t *b) {
-    char *path = (char *)b + 8 + 8 + 64 + 8 + 8;
-    char name[ANX_WHO];
-    uint32_t at = 8;
-    proc_selfname(name, sizeof name);
-    uint32_t n = (uint32_t)strlen(name) + 1;
-    at = anx_ask_item(b, at, 2, 301, n);
-    __builtin_memcpy(b + at, name, n);
-    at += (n + 7) & ~7u;
-    at = anx_ask_item(b, at, 1, 300, (uint32_t)proc_pid(p));
-    struct vnode *vp = proc_getexecutablevnode(p);
-    int l = anx_path_of(vp, path, 0, 0); /* made behind the largest name, then moved up */
-    if (vp) vnode_put(vp);
-    if (l > 0) {
-        at = anx_ask_item(b, at, 2, 402, (uint32_t)l + 1);
-        for (int i = 0; i <= l; i++) b[at + (uint32_t)i] = (uint8_t)path[i];
-        for (int i = l + 1; i & 7; i++) b[at + (uint32_t)i] = 0;
-        at += ((uint32_t)l + 1 + 7) & ~7u;
-    }
-    return at;
-}
 static int anx_ask_send(struct proc *p, uint32_t id, const char *service, int ask) {
     uint8_t m[ANX_ASK_HEAD + 64 + 8] = { 0 };
     uint32_t tok[8] = { 0 }, n = 8, l = (uint32_t)strlen(service) + 1, L = (l + 3) & ~3u;
@@ -230,10 +199,10 @@ static int anx_ask_send(struct proc *p, uint32_t id, const char *service, int as
     anx_ask_port port = 0;
     void *copy = 0;
     if (host_get_special_port(host_priv_self(), -1, ANX_ASK_PORT, &port) || !port) return ESRCH;
-    uint8_t *ctx = IOMallocZeroData_external(ANX_ASK_CTX);
-    const uint32_t cn = ctx ? anx_ask_ctx(p, ctx) : 0;
-    const int e = !ctx || vm_map_copyin(kernel_map, (uint64_t)(uintptr_t)ctx, cn, 0, &copy);
-    if (ctx) IOFreeData(ctx, ANX_ASK_CTX);
+    /* what the question is about, as tagged items (spec/24 E.1): only sandboxd's own log reads them. 8 zero bytes end the
+     * list; a list without that end is dropped without a word, and nobody answers (tried) */
+    static const uint8_t ctx[16];
+    const int e = vm_map_copyin(kernel_map, (uint64_t)(uintptr_t)ctx, sizeof ctx, 0, &copy);
     if (e) {
         extern void ipc_port_release_send(anx_ask_port);
         ipc_port_release_send(port);
@@ -247,14 +216,14 @@ static int anx_ask_send(struct proc *p, uint32_t id, const char *service, int as
     ANX_PUT(0x20, (uint32_t)1);
     ANX_PUT(0x24, copy);
     ANX_PUT(0x2c, (uint32_t)0x01000100); /* out of line, virtual copy */
-    ANX_PUT(0x30, cn);
+    ANX_PUT(0x30, (uint32_t)sizeof ctx);
     ANX_PUT(0x34, (uint64_t)0x0000000100000000ull); /* NDR: little endian integers */
     __builtin_memcpy(m + 0x3c, tok, sizeof tok);
     ANX_PUT(0x5c, id);
     ANX_PUT(0x64, l);
     __builtin_memcpy(m + 0x68, service, l);
     ANX_PUT(0x68 + L, (uint32_t)(ask ? 1 : 0)); /* 0: only look */
-    ANX_PUT(0x6c + L, cn);
+    ANX_PUT(0x6c + L, (uint32_t)sizeof ctx);
 #undef ANX_PUT
     return mach_msg_send_from_kernel_proper(m, ANX_ASK_HEAD + L + 8) ? EIO : 0; /* a refused message is destroyed with what it carries */
 }
@@ -383,6 +352,7 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     lck_mtx_lock(anx_Al);
     struct anx_ask_ans *a = anx_ask_slot(&w, place, 0);
     int v = a ? a->v : 0, own = 0;
+    if (!v && (a = anx_ask_slot(&w, ANX_ASK_ALL, 0)) && a->v == ANX_ASK_ALLOW) v = ANX_ASK_ALLOW;
     if (v != ANX_ASK_ALLOW || refused > 0) {
         for (int i = 0; i < n; i++) if (path[i] >= 'A' && path[i] <= 'Z') path[i] = (char)(path[i] + 32);
         if (anx_ask_granted(&w, path, (uint32_t)n)) v = ANX_ASK_ALLOW, own = 1, anx_ask_inc(granted);
