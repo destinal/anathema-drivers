@@ -243,6 +243,15 @@ int msleep(void *c, lck_mtx_t *l, int pri, const char *w, struct timespec *ts) {
 }
 void wakeup(void *c) { wakes++; }
 
+/* ---- the kernel's dictionaries: here the XML itself ---- */
+static int ndict;
+static const char cls_ __asm("__ZN12OSDictionary10gMetaClassE") __attribute__((used)) = 1;
+void *fk_unser(const char *x, size_t n, void **e) __asm("__Z16OSUnserializeXMLPKcmPP8OSString");
+void *fk_unser(const char *x, size_t n, void **e) { assert(!x[n - 1]); ndict++; return strcpy(malloc(n), x); }
+void *fk_cast(void *o, const void *c) __asm("__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass");
+void *fk_cast(void *o, const void *c) { return strstr(o, "<dict>") ? o : 0; }
+void osobject_release(void *o) { ndict--, free(o); }
+
 /* ---- the rest ---- */
 static void (*in_copyin)(void); /* runs in the middle of the copyin of in_copyin_at */
 static const void *in_copyin_at;
@@ -1582,6 +1591,44 @@ static void resp_release(void *r) { ((struct resp *)r)->refs--; }
 static void *resp_pid(void *r, int which) { return which ? 0 : ((struct resp *)r)->id; }
 static void runs_for(struct proc *p, int i) { resp_p[nresp] = p, resp_i[nresp++] = i, resp_[i].id[0] = (uint8_t)(i + 1); }
 
+struct ident { int refs; char path[64]; char pad[0x70 - 68]; void *ents; void *elsewhere; };
+static struct ident id_;
+static int reader; /* 1: Quarantine's reader looks at another place */
+static int id_for(struct proc *p, int fl, void **out) { return id_.refs++, *out = &id_, 0; }
+static void id_release(void *i) { ((struct ident *)i)->refs--; }
+static void *id_path(void *i) { return ((struct ident *)i)->path; }
+static void *id_ents(void *i) { return reader ? ((struct ident *)i)->elsewhere : ((struct ident *)i)->ents; }
+static void test_resp(void) {
+    void *was[ANX_RESP_SLOTS];
+    memcpy(was, anx_resp, sizeof was);
+    _Static_assert(offsetof(struct ident, ents) == 0x70, "as in spec/20");
+    anx_resp[0] = id_for, anx_resp[2] = id_release, anx_resp[4] = id_path, anx_resp[9] = id_ents;
+    static struct vnode v = { "/A/Terminal", VREG }, v2 = { "/bin/ls", VREG };
+    char x[] = "\0\0\0\0\0\0\0\0<dict><key>com.apple.private.tcc.allow-prompting</key><array/></dict>";
+    struct cs_blob good = { x, sizeof x - 1, 0 }, plain = { "12345678<dict><key>other</key><true/></dict>", 44, 0 }, bad = { "12345678<array>com.apple.private.tcc.</array>", 45, 0 };
+    struct proc *t = mkproc("Terminal", 501), *l = mkproc("ls", 501), *a = mkproc("app", 501);
+    t->platform = l->platform = 2, t->exe = a->exe = &v, l->exe = &v2, v.csb = v2.csb = &good;
+    strcpy(id_.path, "/A/Terminal");
+    anx_k_proc_notify_exec_complete(l); /* not its own identity */
+    anx_k_proc_notify_exec_complete(a); /* no program of the system */
+    v.csb = &plain, anx_k_proc_notify_exec_complete(t);
+    v.csb = &bad, anx_k_proc_notify_exec_complete(t);
+    assert(!id_.ents && !ndict);
+    v.csb = &good, anx_k_proc_notify_exec_complete(t);
+    void *d = id_.ents;
+    assert(d && ndict == 1 && strstr(d, "allow-prompting") && anx_resp_given == 1);
+    anx_k_proc_notify_exec_complete(t);
+    assert(id_.ents == d && ndict == 1); /* once */
+    osobject_release(d), id_.ents = 0, reader = 1;
+    anx_k_proc_notify_exec_complete(t);
+    assert(!id_.ents && !ndict && anx_resp_ents_off && !id_.refs && !v.refs && !v2.refs);
+    reader = 0, anx_k_proc_notify_exec_complete(t);
+    assert(!id_.ents);
+    anx_resp_ents_off = 0;
+    memcpy(anx_resp, was, sizeof was);
+    exits(t), exits(l), exits(a);
+}
+
 static void test_ask(void) {
     int n0;
     struct vnode *d = mkfile("/Users/u/Documents", VDIR), *f = mkfile("/Users/u/Documents/a.txt", VREG), *big = mkfile("/USERS/u/DOCUMENTS/B.txt", VREG),
@@ -1618,12 +1665,7 @@ static void test_ask(void) {
     /* the question, answered with no: refused; remembered for the program with all it starts, not for other programs and users */
     while_asleep = says, nsent = 0;
     assert(open_e(app, f) == EPERM && nsent == 1 && !anx_ask_waits);
-    assert(at32(0) == 0x80000011 && at32(4) == sent_n && at32(0x1c) == 0x13392f78 && at32(0x20) == 1 && at32(0x30) == at32(sent_n - 4));
-    /* the program's name, pid and path go with it, in items of 8 bytes and more */
-    static const uint8_t want[] = { 0,0,0,0,0,0,0,0, 2,0,45,1,4,0,0,0, 'a','p','p',0,0,0,0,0, 1,0,44,1 };
-    assert(ctx_n == 32 && !memcmp(ctx_, want, sizeof want) && *(int *)(ctx_ + 28) == app->pid);
-    static struct vnode prog = { "/Apps/A.app/x", VREG };
-    other->exe = &prog;
+    assert(at32(0) == 0x80000011 && at32(4) == sent_n && at32(0x1c) == 0x13392f78 && at32(0x20) == 1 && at32(0x30) == at32(sent_n - 4) && ctx_n == 16 && !memcmp(ctx_ + 8, "\0\0\0\0\0\0\0", 8)); /* its end mark */
     assert(at32(0x3c) == 501 && at32(0x3c + 20) == (uint32_t)app->pid && at32(0x3c + 28) == (uint32_t)app->ver);
     assert(at32(0x64) == 39 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDocumentsFolder") && sent_n == 0x68 + 40 + 8 && at32(sent_n - 8) == 1);
     assert(open_e(app, d) == EPERM && open_e(app, big) == EPERM && open_e(child, f) == EPERM && accesses(app, f) == EPERM && nsent == 1);
@@ -1631,7 +1673,6 @@ static void test_ask(void) {
     assert(!open_e(app, desk) && nsent == 2 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDesktopFolder")); /* a place of its own */
     assert(!open_e(other, f) && nsent == 3 && !open_e(u2, f) && nsent == 4 && !open_e(other, d) && nsent == 4);
     assert(!open_e(other, data) && nsent == 5 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDownloadsFolder"));
-    assert(ctx_n == 32 + 8 + 16 && ctx_[32] == 2 && !strcmp((char *)ctx_ + 40, "/Apps/A.app/x") && !prog.refs); /* "other" takes 8 bytes */
     assert(!open_e(app, home) && !open_e(app, shared) && nsent == 5);
     /* a program of the system counts for itself: the Terminal's no isn't its no, its yes not the Terminal's yes */
     child->platform = 2;
@@ -1855,6 +1896,7 @@ int main(void) {
     test_map();
     test_sysctls();
     test_long_container();
+    test_resp();
     test_ask();
     test_full_log();
     /* nothing is left but the last profile, the entries put by for forks and the shared buffers */

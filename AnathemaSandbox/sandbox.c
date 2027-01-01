@@ -878,6 +878,11 @@ static int anx_resp_set;
 
 static int anx_off; /* below */
 #include "ask.h"
+#include "resp.h"
+static int anx_k_proc_notify_exec_complete(struct proc *p) {
+    if (p) anx_resp_exec(p);
+    return anx_h_proc_notify_exec_complete((uint64_t)p, 0, 0, 0, 0, 0);
+}
 
 #define ANX_FREAD 0x1
 #define ANX_FWRITE 0x2
@@ -2558,6 +2563,8 @@ static int anx_sysctl_ask SYSCTL_HANDLER_ARGS {
         at = anx_cat(b, sizeof b, at, "=");
         at += anx_fmt_u(b + at, sizeof b - at, __atomic_load_n(&v[i], __ATOMIC_RELAXED));
     }
+    at = anx_cat(b, sizeof b, at, " entitled=");
+    at += anx_fmt_u(b + at, sizeof b - at, __atomic_load_n(&anx_resp_given, __ATOMIC_RELAXED));
     at = anx_cat(b, sizeof b, at, "\n");
     return SYSCTL_OUT(req, b, at + 1);
 }
@@ -2639,6 +2646,7 @@ static const void *const anx_ops[512] = {
     [169] = (const void *)anx_g_proc_check_signal,
     [118] = (const void *)anx_g_system_check_sysctlbyname,
     [303] = (const void *)anx_k_vnode_notify_create,
+    [122] = (const void *)anx_k_proc_notify_exec_complete, /* resp.h */
 #pragma clang diagnostic pop
 };
 /* ansb_off=1, for a PC that does not start or runs badly: the least a boot needs, and NO PROTECTION. Only the sysctls (the
