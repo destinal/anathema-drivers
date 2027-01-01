@@ -203,18 +203,27 @@ int utf8_normalizeOptCaseFoldToUTF8ForPath(const char *s, size_t n, bool cs, cha
 }
 
 /* ---- sandboxd at the other end of host special port 14 ---- */
-static int no_port, send_error, nsent, ncopies;
-static uint8_t sent[512]; /* the last message */
+static int no_port, send_error, nsent, ncopies, nall; /* nall: the looks for Full Disk Access, which come before; nsent: the others */
+static uint8_t sent[512], *ctx_; /* the last message about a place, and what it carries */
+static uint32_t ctx_n;
+static int32_t last_id;
+static int last_all;
 static uint32_t sent_n;
 void *kernel_map = &no_port;
 int host_get_special_port(void *h, int node, int which, void **port) { assert(node == -1 && which == 14); *port = no_port ? 0 : &no_port; return no_port ? 5 : 0; }
 void *host_priv_self(void) { return &no_port; }
 void ipc_port_release_send(void *p) { assert(p == &no_port); }
-int vm_map_copyin(void *m, uint64_t at, uint64_t n, int destroy, void **copy) { assert(m == kernel_map && !destroy && at && n); ncopies++; *copy = malloc(1); return 0; }
+int vm_map_copyin(void *m, uint64_t at, uint64_t n, int destroy, void **copy) { assert(m == kernel_map && !destroy && at && n); ncopies++; *copy = memcpy(malloc(n), (void *)at, n); return 0; }
 int mach_msg_send_from_kernel_proper(void *m, uint32_t n) {
     void *c;
     assert(!locked && n <= sizeof sent); /* never while a lock is held */
-    memcpy(sent, m, sent_n = n), memcpy(&c, sent + 0x24, 8), free(c), ncopies--, nsent++;
+    memcpy(&last_id, (char *)m + 0x5c, 4), memcpy(&c, (char *)m + 0x24, 8), ncopies--;
+    if ((last_all = !strcmp((char *)m + 0x68, "kTCCServiceSystemPolicyAllFiles"))) {
+        uint32_t ask;
+        memcpy(&ask, (char *)m + n - 8, 4), assert(!ask), nall++, free(c); /* never a question */
+        return send_error;
+    }
+    memcpy(sent, m, sent_n = n), nsent++, free(ctx_), ctx_ = c, memcpy(&ctx_n, sent + 0x30, 4);
     return send_error;
 }
 int task_info(task_t t, uint32_t f, void *o, uint32_t *n) {
@@ -1544,11 +1553,11 @@ static void test_signal_self(void) {
 
 /* ---- asking before Documents, Desktop, Downloads (ask.h) ---- */
 static struct proc *sbd;
-static int answer_, tickles;
-static int32_t sent_id(void) { int32_t i; memcpy(&i, sent + 0x5c, 4); return i; }
+static int answer_, all_answer = 1, tickles;
+static int32_t sent_id(void) { return last_id; }
 static uint32_t at32(uint32_t o) { uint32_t v; memcpy(&v, sent + o, 4); return v; }
 static int verdict(struct proc *p, int32_t id, int32_t v) { int32_t a[4] = { id, 0, v, 0 }; return call(p, 33, a); }
-static int says(void) { assert(!verdict(sbd, sent_id(), answer_)); return 0; }
+static int says(void) { assert(!verdict(sbd, sent_id(), last_all ? all_answer : answer_)); return 0; }
 static int silent(void) { clock_ += 1000000000ull; return 35; } /* a second goes by */
 static int thinks(void) { /* the question stands on the screen for 100 s, then the answer */
     int32_t a[2] = { sent_id(), 0 };
@@ -1595,28 +1604,34 @@ static void test_ask(void) {
     while_asleep = silent;
     uint64_t t0 = clock_;
     outn = 0;
-    assert(!open_e(app, f) && nsent == 1 && (clock_ - t0) / 1000000000ull >= 5 && (clock_ - t0) / 1000000000ull <= 7 && strstr(out_, "ASK FAILED") && !anx_ask_waits);
+    assert(!open_e(app, f) && !nsent && nall == 1 && (clock_ - t0) / 1000000000ull >= 5 && (clock_ - t0) / 1000000000ull <= 7 && strstr(out_, "ASK FAILED") && !anx_ask_waits);
     t0 = clock_;
-    assert(!open_e(app, f) && !open_e(other, d) && nsent == 1 && clock_ - t0 < 1000000000ull && anx_ask_st.unproven == 3);
+    assert(!open_e(app, f) && !open_e(other, d) && nall == 1 && clock_ - t0 < 1000000000ull && anx_ask_st.unproven == 3);
     clock_ += 61000000000ull;
     no_port = 1; /* sandboxd's port isn't there */
-    assert(!open_e(app, f) && nsent == 1 && !anx_ask_waits && !ncopies);
+    assert(!open_e(app, f) && nall == 1 && !anx_ask_waits && !ncopies);
     no_port = 0, clock_ += 61000000000ull;
     send_error = 1;
-    assert(!open_e(app, f) && nsent == 2 && !anx_ask_waits && !ncopies);
+    assert(!open_e(app, f) && nall == 2 && !nsent && !anx_ask_waits && !ncopies);
     send_error = 0, clock_ += 61000000000ull;
 
     /* the question, answered with no: refused; remembered for the program with all it starts, not for other programs and users */
     while_asleep = says, nsent = 0;
     assert(open_e(app, f) == EPERM && nsent == 1 && !anx_ask_waits);
-    assert(at32(0) == 0x80000011 && at32(4) == sent_n && at32(0x1c) == 0x13392f78 && at32(0x20) == 1 && at32(0x30) == 16);
+    assert(at32(0) == 0x80000011 && at32(4) == sent_n && at32(0x1c) == 0x13392f78 && at32(0x20) == 1 && at32(0x30) == at32(sent_n - 4));
+    /* the program's name, pid and path go with it, in items of 8 bytes and more */
+    static const uint8_t want[] = { 0,0,0,0,0,0,0,0, 2,0,45,1,4,0,0,0, 'a','p','p',0,0,0,0,0, 1,0,44,1 };
+    assert(ctx_n == 32 && !memcmp(ctx_, want, sizeof want) && *(int *)(ctx_ + 28) == app->pid);
+    static struct vnode prog = { "/Apps/A.app/x", VREG };
+    other->exe = &prog;
     assert(at32(0x3c) == 501 && at32(0x3c + 20) == (uint32_t)app->pid && at32(0x3c + 28) == (uint32_t)app->ver);
-    assert(at32(0x64) == 39 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDocumentsFolder") && sent_n == 0x68 + 40 + 8 && at32(sent_n - 8) == 1 && at32(sent_n - 4) == 16);
+    assert(at32(0x64) == 39 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDocumentsFolder") && sent_n == 0x68 + 40 + 8 && at32(sent_n - 8) == 1);
     assert(open_e(app, d) == EPERM && open_e(app, big) == EPERM && open_e(child, f) == EPERM && accesses(app, f) == EPERM && nsent == 1);
     answer_ = 0;
     assert(!open_e(app, desk) && nsent == 2 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDesktopFolder")); /* a place of its own */
     assert(!open_e(other, f) && nsent == 3 && !open_e(u2, f) && nsent == 4 && !open_e(other, d) && nsent == 4);
     assert(!open_e(other, data) && nsent == 5 && !strcmp((char *)sent + 0x68, "kTCCServiceSystemPolicyDownloadsFolder"));
+    assert(ctx_n == 32 + 8 + 16 && ctx_[32] == 2 && !strcmp((char *)ctx_ + 40, "/Apps/A.app/x") && !prog.refs); /* "other" takes 8 bytes */
     assert(!open_e(app, home) && !open_e(app, shared) && nsent == 5);
     /* a program of the system counts for itself: the Terminal's no isn't its no, its yes not the Terminal's yes */
     child->platform = 2;
@@ -1657,11 +1672,11 @@ static void test_ask(void) {
     /* no answer once it has answered before: refused after 30 s, not remembered, and not everybody waits 30 s in turn */
     assert(!call(sbd, 40, 0));
     while_asleep = silent, t0 = clock_, outn = 0;
-    assert(open_e(app, f) == EPERM && nsent == n0 + 2 && clock_ - t0 >= 30000000000ull && clock_ - t0 < 33000000000ull && strstr(out_, "ASK FAILED"));
+    assert(open_e(app, f) == EPERM && nsent == n0 + 1 && clock_ - t0 >= 30000000000ull && clock_ - t0 < 33000000000ull && strstr(out_, "ASK FAILED"));
     t0 = clock_;
-    assert(open_e(app, f) == EPERM && nsent == n0 + 2 && clock_ - t0 < 1000000000ull && anx_ask_st.lost == 2 && !anx_ask_waits);
+    assert(open_e(app, f) == EPERM && nsent == n0 + 1 && clock_ - t0 < 1000000000ull && anx_ask_st.lost == 2 && !anx_ask_waits);
     clock_ += 11000000000ull, while_asleep = says;
-    assert(!open_e(app, f) && nsent == n0 + 3);
+    assert(!open_e(app, f) && nsent == n0 + 2);
 
     /* a file handed on in an extension (open panel, drag and drop, a document's app): the one who consumes it isn't asked.
      * The user's intent counts, and an issuer that has the place itself; an app cannot help itself or another that way */
@@ -1713,15 +1728,26 @@ static void test_ask(void) {
         exits(panel), exits(finder), exits(evil);
     }
 
+    /* Full Disk Access (the Finder's entitlement, System Settings): all places without a question, asked once; taken away, all is as before */
+    assert(!call(sbd, 40, 0));
+    all_answer = 0, answer_ = 1;
+    {
+        const int a0 = nall, s0 = nsent;
+        assert(!open_e(app, f) && !open_e(app, desk) && !accesses(app, f) && nsent == s0 && nall == a0 + 1);
+        all_answer = 1;
+        assert(!call(sbd, 40, 0) && open_e(app, f) == EPERM && nsent == s0 + 1 && nall == a0 + 2);
+        nsent = s0, answer_ = 0;
+    }
+
     /* a signal ends the wait, nothing is remembered; the late verdict finds nobody */
     assert(!call(sbd, 40, 0));
     while_asleep = signalled;
-    assert(open_e(app, f) == EINTR && nsent == n0 + 4 && !anx_ask_waits && verdict(sbd, sent_id(), 0) == ESRCH);
+    assert(open_e(app, f) == EINTR && nsent == n0 + 2 && !anx_ask_waits && verdict(sbd, sent_id(), 0) == ESRCH);
     while_asleep = says, answer_ = 1;
-    assert(open_e(app, f) == EPERM && nsent == n0 + 5);
+    assert(open_e(app, f) == EPERM && nsent == n0 + 3);
     /* a copy, a clone or a link of the file is no way around the no, nor is writing over it with a copy */
     assert(copies(app, f, 0) == EPERM && copies(app, V, f) == EPERM && clones(app, f) == EPERM && links(app, f) == EPERM);
-    assert(!copies(app, V, 0) && !clones(app, V) && !links(app, V) && nsent == n0 + 5);
+    assert(!copies(app, V, 0) && !clones(app, V) && !links(app, V) && nsent == n0 + 3);
 
     /* who may answer: sandboxd. Not another program of the system, not one that only says it has the right */
     int32_t a[4] = { 1, 1, 0, 0 };
@@ -1733,13 +1759,13 @@ static void test_ask(void) {
 
     /* nobody asks about sandboxd itself, launchd, and what the answer depends on */
     sbd->uid = 501;
-    assert(!open_e(sbd, f) && nsent == n0 + 5);
+    assert(!open_e(sbd, f) && nsent == n0 + 3);
     sbd->uid = 0;
 
     /* report: says it once, asks nobody, refuses nobody */
     anx_ask_mode = ANX_ASK_REPORT, memset(anx_ask_cache, 0, sizeof anx_ask_cache);
     outn = 0, anx_ask_st.would = 0;
-    assert(!open_e(app, f) && !open_e(app, f) && nsent == n0 + 5 && strstr(out_, "would ask about app") && anx_ask_st.would == 1);
+    assert(!open_e(app, f) && !open_e(app, f) && nsent == n0 + 3 && strstr(out_, "would ask about app") && anx_ask_st.would == 1);
     char m[2] = "0", b[500];
     struct sysctl_req q = { b, sizeof b, 0, m };
     cur = root;
@@ -1749,9 +1775,10 @@ static void test_ask(void) {
     cur = o, q.newptr = 0;
     assert(!anx_sysctl_ask(0, 0, 0, &q) && strstr(b, "on service=answers looked="));
     anx_ask_mode = ANX_ASK_OFF;
-    assert(!open_e(app, f) && nsent == n0 + 5);
+    assert(!open_e(app, f) && nsent == n0 + 3);
     for (int i = 0; i < 4; i++) assert(!resp_[i].refs);
     assert(!ncopies);
+    free(ctx_);
     anx_resp[0] = was0, anx_resp[2] = was2, anx_resp[8] = was8, while_asleep = 0;
     for (int i = 0; i < nproc_; i++) assert(!P[i].refs);
     exits(sbd), exits(app), exits(child), exits(other), exits(u2), exits(root);

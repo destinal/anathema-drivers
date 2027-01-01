@@ -48,8 +48,9 @@ static const struct { const char *dir, *service; } anx_ask_places[] = {
     { "documents", "kTCCServiceSystemPolicyDocumentsFolder" },
     { "desktop", "kTCCServiceSystemPolicyDesktopFolder" },
     { "downloads", "kTCCServiceSystemPolicyDownloadsFolder" },
+    { 0, "kTCCServiceSystemPolicyAllFiles" }, /* Full Disk Access: no place, the right to all of them */
 };
-#define ANX_ASK_PLACES (int)(sizeof anx_ask_places / sizeof anx_ask_places[0])
+#define ANX_ASK_ALL (int)(sizeof anx_ask_places / sizeof anx_ask_places[0] - 1)
 /* 1 when s begins with the (lower case) word w and goes on with '/' or ends */
 static uint32_t anx_ask_word(const char *s, const char *w) {
     uint32_t i = 0;
@@ -67,7 +68,7 @@ static int anx_ask_place(const char *p) {
     while (*p && *p != '/') p++;
     if (!*p) return -1;
     p++;
-    for (int i = 0; i < ANX_ASK_PLACES; i++) if (anx_ask_word(p, anx_ask_places[i].dir)) return i;
+    for (int i = 0; i < ANX_ASK_ALL; i++) if (anx_ask_word(p, anx_ask_places[i].dir)) return i;
     return -1;
 }
 
@@ -193,15 +194,47 @@ static int anx_ask_granted(const struct anx_ask_who *w, const char *path, uint32
 
 /* ---- the message (spec/24 A.1; the 32 bytes at 0x3c are the subject's audit token, tried) ---- */
 #define ANX_ASK_HEAD 0x68
+/* what sandboxd's own log lines name the program by (E.1): 8 zero bytes, then tagged items of a multiple of 8 bytes: the
+ * name (301), the pid (300), the program's path (402). Into b (zeroed, ANX_ASK_CTX bytes); its length */
+#define ANX_ASK_CTX (8 + 8 + 64 + 8 + 8 + ANX_PATH_MAX)
+static uint32_t anx_ask_item(uint8_t *b, uint32_t at, uint16_t type, uint16_t tag, uint32_t v) {
+    const uint16_t h[2] = { type, tag };
+    __builtin_memcpy(b + at, h, 4), __builtin_memcpy(b + at + 4, &v, 4);
+    return at + 8;
+}
+static uint32_t anx_ask_ctx(struct proc *p, uint8_t *b) {
+    char *path = (char *)b + 8 + 8 + 64 + 8 + 8;
+    char name[ANX_WHO];
+    uint32_t at = 8;
+    proc_selfname(name, sizeof name);
+    uint32_t n = (uint32_t)strlen(name) + 1;
+    at = anx_ask_item(b, at, 2, 301, n);
+    __builtin_memcpy(b + at, name, n);
+    at += (n + 7) & ~7u;
+    at = anx_ask_item(b, at, 1, 300, (uint32_t)proc_pid(p));
+    struct vnode *vp = proc_getexecutablevnode(p);
+    int l = anx_path_of(vp, path, 0, 0); /* made behind the largest name, then moved up */
+    if (vp) vnode_put(vp);
+    if (l > 0) {
+        at = anx_ask_item(b, at, 2, 402, (uint32_t)l + 1);
+        for (int i = 0; i <= l; i++) b[at + (uint32_t)i] = (uint8_t)path[i];
+        for (int i = l + 1; i & 7; i++) b[at + (uint32_t)i] = 0;
+        at += ((uint32_t)l + 1 + 7) & ~7u;
+    }
+    return at;
+}
 static int anx_ask_send(struct proc *p, uint32_t id, const char *service, int ask) {
-    static const uint8_t ctx[16]; /* sandboxd's own reports take a name from here; without one they say "<unknown>" */
     uint8_t m[ANX_ASK_HEAD + 64 + 8] = { 0 };
     uint32_t tok[8] = { 0 }, n = 8, l = (uint32_t)strlen(service) + 1, L = (l + 3) & ~3u;
     if (L > 64 || task_info(proc_task(p), 15 /* TASK_AUDIT_TOKEN */, tok, &n)) return EINVAL;
     anx_ask_port port = 0;
     void *copy = 0;
     if (host_get_special_port(host_priv_self(), -1, ANX_ASK_PORT, &port) || !port) return ESRCH;
-    if (vm_map_copyin(kernel_map, (uint64_t)(uintptr_t)ctx, sizeof ctx, 0, &copy)) {
+    uint8_t *ctx = IOMallocZeroData_external(ANX_ASK_CTX);
+    const uint32_t cn = ctx ? anx_ask_ctx(p, ctx) : 0;
+    const int e = !ctx || vm_map_copyin(kernel_map, (uint64_t)(uintptr_t)ctx, cn, 0, &copy);
+    if (ctx) IOFreeData(ctx, ANX_ASK_CTX);
+    if (e) {
         extern void ipc_port_release_send(anx_ask_port);
         ipc_port_release_send(port);
         return ENOMEM;
@@ -214,14 +247,14 @@ static int anx_ask_send(struct proc *p, uint32_t id, const char *service, int as
     ANX_PUT(0x20, (uint32_t)1);
     ANX_PUT(0x24, copy);
     ANX_PUT(0x2c, (uint32_t)0x01000100); /* out of line, virtual copy */
-    ANX_PUT(0x30, (uint32_t)sizeof ctx);
+    ANX_PUT(0x30, cn);
     ANX_PUT(0x34, (uint64_t)0x0000000100000000ull); /* NDR: little endian integers */
     __builtin_memcpy(m + 0x3c, tok, sizeof tok);
     ANX_PUT(0x5c, id);
     ANX_PUT(0x64, l);
     __builtin_memcpy(m + 0x68, service, l);
     ANX_PUT(0x68 + L, (uint32_t)(ask ? 1 : 0)); /* 0: only look */
-    ANX_PUT(0x6c + L, (uint32_t)sizeof ctx);
+    ANX_PUT(0x6c + L, cn);
 #undef ANX_PUT
     return mach_msg_send_from_kernel_proper(m, ANX_ASK_HEAD + L + 8) ? EIO : 0; /* a refused message is destroyed with what it carries */
 }
@@ -306,6 +339,19 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
     return r;
 }
 
+/* Whether w may have the place, as far as it is remembered or sandboxd says: Full Disk Access first (only looked at, there is
+ * no question for it: the Finder has it by its entitlement, an app or ssh by System Settings), then the place itself */
+static int anx_ask_verdict(struct proc *p, const char *who, const struct anx_ask_who *w, int place, int ask, int *e) {
+    lck_mtx_lock(anx_Al);
+    const struct anx_ask_ans *a = anx_ask_slot(w, place, 0), *f = anx_ask_slot(w, ANX_ASK_ALL, 0);
+    int v = a ? a->v : 0, all = f ? f->v : 0;
+    lck_mtx_unlock(anx_Al);
+    *e = 0;
+    if (v == ANX_ASK_ALLOW || v == ANX_ASK_DENY || (v && !ask)) return v;
+    if (!all && !(all = anx_ask_solicit(p, who, w, ANX_ASK_ALL, 0, e))) return 0;
+    return all == ANX_ASK_ALLOW ? all : anx_ask_solicit(p, who, w, place, ask, e);
+}
+
 /* The question, after the program's own sandbox has allowed the access: ask 0 only looks (access(2)), 1 may ask the user.
  * vp is the file; its errno.
  * refused: what the program's own profile says though it is only reported so far (anx_file). A Mac refuses there without a
@@ -358,7 +404,7 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     if (v == ANX_ASK_WOULD && !ask) return 0;
     int e;
     anx_ask_inc(asked);
-    v = anx_ask_solicit(p, who, &w, place, ask, &e);
+    v = anx_ask_verdict(p, who, &w, place, ask, &e);
     if (!v) return e;
     /* "a question would be needed" to a question that may be shown: there was nobody to show it to */
     if (v == ANX_ASK_ALLOW || (v == ANX_ASK_WOULD && !ask)) return anx_ask_inc(allowed), 0;
@@ -402,17 +448,10 @@ static uint32_t anx_ask_vouch(struct proc *p, const char *file, int intent) {
     if (intent || anx_ask_mode == ANX_ASK_REPORT) return ANX_XT_VOUCHED;
     struct anx_ask_who w;
     int e;
+    char who[ANX_WHO];
     anx_ask_whois(p, &w);
-    lck_mtx_lock(anx_Al);
-    struct anx_ask_ans *a = anx_ask_slot(&w, place, 0);
-    int v = a ? a->v : 0;
-    lck_mtx_unlock(anx_Al);
-    if (!v) {
-        char who[ANX_WHO];
-        proc_selfname(who, sizeof who);
-        v = anx_ask_solicit(p, who, &w, place, 0, &e);
-    }
-    return v == ANX_ASK_ALLOW ? ANX_XT_VOUCHED : 0;
+    proc_selfname(who, sizeof who);
+    return anx_ask_verdict(p, who, &w, place, 0, &e) == ANX_ASK_ALLOW ? ANX_XT_VOUCHED : 0;
 }
 static void anx_ask_token(struct proc *p, const struct anx_token *k) {
     char path[ANX_PATH_MAX];
