@@ -1625,8 +1625,13 @@ static void test_resp(void) {
     anx_k_proc_notify_exec_complete(a); /* no program of the system */
     v.csb = &plain, anx_k_proc_notify_exec_complete(t);
     v.csb = &bad, anx_k_proc_notify_exec_complete(t);
+    const size_t big = ANX_RESP_XML_MAX + 1;
+    char *huge_x = calloc(1, big + 1);
+    memcpy(huge_x, x, sizeof x - 1);
+    struct cs_blob huge = { huge_x, big, 0 };
+    v.csb = &huge, anx_k_proc_notify_exec_complete(t); /* longer than any real one: not read */
     assert(!id_.ents && !ndict);
-    v.csb = &good;
+    free(huge_x), v.csb = &good;
     for (anx_ask_mode = ANX_ASK_OFF; anx_ask_mode < ANX_ASK_ON; anx_ask_mode++) { /* questions not on: nobody gets anything */
         anx_k_proc_notify_exec_complete(t);
         assert(!id_.ents && !ndict && !id_.refs);
@@ -1721,6 +1726,17 @@ static void test_ask(void) {
         ve.csb = &one_b;
         assert(open_e(s, f) == EPERM && nsent == n1 + 3 && !open_e(s, data) && nsent == n1 + 3 && ndict == dicts && !ve.refs);
         assert(!call(sbd, 40, 0));
+        /* each condition by itself: the claim of a program not of the system, all services at once, things of another kind */
+        char every_x[] = "12345678<dict><key>com.apple.private.tcc.allow</key><array><string>kTCCServiceAll</string></array></dict>",
+             noarray_x[] = "12345678<dict><key>com.apple.private.tcc.allow</key><dict> <string>kTCCServiceAll</string></dict><array></array></dict>",
+             nostring_x[] = "12345678<dict><key>com.apple.private.tcc.allow</key><array><number>kTCCServiceAll</number></array></dict>";
+        struct cs_blob every_b = { every_x, sizeof every_x - 1, 0 }, noarray_b = { noarray_x, sizeof noarray_x - 1, 0 }, nostring_b = { nostring_x, sizeof nostring_x - 1, 0 };
+        ve.csb = &every_b;
+        assert(anx_ask_holds(s, "kTCCServiceSystemPolicyAllFiles") == 1);
+        s->platform = 0; assert(!anx_ask_holds(s, "kTCCServiceSystemPolicyAllFiles")); s->platform = 2;
+        ve.csb = &noarray_b; assert(!anx_ask_holds(s, "kTCCServiceSystemPolicyAllFiles"));
+        ve.csb = &nostring_b; assert(!anx_ask_holds(s, "kTCCServiceSystemPolicyAllFiles"));
+        assert(ndict == dicts && !ve.refs);
         answer_ = 0, nsent = 6, nresp -= 2;
     }
 
@@ -1759,7 +1775,9 @@ static void test_ask(void) {
     /* no answer once it has answered before: refused after 30 s, not remembered, and not everybody waits 30 s in turn */
     assert(!call(sbd, 40, 0));
     while_asleep = silent, t0 = clock_, outn = 0;
-    assert(open_e(app, f) == EPERM && nsent == n0 + 1 && clock_ - t0 >= 30000000000ull && clock_ - t0 < 33000000000ull && strstr(out_, "ASK FAILED"));
+    memset(anx_ask_refs, 0, sizeof anx_ask_refs), anx_ask_st.quiet = 0;
+    assert(open_e(app, f) == EPERM && anx_ask_st.quiet == 1 && anx_ask_refs[0].by == ANX_ASK_BY_SILENCE && anx_ask_refs[0].ms >= 30000);
+    assert(nsent == n0 + 1 && clock_ - t0 >= 30000000000ull && clock_ - t0 < 33000000000ull && strstr(out_, "ASK FAILED"));
     t0 = clock_;
     assert(open_e(app, f) == EPERM && nsent == n0 + 1 && clock_ - t0 < 1000000000ull && anx_ask_st.lost == 2 && !anx_ask_waits);
     clock_ += 11000000000ull, while_asleep = says;
