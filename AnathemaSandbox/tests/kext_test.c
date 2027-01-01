@@ -2385,7 +2385,7 @@ static void test_marks(void) {
 }
 
 int main(void) {
-    const int own_default = anx_enforce_own;
+    const int own_default = anx_enforce_own, ask_default = anx_ask_mode;
     cur = mkproc("kernel_task", 0);
     mkfile("/", VDIR), mkfile("/etc", VDIR), mkfile("/etc/closed", VREG);
     /* the rescue argument: the sysctls and the calls only */
@@ -2409,7 +2409,7 @@ int main(void) {
     assert(on_screen && slept >= 30000 && strstr(out_, "app protection (AnathemaSandbox) did not start, error 17") && strstr(out_, "anathema.summyt.net/help"));
     reg_error = 0;
     /* the real one; two programs are enforced */
-    bootargs = "ansb_enforce=1 ansb_ask=2 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
+    bootargs = "ansb_enforce=1 ansb_enforce_proc=Enforced,com.apple.WebKit.WebContent.x";
     anx_off = 0, anx_eval_on = anx_enforce_self = 1, anx_conf.ops = anx_ops, anx_L = (struct anx_log){ 0 };
     /* the sum arrives as it was given: 2 is not 1 */
     static const char *const sums[] = { "ansb_enforce_own=0", "ansb_enforce_own=1", "ansb_enforce_own=2", "ansb_enforce_own=3", "ansb_enforce_own=2" /* with ansb_eval=0 */, "ansb_enforce_own=7" };
@@ -2423,6 +2423,15 @@ int main(void) {
         anx_read_enforce_own();
         assert(anx_enforce_own == want[i]);
     }
+    /* the folder questions: on without an argument, on a new PC and after an update; only its own numbers switch them off */
+    static const struct { const char *args; int want; } asks[] = {
+        { "keepsyms=1", ANX_ASK_ON }, { "ansb_ask=0", ANX_ASK_OFF }, { "ansb_ask=1", ANX_ASK_REPORT }, { "keepsyms=1 ansb_ask=2", ANX_ASK_ON },
+        { "ansb_ask=3", ANX_ASK_ON }, { "ansb_ask=-1", ANX_ASK_ON }, { "ansb_ask=off", ANX_ASK_ON },
+    };
+    for (size_t i = 0; i < sizeof asks / sizeof asks[0]; i++) bootargs = asks[i].args, anx_ask_mode = ask_default, anx_read_ask(), assert(anx_ask_mode == asks[i].want);
+    bootargs = "ansb_ask=2", anx_off = 1, anx_read_ask(), anx_off = 0;
+    assert(anx_ask_mode == ANX_ASK_OFF); /* the rescue argument beats it */
+    anx_ask_mode = ask_default;
     bootargs = real, anx_enforce_own = 0, anx_eval_on = 1;
     assert(!anx_sbx_start(0, 0) && reg == anx_ops && anx_eval_on && reg[158] == (const void *)anx_fork_check);
     assert(anx_ask_mode == ANX_ASK_ON);

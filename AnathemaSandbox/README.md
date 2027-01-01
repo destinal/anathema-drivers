@@ -30,11 +30,11 @@ apply. Everything is written from the security clean room's specs and public xnu
   sandbox-exec, its children too. `1` and `2` hold only the operations named above: network, mach-lookup outside launchd's question,
   IOKit and sysctl stay unchecked there. `4` holds more (`given.h`), see the next point;
   `ansb_eval=0` switches the evaluator off (the kext then answers exactly as before it).
-- Questions before a program reads the user's Documents, Desktop or Downloads (`ask.h`): boot arg `ansb_ask`. `1` is the default and
-  only reports: nobody is asked, nobody is refused, and the log says who would be. `0` is off. **`ansb_ask=2` switches the questions
-  on, and that one argument is enough**: it is read before the first program runs, and nothing else has to be set. Take it out and the
-  next start reports again; the answers already given stay with tccd.
-  `sudo sysctl security.mac.sandbox.ask=2` does the same while macOS runs, never the other way round, and is for tests only: which
+- Questions before a program reads the user's Documents, Desktop or Downloads (`ask.h`): **on by default**, on new and on updated
+  systems alike, because the kext decides and nothing on the disk. The boot argument `ansb_ask` is the way off: `ansb_ask=1` only reports (nobody is
+  asked, nobody is refused, and the log says who would be), `ansb_ask=0` is off, `ansb_ask=2` is the default, any other value counts as
+  not given. Answers already given stay with tccd. It is read before the first program runs.
+  `sudo sysctl security.mac.sandbox.ask=2` switches them on while macOS runs, never the other way round, and is for tests only: which
   programs may have the user asked (the Terminal, say) is recorded as each of them starts, so those started before it are refused
   without a question until they are started again. Counters in `sysctl security.mac.sandbox.ask`, who was refused and why in
   `sudo sysctl security.mac.sandbox.ask_refused`.

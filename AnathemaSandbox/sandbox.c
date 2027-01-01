@@ -2738,6 +2738,14 @@ static unsigned int anx_handle;
 extern int amfi_register_mac_policy(void);
 #endif
 
+/* ansb_ask: 0 or 1 switches the questions before the user's folders off. What isn't one of its numbers changes nothing: a
+   slip of the pen must not take the protection away */
+static void anx_read_ask(void) {
+    int v = anx_ask_mode;
+    if (PE_parse_boot_argn("ansb_ask", &v, sizeof v) && v >= ANX_ASK_OFF && v <= ANX_ASK_ON) anx_ask_mode = v;
+    if (anx_off) anx_ask_mode = ANX_ASK_OFF;
+}
+
 kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     int e;
     anx_strlcpy(anx_sentinel_val, anx_sentinel, sizeof anx_sentinel_val);
@@ -2759,8 +2767,7 @@ kern_return_t anx_sbx_start(kmod_info_t *ki, void *d) {
     if (!PE_parse_boot_argn("ansb_enforce_proc", anx_enforce_proc, sizeof anx_enforce_proc - 1)) anx_enforce_proc[0] = 0;
     PE_parse_boot_argn("ansb_enforce_self", &anx_enforce_self, sizeof anx_enforce_self);
     PE_parse_boot_argn("ansb_spawnattr", &anx_spawnattr_on, sizeof anx_spawnattr_on);
-    PE_parse_boot_argn("ansb_ask", &anx_ask_mode, sizeof anx_ask_mode);
-    if (anx_off || anx_ask_mode < ANX_ASK_OFF || anx_ask_mode > ANX_ASK_ON) anx_ask_mode = ANX_ASK_OFF;
+    anx_read_ask();
     anx_enforce = anx_eval_on && anx_enforce;
     anx_enforce_self = anx_eval_on && anx_enforce_self;
     anx_read_enforce_own();
