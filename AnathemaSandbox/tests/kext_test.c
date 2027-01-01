@@ -7,6 +7,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 /* sandbox.c declares the kernel's own of these */
 #define printf fk_printf
@@ -333,7 +335,8 @@ void *fk_get(const char *d, const char *k) __asm("__ZNK12OSDictionary9getObjectE
 void *fk_get(const char *d, const char *k) { assert(!strncmp(d, "<dict>", 6)); char b[200]; sprintf(b, "<key>%s</key>", k); const char *v = strstr(d, b); return v ? (void *)(uintptr_t)(v + strlen(b)) : 0; }
 static int nodict; /* 1: no memory for a new one, 2: nothing can be put in */
 void *fk_new(unsigned n) __asm("__ZN12OSDictionary12withCapacityEj");
-void *fk_new(unsigned n) { if (nodict == 1) return 0; ndict++; return strcpy(malloc(400), "<dict>"); }
+static void **taken; static char others_own[8]; /* somebody else fills the place while ours is made */
+void *fk_new(unsigned n) { if (taken) *taken = others_own, taken = 0; if (nodict == 1) return 0; ndict++; return strcpy(malloc(400), "<dict>"); }
 bool fk_set(char *d, const char *k, const char *v) __asm("__ZN12OSDictionary9setObjectEPKcPK15OSMetaClassBase");
 bool fk_set(char *d, const char *k, const char *v) {
     const char *e = strncmp(v, "<array>", 7) ? strstr(v, "/>") + 2 : strstr(v, "</array>") + 8;
@@ -1699,11 +1702,24 @@ static void runs_for(struct proc *p, int i) { resp_p[nresp] = p, resp_i[nresp++]
 
 struct ident { int refs; char path[64]; char pad[0x70 - 68]; void *ents; void *elsewhere; };
 static struct ident id_;
-static int reader; /* 1: Quarantine's reader looks at another place */
+static int reader; /* 1: Quarantine's reader looks at another place, 2: and another program has put its own there meanwhile */
+static void *other_cpu; /* what another CPU has read from the place while it was there */
+static const char *build_ = ""; static int nbuild;
+int kernel_sysctlbyname(const char *n, void *o, size_t *l, void *nw, size_t nl) {
+    assert(!strcmp(n, "kern.osversion") && !nw && !nl), nbuild++;
+    if (strlen(build_) + 1 > *l) return ENOMEM;
+    return *l = strlen(build_) + 1, memcpy(o, build_, *l), 0;
+}
 static int id_for(struct proc *p, int fl, void **out) { return id_.refs++, *out = &id_, 0; }
 static void id_release(void *i) { ((struct ident *)i)->refs--; }
 static void *id_path(void *i) { return ((struct ident *)i)->path; }
-static void *id_ents(void *i) { return reader ? ((struct ident *)i)->elsewhere : ((struct ident *)i)->ents; }
+static void *id_ents(void *i) {
+    struct ident *d = i;
+    if (!reader) return d->ents;
+    if (d->ents) other_cpu = d->ents;
+    if (reader == 2 && d->ents) d->ents = others_own;
+    return d->elsewhere;
+}
 static void test_resp(void) {
     void *was[ANX_RESP_SLOTS];
     memcpy(was, anx_resp, sizeof was);
@@ -1720,6 +1736,26 @@ static void test_resp(void) {
     strcpy(id_.path, "/A/Terminal");
     const int mode = anx_ask_mode;
     anx_ask_mode = ANX_ASK_ON;
+    /* The place is known for one build of macOS. Before launchd has said which one this is: nothing written, asked again. On another: nothing
+     * written, said once. The tests below are the third case, so this runs in a child: what was found out is kept */
+    static const char *const builds[] = { "26C63", "26C6", "26C622", "27A1", "a build's name that is far too long for it" };
+    for (unsigned i = 0; i < sizeof builds / sizeof builds[0]; i++) {
+        const pid_t c = fork();
+        if (!c) {
+            anx_k_proc_notify_exec_complete(t);
+            assert(nbuild == 1 && !id_.ents && !id_.refs);
+            outn = 0, out_[0] = 0, build_ = builds[i];
+            for (int n = 0; n < 3; n++) anx_k_proc_notify_exec_complete(t);
+            assert(!id_.ents && !id_.refs && !ndict && !anx_resp_given);
+            const char *line = strstr(out_, "is not 26C62");
+            assert(i == 4 ? !line : line && strstr(out_, builds[i]) && !strstr(line + 1, "is not 26C62") && nbuild == 2);
+            build_ = "26C62", anx_k_proc_notify_exec_complete(t);
+            assert(i == 4 ? !!id_.ents : !id_.ents); /* what it once was, it stays until the next start */
+            _exit(0);
+        }
+        int st; assert(waitpid(c, &st, 0) == c && !st);
+    }
+    build_ = "26C62";
     anx_k_proc_notify_exec_complete(l); /* not its own identity */
     anx_k_proc_notify_exec_complete(a); /* no program of the system */
     const int nun = nunser;
@@ -1747,9 +1783,21 @@ static void test_resp(void) {
     assert(d && ndict == 1 && !strcmp(d, "<dict><key>com.apple.private.tcc.allow-prompting</key><array><string>kTCCServiceAll</string></array>") && anx_resp_given == 1);
     anx_k_proc_notify_exec_complete(t);
     assert(id_.ents == d && ndict == 1); /* once */
-    osobject_release(d), id_.ents = 0, reader = 1;
-    anx_k_proc_notify_exec_complete(t);
-    assert(!id_.ents && !ndict && anx_resp_ents_off && !id_.refs && !v.refs && !v2.refs);
+    osobject_release(d), id_.ents = 0; /* as Quarantine does when the identity goes */
+    assert(!ndict);
+    /* the place is taken while we make ours: ours is released, once, and the other stays */
+    taken = &id_.ents, anx_k_proc_notify_exec_complete(t);
+    assert(id_.ents == others_own && !ndict && !anx_resp_ents_off && anx_resp_given == 1 && !id_.refs);
+    /* The reader says something else: taken out again. Another CPU may have read it in between, so it must still be whole
+     * (the address checker sees a use after free) and it is never released. Nor if somebody else's is there by then */
+    for (reader = 1; reader < 3; reader++) {
+        id_.ents = 0, anx_resp_ents_off = 0, ndict = 0;
+        anx_k_proc_notify_exec_complete(t);
+        assert(id_.ents == (reader == 2 ? others_own : 0) && anx_resp_ents_off && !id_.refs && !v.refs && !v2.refs && anx_resp_given == 1);
+        assert(other_cpu && !strncmp(other_cpu, "<dict><key>com.apple.private.tcc.allow-prompting", 48) && ndict == 1);
+        free(other_cpu), other_cpu = 0;
+    }
+    id_.ents = 0, ndict = 0;
     reader = 0, anx_k_proc_notify_exec_complete(t);
     assert(!id_.ents);
     anx_resp_ents_off = 0, anx_ask_mode = mode;
