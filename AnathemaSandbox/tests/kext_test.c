@@ -1671,6 +1671,16 @@ static int thinks(void) { /* the question stands on the screen for 100 s, then t
 }
 static int signalled(void) { return EINTR; }
 static int changes_then_says(void) { assert(!call(sbd, 40, 0)); return says(); }
+static int open_e(struct proc *p, struct vnode *v);
+#define SECS(t) ((clock_ - (t)) / 1000000000ull)
+static struct proc *finder; static struct vnode *finder_f; static int finder_opened;
+static int silent_finder_opens(void) { /* somebody waits; the Finder opens a file: at once, without a message */
+    const uint64_t t = clock_; const int n = nall;
+    assert(!open_e(finder, finder_f) && clock_ == t && nall == n && anx_ask_st.waiting == 1);
+    return finder_opened++, silent();
+}
+static int port_after_20(void) { clock_ += 1000000000ull; if (!no_port) { clock_ -= 1000000000ull; return says(); } static int n; if (++n == 20) no_port = 0; return 35; }
+static int others_first_after_40(void) { static int n; silent(); if (++n == 40) assert(verdict(sbd, 77777777, 0) == ESRCH); return 35; }
 static int accesses(struct proc *p, struct vnode *v) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_access(0, v, 0, 2 << 6); cur = o; assert(!locked); return e; }
 /* copyfile(2), clonefile(2), link(2): src is read, old is what the copy writes over */
 static int copies(struct proc *p, struct vnode *src, struct vnode *old) { struct proc *o = cur; cur = p; int e = anx_k_vnode_check_copyfile(0, V, 0, old, 0, src, 0, 0, 0, 0); cur = o; assert(!locked); return e; }
@@ -1765,20 +1775,43 @@ static void test_ask(void) {
     while_asleep = says, answer_ = 1, nsent = 0;
     assert(!open_e(root, f) && !nsent);
 
-    /* sandboxd has never answered: allowed after 5 s, said in the log, then a minute without trying; the program isn't told apart */
-    while_asleep = silent;
+    /* sandboxd has never answered: refused after 60 s, said in the log and in the list; meanwhile no lock is held and the
+     * holder of a right of its own (the Finder) isn't kept waiting. Then a minute without trying, then 5 s each */
+    char holds_x[] = "12345678<dict><key>com.apple.private.tcc.allow</key><array><string>kTCCServiceSystemPolicyAllFiles</string></array></dict>";
+    struct cs_blob holds_b = { holds_x, sizeof holds_x - 1, 0 };
+    static struct vnode finder_v = { "/A/Finder", VREG };
+    finder = mkproc("Finder", 501), finder_f = f, finder->platform = 2, finder->exe = &finder_v, finder_v.csb = &holds_b;
+    while_asleep = silent_finder_opens;
     uint64_t t0 = clock_;
-    outn = 0;
-    assert(!open_e(app, f) && !nsent && nall == 1 && (clock_ - t0) / 1000000000ull >= 5 && (clock_ - t0) / 1000000000ull <= 7 && strstr(out_, "ASK FAILED") && !anx_ask_waits);
-    t0 = clock_;
-    assert(!open_e(app, f) && !open_e(other, d) && nall == 1 && clock_ - t0 < 1000000000ull && anx_ask_st.unproven == 3);
-    clock_ += 61000000000ull;
-    no_port = 1; /* sandboxd's port isn't there */
-    assert(!open_e(app, f) && nall == 1 && !anx_ask_waits && !ncopies);
-    no_port = 0, clock_ += 61000000000ull;
-    send_error = 1;
-    assert(!open_e(app, f) && nall == 2 && !nsent && !anx_ask_waits && !ncopies);
-    send_error = 0, clock_ += 61000000000ull;
+    outn = 0, memset(anx_ask_refs, 0, sizeof anx_ask_refs);
+    assert(open_e(app, f) == EPERM && !nsent && nall == 1 && SECS(t0) == 60 && finder_opened == 60 && !anx_ask_waits);
+    assert(strstr(out_, "ASK FAILED") && strstr(out_, "It has not answered since the start") && strstr(out_, "ansb_ask=1") && anx_ask_refs[0].n == 1 && anx_ask_refs[0].by == ANX_ASK_BY_SILENCE);
+    while_asleep = silent, t0 = clock_, outn = 0;
+    assert(open_e(app, f) == EPERM && open_e(other, d) == EPERM && accesses(app, f) == EPERM && nall == 1 && SECS(t0) == 0 && anx_ask_st.unproven == 4);
+    assert(strstr(out_, "other(") && strstr(out_, "sandboxd gave no answer") && !strstr(out_, "app("));
+    clock_ += 61000000000ull, t0 = clock_;
+    assert(open_e(app, f) == EPERM && nall == 2 && SECS(t0) == 5);
+    /* a signal ends that wait too, and it is no yes */
+    clock_ += 61000000000ull, anx_ask_missed = 0, while_asleep = signalled, t0 = clock_;
+    assert(open_e(app, f) == EINTR && SECS(t0) == 0 && nall == 3 && !anx_ask_waits);
+    /* sandboxd's port isn't there, or takes nothing: tried each second, as long as the wait lasts */
+    while_asleep = silent, no_port = 1, t0 = clock_;
+    assert(open_e(app, f) == EPERM && nall == 3 && SECS(t0) == 60 && !anx_ask_waits && !ncopies);
+    no_port = 0, clock_ += 61000000000ull, anx_ask_missed = 0, send_error = 1, t0 = clock_;
+    assert(open_e(app, f) == EPERM && nall == 63 && SECS(t0) == 60 && !nsent && !anx_ask_waits && !ncopies);
+    /* the answer comes too late for the program that asked: no yes for it, but the next one needn't wait for the minute to end */
+    send_error = 0, answer_ = 0;
+    assert(verdict(app, last_id, 1) == EPERM && anx_now() < anx_ask_pause && verdict(sbd, last_id, 12) == ESRCH && anx_now() < anx_ask_pause && !anx_ask_proven);
+    assert(verdict(sbd, last_id, 1) == ESRCH && anx_ask_proven);
+    while_asleep = says;
+    assert(!open_e(app, f) && nsent == 1 && !call(sbd, 40, 0));
+    /* the port comes up after 20 s: asked then, and the answer counts. Somebody else's first answer starts a waiting question's time anew */
+    anx_ask_proven = anx_ask_missed = 0, no_port = 1, while_asleep = port_after_20, t0 = clock_;
+    assert(!open_e(app, f) && nsent == 2 && SECS(t0) == 20 && !call(sbd, 40, 0));
+    anx_ask_proven = 0, while_asleep = others_first_after_40, t0 = clock_;
+    assert(open_e(app, f) == EPERM && anx_ask_proven && SECS(t0) == 40 + 30);
+    clock_ += 61000000000ull, answer_ = 1, anx_ask_st.lost = 0;
+    exits(finder), finder_v.csb = 0;
 
     /* a folder opened only to search it (a save panel's file is written that way), a program only to run it: no question, not even
        after a no (27.3); O_EVTONLY and anything that reads, writes or makes a file does ask */

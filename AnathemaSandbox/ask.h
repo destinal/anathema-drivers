@@ -11,10 +11,12 @@
  * It must never keep a PC from starting or a user from logging in:
  *  - nothing is asked before the first program of a user (uid 500 and up) reaches such a folder;
  *  - the programs the answer depends on are never asked (anx_ask_deps), nor are launchd and the kernel;
- *  - until sandboxd has answered once since the start, no answer within 5 s means "allowed", with a line in the log, and
- *    for a minute it isn't tried again. Afterwards no answer means EPERM, which isn't remembered: a program could else get
- *    in by stopping its user's tccd. Both are counted (sysctl security.mac.sandbox.ask: unproven=, lost=).
- * The wait holds no lock of ours and ends with any signal, so a waiting program can be killed. */
+ *  - no answer means EPERM, which isn't remembered: a program could else get in by holding the answer up, or by stopping
+ *    its user's tccd. Counted (sysctl security.mac.sandbox.ask): unproven= before sandboxd's first answer since the start,
+ *    lost= after it. The first answer may take 60 s, as sandboxd and tccd are only being started then. When it still hasn't
+ *    come, every program without a right of its own is refused, with a line in the log; ansb_ask=1 lets them in.
+ *    The Finder and other holders of a right of their own (holds.h) never wait: their signature is looked at first;
+ *  - the wait holds no lock of ours and ends with any signal, so a waiting program can be killed. */
 
 typedef void *anx_ask_port;
 extern int host_get_special_port(void *host, int node, int which, anx_ask_port *port);
@@ -33,7 +35,8 @@ enum { ANX_ASK_ALLOW = 2, ANX_ASK_DENY = 1, ANX_ASK_WOULD = 3 }; /* a remembered
 #define ANX_ASK_MSG 0x13392f78      /* its message "approve this", tried: any other number is refused or ends sandboxd */
 #define ANX_ASK_R_WOULD 0x60        /* verdict: a question would be needed */
 #define ANX_ASK_R_PENDING (-35)     /* no verdict yet; sandboxd may not say this one */
-#define ANX_ASK_FIRST_S 5           /* seconds without a sign from sandboxd: before its first answer */
+#define ANX_ASK_FIRST_S 60          /* seconds without a sign from sandboxd: before its first answer */
+#define ANX_ASK_AGAIN_S 5           /* ... before it, when those 60 went by once: not every program waits so long in turn */
 #define ANX_ASK_WAIT_S 30           /* ... and after it (call 41 starts them again) */
 #define ANX_ASK_PAUSE_FIRST_S 60    /* after an answer that didn't come: how long it isn't tried again */
 #define ANX_ASK_PAUSE_S 10
@@ -141,12 +144,13 @@ struct anx_ask_wait {
     uint32_t id, refs, gen;
     int32_t result;
     uint64_t seen; /* seconds: sent, or sandboxd's last sign */
-    uint8_t place, ask, shown; /* shown: sandboxd said "the question is still on the screen" */
+    uint8_t place, ask, unsent, shown; /* shown: sandboxd said "the question is still on the screen" */
 };
 static struct anx_ask_wait *anx_ask_waits;
 static uint32_t anx_ask_id;
-static int anx_ask_proven;
+static int anx_ask_proven, anx_ask_missed; /* sandboxd has answered since the start; its first answer once didn't come in time */
 static uint64_t anx_ask_pause; /* until this second nothing is sent */
+static uint64_t anx_ask_patience(void) { return anx_ask_proven ? ANX_ASK_WAIT_S : anx_ask_missed ? ANX_ASK_AGAIN_S : ANX_ASK_FIRST_S; }
 
 static int anx_ask_same(const struct anx_ask_who *a, const struct anx_ask_who *b) {
     return a->uid == b->uid && a->self == b->self && a->kind == b->kind && !__builtin_memcmp(a->id, b->id, ANX_ASK_PID);
@@ -278,8 +282,7 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
         const int proven = anx_ask_proven;
         lck_mtx_unlock(anx_Al);
         IOFree(n, sizeof *n);
-        if (proven) return anx_ask_inc(lost), 0;
-        return anx_ask_inc(unproven), *e = 0, 0;
+        return proven ? anx_ask_inc(lost) : anx_ask_inc(unproven), 0;
     }
     /* the same question on its way already (another thread or process of the program): one question, one answer */
     for (q = anx_ask_waits; q; q = q->next)
@@ -293,16 +296,20 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
         q->id = anx_ask_id, q->refs = 1, q->gen = anx_ask_gen, q->result = ANX_ASK_R_PENDING, q->seen = anx_now();
         q->w = *w, q->place = (uint8_t)place, q->ask = (uint8_t)ask;
         q->next = anx_ask_waits, anx_ask_waits = q;
-        q->refs++; /* while it is sent without the lock */
-        lck_mtx_unlock(anx_Al);
-        sent = anx_ask_send(p, q->id, anx_ask_places[place].service, ask);
-        anx_ask_inc(sent);
-        lck_mtx_lock(anx_Al);
-        q->refs--;
-        if (sent && q->result == ANX_ASK_R_PENDING) q->result = -1, wakeup(q);
+        q->unsent = 1;
     }
     anx_ask_inc(waiting);
     while (q->result == ANX_ASK_R_PENDING) {
+        if (q->unsent) {
+            q->unsent = 0; /* our reference keeps q while it is sent without the lock */
+            lck_mtx_unlock(anx_Al);
+            sent = anx_ask_send(p, q->id, anx_ask_places[place].service, ask);
+            anx_ask_inc(sent);
+            lck_mtx_lock(anx_Al);
+            if (q->result != ANX_ASK_R_PENDING) break;
+            if (sent && anx_ask_proven) { q->result = -1, wakeup(q); break; }
+            q->unsent = sent != 0; /* early in the start sandboxd's port isn't there yet: again in a second */
+        }
         struct timespec ts = { 1, 0 };
         int s = msleep(q, anx_Al, 0x100 /* PCATCH */ | 32 /* PWAIT */, "anx_ask_the_user", &ts);
         if (q->result != ANX_ASK_R_PENDING) break;
@@ -312,7 +319,7 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
             r = -1;
             break;
         }
-        if (anx_now() - q->seen >= (anx_ask_proven ? ANX_ASK_WAIT_S : ANX_ASK_FIRST_S)) q->result = -1, wakeup(q);
+        if (anx_now() - q->seen >= anx_ask_patience()) q->result = -1, wakeup(q);
     }
     __atomic_fetch_sub(&anx_ask_st.waiting, 1, __ATOMIC_RELAXED);
     const int32_t res = q->result;
@@ -324,7 +331,7 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
     else if (res == ANX_ASK_R_WOULD) r = ANX_ASK_WOULD;
     else {
         if (res != -1) *e = res > 0 && res < 107 ? res : EPERM; /* sandboxd's own error: refused, not remembered */
-        else if (!proven) anx_ask_inc(unproven), *e = 0;
+        else if (!proven) anx_ask_inc(unproven), anx_ask_missed = 1;
         else anx_ask_inc(lost);
         if (res == -1) anx_ask_pause = anx_now() + (proven ? ANX_ASK_PAUSE_S : ANX_ASK_PAUSE_FIRST_S);
     }
@@ -334,9 +341,10 @@ static int anx_ask_solicit(struct proc *p, const char *who, const struct anx_ask
     if (!r && *e != EINTR) {
         static int left = 200;
         if (anx_left(&left))
-            printf("AnathemaSandbox: ASK FAILED: the permission service (sandboxd) gave no answer for %s(%d), %s (send %d, verdict %d): %s\n", who,
-                   proc_pid(p), anx_ask_places[place].service, sent, res,
-                   *e ? "refused, not remembered" : "allowed, it has not answered since the start; not asked again for a minute");
+            printf("AnathemaSandbox: ASK FAILED: the permission service (sandboxd) gave no answer for %s(%d), %s (send %d, verdict %d): refused, not remembered%s\n",
+                   who, proc_pid(p), anx_ask_places[place].service, sent, res,
+                   proven ? "" : ". It has not answered since the start: until it does, no program without a right of its own can read "
+                                 "Documents, Desktop and Downloads. ansb_ask=1 in xargs.txt lets them in");
     }
     return r;
 }
@@ -446,8 +454,9 @@ static int anx_ask_file(struct vnode *vp, int ask, int refused) {
     if (!v) {
         if (h.e == EPERM) {
             lck_mtx_lock(anx_Al);
-            anx_ask_quiet(who, place, ANX_ASK_BY_SILENCE, folder, h.ms);
+            const int first = anx_ask_quiet(who, place, ANX_ASK_BY_SILENCE, folder, h.ms);
             lck_mtx_unlock(anx_Al);
+            if (first) printf("AnathemaSandbox: %s(%d) refused, %s: %s\n", who, proc_pid(p), anx_ask_places[place].service, anx_ask_by[ANX_ASK_BY_SILENCE]);
         }
         return h.e;
     }
@@ -540,8 +549,12 @@ static int anx_ask_call(struct proc *p, int call, user_addr_t arg) {
     if (q && call == 41) q->seen = anx_now(), q->shown = 1;
     else if (q && q->result == ANX_ASK_R_PENDING) {
         q->result = a[2] == -1 ? EPERM : a[2]; /* -1 is our own "no answer" */
-        if (!a[2] || a[2] == 1 || a[2] == ANX_ASK_R_WOULD) anx_ask_proven = 1, anx_ask_pause = 0;
         wakeup(q);
+    }
+    /* it answers, be it too late for the one who asked */
+    if (call == 33 && (!a[2] || a[2] == 1 || a[2] == ANX_ASK_R_WOULD)) {
+        if (!anx_ask_proven) for (struct anx_ask_wait *o = anx_ask_waits; o; o = o->next) o->seen = anx_now(); /* and comes to the others now */
+        anx_ask_proven = 1, anx_ask_pause = 0;
     }
     lck_mtx_unlock(anx_Al);
     return !q && call == 33 ? ESRCH : 0;
