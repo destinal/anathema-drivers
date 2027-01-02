@@ -51,7 +51,8 @@ static const struct anradeon_info board = {
 static struct anradeon_info info;
 static unsigned services, remaining, refs, attempts, denied, opened, closed, requests, retries;
 static unsigned fail_map, map_attempts, lists;
-static enum { NORMAL, FINAL_COPY, FINAL_SHORT, WAIT_ERROR, TIMEOUT_UNMAP } wait_case;
+static enum { NORMAL, FINAL_COPY, FINAL_SHORT, WAIT_ERROR, TIMEOUT_UNMAP,
+              SLICED_COPY, SLICED_POLL, SLICED_BUSY } wait_case;
 static unsigned waits, queries, unmap_errors;
 enum { PORT = 7, ITERATOR = 10, TASK = 11 };
 
@@ -97,12 +98,35 @@ static int close_port(uint32_t port)
     return wait_case == FINAL_COPY || wait_case == TIMEOUT_UNMAP ? 5 : 0;
 }
 
-/* Advance past the client deadline after the first simulated timeout. */
+/* The client starts at 10 s with an absolute deadline of 12 s. Let the
+ * clocks advance by different amounts. Expected values are in milliseconds
+ * before and after the 250 ms gate limit. The last call is a poll. */
+static const struct { unsigned user, kernel, translated, limited; } slices[] = {
+    {10000, 3000, 5000, 3250},
+    {11250, 3500, 4250, 3750},
+    {11900, 3800, 3900, 3900},
+    {12001, 3901,    0,    0}
+};
+enum { NS_PER_MS = 1000000, NSLICES = sizeof slices / sizeof slices[0] };
+
+static uint32_t wait_seed(void) { return 0x729fc3a1u + wait_case; }
+
 int64_t andrm_be_user_now(void)
 {
+    if (wait_case >= SLICED_COPY) {
+        assert(waits < NSLICES);
+        return (int64_t)slices[waits].user * NS_PER_MS;
+    }
+    /* Other busy cases jump past the deadline after one timeout. */
     return (int64_t)ticks() + (busy_fence() && waited ? 3000000000LL : 0);
 }
-int64_t andrm_be_kernel_now(void) { return (int64_t)ticks(); }
+int64_t andrm_be_kernel_now(void)
+{
+    /* The gate also reads uptime on the final context check. */
+    if (wait_case >= SLICED_COPY)
+        return (int64_t)slices[waits < NSLICES ? waits : NSLICES - 1].kernel * NS_PER_MS;
+    return (int64_t)ticks();
+}
 
 /* Check the kernel copy, translating its verified offsets back to local
  * pointers so the mock consumes that copy instead of the original tree. */
@@ -158,6 +182,10 @@ static int mock_method(uint32_t port, uint32_t sel, const uint64_t *in, uint32_t
         unsigned cmd = (unsigned)in[0], size = (cmd >> 16) & 0x1fff;
         void *arg = (void *)(uintptr_t)in[1];
         uint64_t now = andrm_be_kernel_now();
+        if (cmd == DRM_IOCTL_AMDGPU_WAIT_CS && wait_case >= SLICED_COPY) {
+            union drm_amdgpu_wait_cs *w = arg;
+            assert(waits < NSLICES && w->in.timeout == (uint64_t)slices[waits].translated * NS_PER_MS);
+        }
         assert(xkg_check(cmd, arg, size, now, ANRADEON_WAIT_NS));
         if (cmd == DRM_IOCTL_AMDGPU_CTX &&
             ((union drm_amdgpu_ctx *)arg)->in.op == AMDGPU_CTX_OP_QUERY_STATE2)
@@ -169,9 +197,23 @@ static int mock_method(uint32_t port, uint32_t sel, const uint64_t *in, uint32_t
         if (cmd == DRM_IOCTL_AMDGPU_WAIT_CS) {
             union drm_amdgpu_wait_cs *w = arg;
             ++waits;
-            assert(submitted == 1 && queries == 2 && !released && waits <= 2);
+            assert(submitted == 1 && queries == 2 && !released);
             assert(w->in.ctx_id == 17 && w->in.handle == 42);
             assert(w->in.ip_type == AMDGPU_HW_IP_DMA && !w->in.ip_instance && !w->in.ring);
+            if (wait_case >= SLICED_COPY) {
+                assert(w->in.timeout == (uint64_t)slices[waits - 1].limited * NS_PER_MS);
+                assert(!xtx_check(data[SOURCE], data[DEST], wait_seed(), 0));
+                /* Overwrite the union so every retry has to restore the request. */
+                memset(w, 0xa5, sizeof *w);
+                w->out.status = 1;
+                if ((wait_case == SLICED_COPY && waits == 3) ||
+                    (wait_case == SLICED_POLL && waits == NSLICES)) {
+                    memcpy(data[DEST] + XTX_GUARD, data[SOURCE] + XTX_GUARD, XTX_BYTES);
+                    w->out.status = 0;
+                }
+                return 0;
+            }
+            assert(waits <= 2);
             if (busy_fence() && waited) {
                 assert(++retries == 1 && !w->in.timeout);
                 if (test == TIMEOUT_COPIED)
@@ -202,16 +244,17 @@ static int mock_method(uint32_t port, uint32_t sel, const uint64_t *in, uint32_t
 static void check_waits(void)
 {
     test = TIMEOUT;
-    for (wait_case = FINAL_COPY; wait_case <= TIMEOUT_UNMAP; ++wait_case) {
+    for (wait_case = FINAL_COPY; wait_case <= SLICED_BUSY; ++wait_case) {
+        int complete = wait_case == FINAL_COPY || wait_case == SLICED_COPY || wait_case == SLICED_POLL;
         unsigned before = closed;
         created = mapped = released = submitted = waited = retries = 0;
         queries = waits = unmap_errors = lists = map_attempts = 0;
         int fd = xtx_open_node();
         assert(fd >= 0);
         struct transport t = {fd, andrm_ioctl, map_bo, unmap_bo};
-        const uint32_t seed = 0x729fc3a1u + wait_case;
+        const uint32_t seed = wait_seed();
         const char *err = run_copy(&t, 1, seed);
-        if (wait_case == FINAL_COPY) {
+        if (complete) {
             assert(!err && !xtx_verify(data[SOURCE], data[DEST], seed));
         } else if (wait_case == FINAL_SHORT) {
             assert(err && !strcmp(err, "readback, source, guard or packet mismatch"));
@@ -221,9 +264,14 @@ static void check_waits(void)
         }
         assert(created == NOBJ && map_attempts == NOBJ && mapped == NOBJ);
         assert(lists == 1 && submitted == 1 && released == NOBJ);
-        assert(waits == (wait_case == WAIT_ERROR ? 1u : 2u));
-        assert(retries == (wait_case != WAIT_ERROR));
-        assert(queries == (wait_case == FINAL_COPY || wait_case == FINAL_SHORT ? 3u : 2u));
+        if (wait_case >= SLICED_COPY) {
+            assert(waits == (wait_case == SLICED_COPY ? 3u : NSLICES));
+            assert(!retries);
+        } else {
+            assert(waits == (wait_case == WAIT_ERROR ? 1u : 2u));
+            assert(retries == (wait_case != WAIT_ERROR));
+        }
+        assert(queries == (complete || wait_case == FINAL_SHORT ? 3u : 2u));
         assert(unmap_errors == (wait_case == TIMEOUT_UNMAP));
         errno = 0;
         int close_error = do_close(fd);
@@ -238,6 +286,7 @@ static void check_waits(void)
     }
     wait_case = NORMAL;
     puts("Host only: final poll copy, short copy, wait error and timeout with failed unmap passed");
+    puts("Host only: XTX clock translation, short last slice, final poll and timeout passed");
 }
 
 /* Resolve the native client's entire IOKit surface locally. */
