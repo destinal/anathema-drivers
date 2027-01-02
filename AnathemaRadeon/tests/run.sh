@@ -32,7 +32,7 @@ CC="$CC" bash "$T/run_close_scan.sh"
 
 echo "== rules of single files"
 cd "$T"
-for t in screens_test gate_rules smu_rules; do
+for t in screens_test gate_rules smu_rules c8_clock; do
   $CC -Wall -Werror $SAN -pthread -I"$R" -o "$out/$t" $t.c
   "$out/$t"
 done

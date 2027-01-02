@@ -79,6 +79,23 @@ IOService *
 bool
 #include "board_start.inc"
 
+struct AnathemaFB : IOService {
+	IOService *probe(IOService *, SInt32 *);
+};
+#define KERNEL 1
+#include "board_fb.inc"
+#undef KERNEL
+
+static bool frame(IOPCIDevice &p)
+{
+	AnathemaFB fb;
+	const unsigned before = p.writes;
+	SInt32 score = 0;
+	bool took = fb.probe(&p, &score) != nullptr;
+	assert(p.writes == before);
+	return took;
+}
+
 static bool probe(IOPCIDevice &p)
 {
 	AnathemaRadeon r;
@@ -137,7 +154,24 @@ int main()
 	assert(!r.start(&p) && !p.waits);
 	// Only the explicitly requested physical display may arrive with bus
 	// mastering already enabled. It has to turn off before memory enable.
+	assert(!frame(p));
+	args["c8dp"] = "2";
+	assert(!frame(p));
 	args["c8dp"] = "1";
+	args["c8desktop"] = "0";
+	assert(!frame(p));
+	args["c8desktop"] = "1";
+	assert(frame(p));
+	{ auto b=p; b.fn++; assert(!frame(b)); }
+	{ auto b=p; b.bus++; assert(!frame(b)); }
+	{ auto b=p; b.slot++; assert(!frame(b)); }
+	for (auto reg : {8,0x2c,0x10,0x14,0x18,0x1c,0x24}) {
+		auto b=p; b.cfg[reg] ^= 1; assert(!frame(b));
+	}
+	for (auto reg : {0x10,0x18,0x24}) {
+		auto b=p; b.mem.erase(reg); assert(!frame(b));
+		b=p; b.mem[reg].size >>= 1; assert(!frame(b));
+	}
 	for (unsigned cmd : {4u,6u}) {
 		IOPCIDevice direct;
 		direct.command=cmd;
