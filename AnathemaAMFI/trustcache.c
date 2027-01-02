@@ -146,14 +146,14 @@ int anx_tc_flags(const struct anx_tc *t, const uint8_t *h) {
 
 int anx_tc_contains(const struct anx_tc *t, const uint8_t *h) { return anx_tc_flags(t, h) >= 0; }
 
+/* an entry with none of the three kinds is not ours to mark (a future flag must opt in, not slip in) */
+static int marks(int f) {
+    return f >= 0 && !(f & ANX_TC_FLAG_NO_PLATFORM) && (f & (ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_APPLE | ANX_TC_FLAG_APPLE_PATCHED));
+}
+
 int anx_tc_platform_mark(const struct anx_tc *t, int cpu_type, const uint8_t *h, uint32_t *cs_flags) {
-    int f;
     if (!h || !cs_flags || (cpu_type != ANX_CPU_TYPE_X86_64 && cpu_type != ANX_CPU_TYPE_ANY)) return 0;
-    f = anx_tc_flags(t, h);
-    /* an entry with none of the three kinds is not ours to mark (a future flag must opt in, not slip in) */
-    if (f < 0 || (f & ANX_TC_FLAG_NO_PLATFORM) ||
-        !(f & (ANX_TC_FLAG_M27AOT | ANX_TC_FLAG_APPLE | ANX_TC_FLAG_APPLE_PATCHED)))
-        return 0;
+    if (!marks(anx_tc_flags(t, h))) return 0;
     /* CS_HARD | CS_KILL: the mark is given for the cdhash, which covers the CodeDirectory, not the file's pages. A copy
      * changed after signing keeps that cdhash; without these, cs_invalid_page only clears CS_VALID on its first
      * changed page and the process runs on as a platform binary (csb_platform_binary stays). With them it is killed. */
@@ -167,13 +167,16 @@ int anx_tc_call95(const struct anx_tc *t, uint64_t arg, anx_copyin_fn in, anx_co
                   uint8_t *cdhash_out, int *found_out) {
     uint8_t a[24], h[ANX_TC_CDHASH], res[8];
     uint32_t len;
-    int found, i;
+    int found, f, i;
     if (in(arg, a, sizeof a, ctx)) return ANX_EFAULT;
     len = rd_le32(a + 8);
     /* 27.3's library refuses other lengths before it calls; a caller that does not is answered as it would be */
     if (len < 20 || len > 64) return ANX_EINVAL;
     if (in(rd_le64(a), h, sizeof h, ctx)) return ANX_EFAULT;
-    found = anx_tc_contains(t, h);
+    /* A yes makes the file a platform program to Security (validation category 1, `anchor apple`), and services take it
+     * for Apple's: tccd then refuses its privacy requests without asking. Not for ours unless the kernel marks it too. */
+    f = anx_tc_flags(t, h);
+    found = f >= 0 && (!(f & ANX_TC_FLAG_OWN) || marks(f));
     /* exactly 1 or 0: Security's validation category reads "== 1" as platform, `anchor apple` reads "!= 0" */
     for (i = 0; i < 8; i++) res[i] = 0;
     res[0] = (uint8_t)found;

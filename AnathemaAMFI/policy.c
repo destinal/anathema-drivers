@@ -124,7 +124,7 @@ static int anx_trust_cache_query(struct proc *p, user_addr_t arg) {
         proc_name(proc_pid(p), name, sizeof name);
         if (e) printf("AnathemaAMFI: call 0x5f from %s: error %d\n", name, e);
         else printf("AnathemaAMFI: call 0x5f from %s: cdhash %02x%02x%02x%02x%02x%02x... %s\n", name, h[0], h[1], h[2], h[3],
-                    h[4], h[5], found ? "in the trust cache" : "not in the trust cache");
+                    h[4], h[5], found ? "in the trust cache" : anx_tc_contains(&anx_tc, h) ? "ours, not platform" : "not in the trust cache");
     }
     return e;
 }

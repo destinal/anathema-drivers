@@ -287,6 +287,8 @@ from a list of cdhashes made by our build, so our recompiled system programs (wh
 x86_64 binaries the image ships, unchanged or patched by our build, pass `anchor apple`, the keychain's "apple:" partition and every Apple-made
 requirement of the form `identifier "x" and anchor apple`. Nothing else changes: no process is marked as a platform
 binary, and every AMFI call other than 0x5a and 0x5f still gets ENOPOLICY.
+An entry for a program of our own (flag 0x40, the table `OWN` in crates/anathema-media/src/trustcache.rs) without the platform
+mark is answered like a program that is not listed: Security would otherwise take it for Apple's.
 
 - **This relaxes a security check.** On a Mac a cdhash counts only if Apple signed the trust cache that holds it; here
   the list is unsigned and comes from our build pipeline, so whoever controls the build, or can write the kext
