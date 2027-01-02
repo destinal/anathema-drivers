@@ -17,7 +17,7 @@ one() { # one TREE TEST OBJECTS...
 	MSAN_OPTIONS=halt_on_error=0:exitcode=0 "$t/$n" 2>&1 | tail -25; return ${PIPESTATUS[0]}; }
 bad=0
 I=$(objs i $ws src/iwl/fw.c src/iwl/iwl_devices.c src/iwl/bss_params.c src/iwl/amrr.c src/iwl/gen3/pnvm.c) || exit 1
-T=$(objs t $ws src/mt76/mt76_fw.c src/mt76/mt76_air.c) || exit 1
+T=$(objs t $ws src/mt76/mt76_fw.c src/mt76/mt76_air.c src/mt76/mt7925_cmd.c) || exit 1
 one . test_unset_iwl $I || bad=1
 one . test_unset_mt76 $T || bad=1
 mkdir -p "$t/m/AnathemaWiFi"; ln -s "$PWD/../shared" "$t/m/shared"
