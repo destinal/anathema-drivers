@@ -27,3 +27,9 @@ ASAN_OPTIONS=detect_leaks=0 "$tmp/test_cxx17"
 "$cxx" -x c++ -std=c++17 "${flags[@]}" xtx_vram_test.c -o "$tmp/vram_cxx17"
 "$tmp/vram_cxx17"
 echo "XTX VRAM geometry passed in C11 and C++17"
+
+# Exercise the offline text report with generated images only.
+"$cc" -std=c11 "${flags[@]}" ../xtx_board_report.c -o "$tmp/board_c11"
+"$cxx" -x c++ -std=c++17 "${flags[@]}" ../xtx_board_report.c -o "$tmp/board_cxx17"
+python3 -IB test_xtx_board_report.py "$tmp/board_c11"
+python3 -IB test_xtx_board_report.py "$tmp/board_cxx17"

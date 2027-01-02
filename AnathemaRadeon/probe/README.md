@@ -206,10 +206,36 @@ authenticate firmware, prove residency or establish PSP readiness. The
 helper does no staging, register access, submission or waiting. Run
 `bash probe/host-tests/run.sh` from AnathemaRadeon for the synthetic test.
 
+## Compare XTX board table headers offline
+
+From the repository root, use a local copy of one ATOM ROM image. The
+reporter reads standard input and prints selected fields and table sizes.
+It needs no device access. Keep the ROM local and share only the text.
+
+```sh
+out=$(mktemp -d)
+cc -std=c11 -O2 AnathemaRadeon/probe/xtx_board_report.c -o "$out/xtx-board"
+"$out/xtx-board" < /path/to/single-image.rom
+```
+
+The input must match the length at byte 2 in 512-byte blocks and pass
+the 8-bit checksum. Concatenated images, trailing padding and VFCT containers
+are outside this format. The report uses hexadecimal subsystem IDs,
+firmware revision and capability. Selectors and lengths are decimal.
+A missing or zero selector is shown as unknown.
+
+Entries 2, 8 and 15 refer to the zero-based master 2.1 directory.
+Only a zero offset means absent. A short directory or an invalid or
+overlapping reported span stops the report. The optional table versions
+are printed as declared, without interpreting their contents. For example,
+460 bytes includes the four-byte header and leaves 456 bytes of payload.
+Neither the length nor the selector identifies the active power table,
+proves compatibility with a board structure or establishes runtime policy.
+
 ## Offline XTX firmware checks
 
 Run `bash AnathemaRadeon/probe/host-tests/run.sh` from the repository root
-with Clang, Clang++ and their address and undefined behavior sanitizers.
+with Python 3, Clang, Clang++ and their address and undefined behavior sanitizers.
 The fixtures construct the tables in memory. They need no card, privileged
 access or firmware files.
 
@@ -223,7 +249,7 @@ could be part of another 28-byte record header.
 The tests include the XTX and 610M in the same table. The aperture-only
 probe continues to skip ACPI lookup.
 
-The deeper ATOM decoder runs in the host tests only. It covers ROM 2.2 and
+The offline ATOM decoder runs outside the probe. It covers ROM 2.2 and
 2.3, master data 2.1 and FirmwareInfo 3.1 through 3.4. It checks table
 bounds and overlaps, reports the boot memory clock in 10 kHz units and
 kHz, and distinguishes a clear two-stage training bit (`0x400`) from an
