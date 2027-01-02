@@ -40,6 +40,7 @@ for t in test_edp_aux test_radeon_bl; do
   $CXX -std=gnu++17 -Wall -Werror $SAN -o "$out/$t" $t.cpp
   "$out/$t"
 done
+CXX="$CXX" bash "$T/desktop_board.sh" "$out/board"
 sed -n '/^AnathemaRadeon::probe/,/^}/p' "$R/AnathemaRadeon.cpp" >"$out/probe.inc"
 $CXX -std=gnu++17 -Wall -Werror $SAN -I"$out" -o "$out/probe_test" probe_test.cpp
 "$out/probe_test"
