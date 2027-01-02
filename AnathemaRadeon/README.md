@@ -1,5 +1,7 @@
 # AnathemaRadeon (P1a, work in progress)
 
+The [experimental C8 XTX build](C8.md) runs one local LSDMA transfer on a dedicated secondary card. It has its own build flag and two required boot arguments.
+
 By BluePhi09 (the driver's beginning: amdgpu on our layer over XNU) and goldenarmyrebel (Strix Point, the stages, display, video, the panel's
 brightness), pull requests 343 and 350 of [summythq/anathema](https://github.com/summythq/anathema), with Anathema's work on Vega chips on top.
 

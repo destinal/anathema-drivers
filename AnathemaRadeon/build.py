@@ -9,6 +9,7 @@
 #       FBSD_SYS  freebsd-src/sys (sparse is enough, see README.md)
 #       SDK       a macOS SDK with Kernel.framework's headers (tools/m27/kext/fetch_kernel_headers.py), or
 #       XNU       xnu source tree, IOKIT_HEADERS directory containing IOKit/pci/IOPCIDevice.h
+#       RADEON_C8_LOCAL=1   firmware-free XTX experiment in a dedicated OUT (see C8.md)
 #       JOBS      parallel compiles (default: all CPUs)
 # The steps: shim headers (generated from FreeBSD's, see SHIMS), compile, check (no %gs access, no FreeBSD-side
 # import that would bind to a same-named XNU function), panic stubs for every remaining function import
@@ -41,6 +42,23 @@ OWN_HEADERS = {'drivers/gpu/drm/amd/amdgpu/amdgpu_vkms.h': 'amdgpu_vkms.h',
                'drivers/gpu/drm/amd/include/ivsrcid/vcn/irqsrcs_vcn_5_0.h': 'irqsrcs_vcn_5_0.h',
                'include/drm/drm_gem_ttm_helper.h': 'drm_gem_ttm_helper.h',
                'include/drm/drm_format_helper.h': 'drm_format_helper.h'}
+# Local ABI declarations for drm-kmod files without a clear per-file grant
+# at the pinned revision. The C8 build excludes them and verifies compiler dependencies.
+C8_LOCAL = os.environ.get('RADEON_C8_LOCAL') == '1'
+LOCAL_ABI = {
+    'drivers/gpu/drm/amd/amdgpu/amdgpu_trace_freebsd.h': 'amdgpu_trace_freebsd.h',
+    'drivers/gpu/drm/drm_os_freebsd.h': 'drm_os_freebsd.h',
+    'include/drm/drm_device.h': 'drm_device.h',
+    'include/drm/drm_gem_framebuffer_helper.h': 'drm_gem_framebuffer_helper.h',
+    'include/drm/ttm/ttm_sysctl_freebsd.h': 'ttm_sysctl_freebsd.h',
+    'linuxkpi/bsd/include/linux/dma-mapping.h': 'dma-mapping.h',
+    'linuxkpi/bsd/include/linux/module.h': 'module.h',
+}
+HELD_GLUE = {'drivers/gpu/drm/amd/amdgpu/amdgpu_freebsd.c', 'drivers/gpu/drm/drm_os_freebsd.c'}
+if C8_LOCAL:
+    OWN_HEADERS.update(LOCAL_ABI)
+OMIT_GLUE = {os.path.basename(x) for x in HELD_GLUE} if C8_LOCAL else set()
+HELD_INPUTS = set(LOCAL_ABI) | HELD_GLUE if C8_LOCAL else set()
 # files under a free licence that are nothing without those headers: the virtual display, and VCN and JPEG 5.0, which no chip
 # we drive has. xkpi_absent.c defines the names the rest of amdgpu still takes from them.
 NOT_BUILT = {'amdgpu_vkms.c', 'vcn_v5_0_0.c', 'vcn_v5_0_1.c', 'jpeg_v5_0_0.c', 'jpeg_v5_0_1.c'}
@@ -115,13 +133,16 @@ int amdgpu_cs_wait_ioctl(struct drm_device *dev, void *data,
 
 def edited(src, obj):
     """src, or the changed copy of it in obj"""
-    if os.path.basename(src) not in EDITS:
+    ttm = C8_LOCAL and os.path.basename(src) == 'amdgpu_ttm.c'
+    if not ttm and os.path.basename(src) not in EDITS:
         return src
     t = open(src).read()
-    for old, new in EDITS[os.path.basename(src)]:
+    for old, new in EDITS.get(os.path.basename(src), []):
         if t.count(old) != 1:
             sys.exit(f'EDITS: {src}: expected once, found {t.count(old)} times:\n{old}')
         t = t.replace(old, new)
+    if ttm:  # amdgpu_bo_driver is private to this translation unit.
+        t += f'\n#include "{HERE}/probe/lsdma6/xkpi_c8_ttm.inc"\n'
     f = os.path.join(obj, 'edited', os.path.basename(src))
     os.makedirs(os.path.dirname(f), exist_ok=True)
     if not os.path.exists(f) or open(f).read() != t:     # its time decides whether it is compiled again
@@ -173,7 +194,7 @@ def overlay(shim):
     drm, own = env('DRMKMOD'), os.path.join(HERE, 'own')
     h = hashlib.sha256()
     for rel, o in sorted(OWN_HEADERS.items()):
-        if not os.path.exists(os.path.join(drm, rel)):
+        if rel not in HELD_INPUTS and not os.path.exists(os.path.join(drm, rel)):
             sys.exit(f'OWN_HEADERS: {drm} has no {rel}')
         h.update(open(os.path.join(own, o), 'rb').read())
     roots = [{'name': os.path.dirname(os.path.join(drm, rel)), 'type': 'directory', 'contents': [
@@ -191,9 +212,17 @@ def check_licences(objs):
         d = o[:-2] + '.d'
         if not os.path.exists(d):
             sys.exit(f'{d} missing: cannot tell what {o} was built from')
-        read |= {x for x in open(d).read().replace('\\\n', ' ').split() if not x.endswith(':') and os.path.isfile(x)}
+        with open(d) as depfile:
+            read |= {x for x in depfile.read().replace('\\\n', ' ').split() if not x.endswith(':') and os.path.isfile(x)}
+    drm = os.environ.get('DRMKMOD')
+    if drm and HELD_INPUTS:
+        held = {os.path.realpath(os.path.join(drm, rel)) for rel in HELD_INPUTS}
+        for f in read:
+            if os.path.realpath(f) in held:
+                sys.exit(f'Excluded drm-kmod input: {f}')
     for f in sorted(read):
-        head = open(f, errors='replace').read(6000)
+        with open(f, errors='replace') as source:
+            head = source.read(6000)
         m = re.search(r'SPDX-License-Identifier:[ \t]*([^\n*]*)', head)
         if m and 'GPL' in m[1] and not re.search(r'\sOR\s', m[1], re.I):
             bad.append(f'{f}: {m[1].strip()}')
@@ -218,6 +247,10 @@ def compile_all(jobs, flags_of, out_tag, outdir, njobs):
     def one(j):
         src, o, extra = j
         dep = max(os.path.getmtime(src), ours if src.startswith(HERE) else 0)
+        if C8_LOCAL and os.path.basename(src) == 'amdgpu_ttm.c':
+            # The generated AMD source includes this file by name. Editing its
+            # contents leaves the generated source and the flags unchanged.
+            dep = max(dep, os.path.getmtime(os.path.join(HERE, 'probe/lsdma6/xkpi_c8_ttm.inc')))
         if not fresh and os.path.exists(o) and os.path.getmtime(o) >= dep:
             return None
         os.makedirs(os.path.dirname(o), exist_ok=True)
@@ -244,7 +277,7 @@ def drmkmod_jobs(drm, sysdir, obj_root):
                                                  '-I' + f'{sysdir}/compat/linuxkpi/dummy/include']
         per_mod_flags[mod] = fl
         for s in srcs:
-            if not s.endswith('.c'):
+            if not s.endswith('.c') or os.path.basename(s) in OMIT_GLUE:
                 continue
             src = next((f'{p}/{s}' for p in paths if os.path.exists(f'{p}/{s}')), None)
             if not src:
@@ -262,9 +295,9 @@ def drmkmod_jobs(drm, sysdir, obj_root):
                     extra += ['-include', os.path.join(HERE, FIRST[os.path.basename(s)])]
             jobs.append((mod, edited(src, obj), os.path.join(obj, s[:-2] + '.o'), fl + extra))
         # ours, built like the module they look into
-        for src in {'drm': ['tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c', 'xkpi_apps.c', 'xkpi_bomem.c', 'xkpi_sched.c', 'xkpi_block.c', 'xkpi_wipe.c', 'xkpi_present.c', 'xkpi_sleep.c',
+        for src in {'drm': ['tests/selftest_drm.c'] + (['own/drm_os_freebsd.c'] if C8_LOCAL else []), 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c', 'xkpi_apps.c', 'xkpi_bomem.c', 'xkpi_sched.c', 'xkpi_block.c', 'xkpi_wipe.c', 'xkpi_present.c', 'xkpi_sleep.c',
                                                                          'xkpi_absent.c', 'xkpi_regs_dcn35.c', 'xkpi_regs_dcn21.c',
-                                                                         'xkpi_regs_dcn10.c']}.get(mod, []):
+                                                                         'xkpi_regs_dcn10.c'] + (['probe/lsdma6/xkpi_c8.c'] if C8_LOCAL else [])}.get(mod, []):
             jobs.append((mod, os.path.join(HERE, src), os.path.join(obj, 'x_' + os.path.basename(src)[:-2] + '.o'), fl))
     return jobs
 
@@ -678,7 +711,11 @@ def fw_files():
     return out
 
 
-FW_FILES = fw_files()
+if C8_LOCAL:
+    if any(os.environ.get(v) for v in ('FIRMWARE', 'REQUIRE_FIRMWARE', 'RADEON_CHIPS')):
+        sys.exit('Unset FIRMWARE, REQUIRE_FIRMWARE and RADEON_CHIPS for the firmware-free C8 variant')
+    XNU_SRCS += ['probe/radeon_probe.c', 'probe/lsdma6/AnathemaRadeonC8.cpp']
+FW_FILES = [] if C8_LOCAL else fw_files()
 
 
 def xnu_flags():
@@ -703,7 +740,7 @@ def firmware_object(out, c):
     subprocess.run(['rm', '-rf', d], check=True)	# never carry firmware over from an earlier build
     os.makedirs(d, exist_ok=True)
     names = []
-    if not fwdir:
+    if not fwdir and not C8_LOCAL:
         if os.environ.get('REQUIRE_FIRMWARE'):
             sys.exit('REQUIRE_FIRMWARE is set but FIRMWARE is not: no kext without firmware for the hardware')
         sys.stderr.write('\n*** NO FIRMWARE EMBEDDED (FIRMWARE not set): the QEMU self-test can run. '
@@ -771,7 +808,8 @@ def link_kext(out, fbsd_objs, njobs):
     for f in XNU_SRCS:
         src = os.path.normpath(os.path.join(HERE, f))
         o = os.path.join(xdir, os.path.basename(f) + '.o')
-        rc, txt = run((cxx if f.endswith('.cpp') else c) + [src, '-o', o])
+        opts = ['-DRADEON_P0_XTX_ONLY=1', '-DRADEON_P0_APERTURE_ONLY=1'] if C8_LOCAL and f.startswith('probe/') else []
+        rc, txt = run((cxx if f.endswith('.cpp') else c) + opts + [src, '-o', o])
         if rc:
             bad.append((src, txt))
         xobjs.append(o)
@@ -811,7 +849,20 @@ def link_kext(out, fbsd_objs, njobs):
     nm = subprocess.run(['llvm-nm', '--defined-only', '-n', binary], capture_output=True, text=True, check=True).stdout
     with open(os.path.join(out, 'AnathemaRadeon.map'), 'w') as f:
         f.writelines(f'{p[0]} {p[2]}\n' for p in (l.split() for l in nm.splitlines()) if len(p) == 3)
-    subprocess.run(['cp', os.path.join(HERE, 'Info.plist'), os.path.join(kext, 'Contents')], check=True)
+    info = os.path.join(HERE, 'Info.plist')
+    if C8_LOCAL:
+        import plistlib
+        with open(info, 'rb') as src:
+            plist = plistlib.load(src)
+        driver = 'AnathemaRadeonC8'
+        plist['IOKitPersonalities'] = {driver: dict(
+            CFBundleIdentifier=plist['CFBundleIdentifier'], IOClass=driver, IOMatchCategory=driver,
+            IOPCIMatch='0x744c1002', IOPCIClassMatch='0x03000000&0xff000000',
+            IOProbeScore=-1000, IOProviderClass='IOPCIDevice')}
+        with open(os.path.join(kext, 'Contents', 'Info.plist'), 'wb') as dst:
+            plistlib.dump(plist, dst)
+    else:
+        subprocess.run(['cp', info, os.path.join(kext, 'Contents')], check=True)
     check_lset(binary)
     und = subprocess.run(['llvm-nm', '-u', binary], capture_output=True, text=True).stdout.split()
     print(f'kext: {kext} ({os.path.getsize(binary)} bytes), {len(stubs)} panic stubs, {len(clash)} names prefixed, '
