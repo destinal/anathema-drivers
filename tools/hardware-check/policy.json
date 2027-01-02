@@ -1,0 +1,232 @@
+{
+  "Commit": "26a31223c19c5bd908ac90eda45cf57a5ab68930",
+  "Modules": [
+    {
+      "Kext": "AnathemaAMFI",
+      "Ship": "required"
+    },
+    {
+      "Kext": "AnathemaSandbox",
+      "Ship": "required"
+    },
+    {
+      "Kext": "AnathemaACPIPlatform",
+      "Ship": "required"
+    },
+    {
+      "Kext": "AnathemaAccel",
+      "Ship": "required"
+    },
+    {
+      "Kext": "AnathemaDriveGuard",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaVMD",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaRAID",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaUSB1",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaUSB2",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaUSBMap",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaEM",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaIGC",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaRE",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaRGE",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaALC",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaBGE",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaAQ",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaIX",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaMSK",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaVMX",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaAXEN",
+      "Ship": "no"
+    },
+    {
+      "Kext": "AnathemaRNDIS",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaHDA",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaSD",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaFB",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaPS2",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaI2CHID",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaUSBTrackpad",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaAMDGPIO",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaGbE",
+      "Ship": "carried"
+    },
+    {
+      "Kext": "AnathemaWiFi",
+      "Ship": "carried"
+    },
+    {
+      "Kext": "AnxWiFi80211",
+      "Ship": "always",
+      "Off": [
+        "8086:24fd",
+        "8086:24f3",
+        "8086:24f4",
+        "8086:24f5",
+        "8086:24f6",
+        "8086:08b1",
+        "8086:08b2",
+        "8086:08b3",
+        "8086:08b4",
+        "8086:095a",
+        "8086:095b",
+        "8086:272b",
+        "8086:4d40",
+        "8086:7740",
+        "8086:a840"
+      ]
+    },
+    {
+      "Kext": "AnathemaBTFirmware",
+      "Ship": "carried"
+    },
+    {
+      "Kext": "AnathemaBTVirt",
+      "Ship": "carried"
+    },
+    {
+      "Kext": "NVClean",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaMetalNub",
+      "Ship": "no"
+    },
+    {
+      "Kext": "AnathemaRadeon",
+      "Ship": "always",
+      "Off": [
+        "1002:15e7",
+        "1002:1114"
+      ]
+    },
+    {
+      "Kext": "AnathemaHSW",
+      "Ship": "always",
+      "Off": [
+        "8086:0416",
+        "8086:041a",
+        "8086:0a16",
+        "8086:0d12"
+      ]
+    },
+    {
+      "Kext": "AnathemaBDW",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaXe",
+      "Ship": "no",
+      "Off": [
+        "8086:a7ad",
+        "8086:a7a8",
+        "8086:a720",
+        "8086:a721",
+        "8086:a7a0",
+        "8086:a7a1",
+        "8086:a7a9",
+        "8086:a7aa",
+        "8086:a7ab",
+        "8086:a7ac"
+      ]
+    },
+    {
+      "Kext": "AnathemaPlatform",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaCPPC",
+      "Ship": "no"
+    },
+    {
+      "Kext": "AnathemaIntelSpeed",
+      "Ship": "always"
+    },
+    {
+      "Kext": "AnathemaUSBConsole",
+      "Ship": "no"
+    },
+    {
+      "Kext": "AnathemaPVSCSI",
+      "Ship": "always"
+    }
+  ],
+  "NVIDIA": [
+    "10de:2480-24ff",
+    "10de:2580-25ff",
+    "10de:2b80-2bff",
+    "10de:2c00-2c7f",
+    "10de:2d00-2dff",
+    "10de:2f00-2fff"
+  ]
+}

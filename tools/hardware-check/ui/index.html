@@ -1,0 +1,89 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <meta name="referrer" content="no-referrer">
+ <title>Anathema Hardware Check</title>
+ <link rel="icon" href="data:,">
+ <style><!--STYLE--></style>
+</head>
+<body>
+ <header id="menus" aria-label="Application menu">
+  <button aria-label="Anathema" id="brand" data-menu="brand"></button>
+  <button data-menu="file">File</button>
+  <button data-menu="view">View</button>
+  <button data-menu="help">Help</button>
+  <div class="spacer"></div>
+  <span id="speaker" aria-hidden="true"></span><time id="clock"></time>
+  <span id="current-app" aria-hidden="true"></span>
+ </header>
+ <div id="menu" hidden></div>
+ <main id="desktop">
+  <aside id="shortcuts" aria-label="Desktop shortcuts">
+   <button data-action="restore" hidden id="restore"><span data-icon="mac" data-size="48"></span><span>Hardware<br>Check</span></button>
+   <a id="repository" target="_blank" rel="noopener noreferrer"><span data-icon="folder" data-size="48"></span><span>Drivers</span></a>
+   <button data-action="guide"><span data-icon="file" data-size="40"></span><span>Read Me</span></button>
+  </aside>
+  <section id="window" class="window">
+   <div class="titlebar">
+    <h1 id="title">Anathema Hardware Check</h1>
+    <div class="caption">
+     <button class="winbox minimize" aria-label="Minimize" data-action="minimize" title="Minimize"></button>
+     <button class="winbox zoom" id="zoom" aria-label="Maximize" data-action="zoom" title="Maximize"></button>
+     <button class="winbox close" id="exit" aria-label="Close Hardware Check" data-action="quit" title="Close Hardware Check"></button>
+    </div>
+   </div>
+   <section id="summary">
+    <div id="portrait"></div>
+    <div class="machine">
+     <h2 id="model"></h2>
+     <p id="cpu"></p><p id="os"></p>
+    </div>
+    <div class="actions">
+     <button class="bevel" data-action="scan" id="scan"><span data-icon="scan"></span><span>Rescan</span></button>
+     <button class="bevel" data-action="copy" id="quickcopy" title="Copy the full report and coding prompt to your clipboard"><span data-icon="file"></span>Copy for AI</button>
+     <button class="bevel primary" data-action="export" id="export"><span data-icon="save" data-size="20"></span>Export Text</button>
+    </div>
+   </section>
+   <div class="controls">
+    <div class="filters" id="filters" role="group" aria-label="Filter by driver status"></div>
+    <label class="search"><span data-icon="search" data-size="16"></span><input id="search" type="search" aria-label="Find hardware, ID or driver" placeholder="Find hardware" maxlength="80" autocomplete="off" spellcheck="false"></label>
+   </div>
+   <div id="table">
+    <div id="columns" class="grid">
+     <button data-sort="Name">Hardware</button><button data-sort="Driver">Driver</button><button data-sort="Status">Status</button>
+     <div class="corner"></div>
+    </div>
+    <div id="list" aria-label="Hardware results" tabindex="0"></div>
+    <div id="rail" aria-hidden="true">
+     <button id="up" tabindex="-1" aria-label="Scroll up"></button><div id="track"><div id="thumb"></div></div><button id="down" tabindex="-1" aria-label="Scroll down"></button>
+    </div>
+   </div>
+   <footer>
+    <span id="counter" aria-live="polite"></span>
+    <label id="system"><input type="checkbox" id="showSystem">Include system devices</label>
+    <div class="spacer"></div>
+    <a id="source" target="_blank" rel="noopener noreferrer"></a>
+    <button class="bevel mini" data-action="refresh" id="refresh">Update List</button>
+    <span class="grip"></span>
+   </footer>
+  </section>
+ </main>
+ <input type="file" id="file" accept=".txt,.hw,text/plain" hidden>
+ <div id="end" hidden><div data-icon="mac" data-size="72"></div><strong>Hardware Check has closed.</strong><p>You can close this tab.</p></div>
+ <div id="toast" role="status" hidden></div>
+ <dialog id="panel" class="window" aria-labelledby="dialogTitle">
+  <div class="titlebar">
+   <div class="caption"><button class="winbox close" title="Close" aria-label="Close dialog" data-action="dismiss"></button></div>
+   <h2 id="dialogTitle"></h2>
+  </div>
+  <div id="content"></div>
+ </dialog>
+ <script id="data" type="application/json"><!--DATA--></script>
+ <script id="terms" type="application/json"><!--NOTICES--></script>
+ <script><!--ART-->
+<!--SCRIPT--></script>
+</body>
+</html>

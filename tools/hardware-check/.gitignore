@@ -1,0 +1,6 @@
+*.syso
+*.exe
+/hardware-check
+/anathema-hardware-check
+/Anathema-Hardware*.txt
+/Anathema-Report*.html
