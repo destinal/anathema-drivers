@@ -178,6 +178,19 @@ int discovery_pairs_trial(void)
 		CHECK(!backing_mapped() && discovery_payload_trial(words, ring_ptes, aperture,
 		    e, backing_seq(e), &copied, &owned[e]) && !copied && backing_bytes(0));
 		*entry = prior;
+		/* Exchange two payload pages on the same side of this pair.
+		 * Every token is present exactly once with the right flags.
+		 * Check the copy itself refuses before touching the first page. */
+		if (s%16 >= 1 && s%16 <= 7) {
+			u64 *other = &ring_ptes[VM_FIRST + e*VM_STRIDE + (s^15u)];
+			*entry = *other;
+			*other = prior;
+			CHECK(!backing_mapped());
+			CHECK(discovery_payload_trial(words, ring_ptes, aperture,
+			    e, backing_seq(e), &copied, &owned[e]) && !copied && backing_bytes(0));
+			*other = *entry;
+			*entry = prior;
+		}
 		ring_ptes[VM_PAGES-1] = owned[e].dma[s] | 0x67;
 		CHECK(!backing_mapped());
 		ring_ptes[VM_PAGES-1] = 0;
@@ -197,6 +210,6 @@ int discovery_pairs_trial(void)
 		memset(ring_ptes, 0, sizeof(ring_ptes));
 		CHECK(!backing_drop() && !backing_count && !backing_valid() && xkpi_pages_live() == baseline);
 	}
-	printf("CPU TT pairs: 64 rollbacks and retries, 64 peer swaps, 64 aliases, 64 stale tokens, 128 byte changes refused\n");
+	printf("CPU TT pairs: 64 rollbacks and retries, 64 peer swaps, 28 within-pair swaps, 64 aliases, 64 stale tokens, 128 byte changes refused\n");
 	return 0;
 }

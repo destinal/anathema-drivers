@@ -63,6 +63,12 @@ static int training_comparison(void)
 	assert(valid == 3063 && short_page == 9);
 	struct xtx_vbios_info v = training_info(1u << 21);
 	assert(!training_pages(&v, bytes, &a, &b, &n));
+	/* 1023 KiB leaves too little space for a complete page and so
+	 * cannot by itself pin the minimum reservation. At 1020 KiB a
+	 * page fits exactly. The 1 MiB reservation check must still win. */
+	struct xtx_vram_map under;
+	v.fw_reserved_kib = 1020;
+	assert(!xtx_vram_layout(&v, bytes, &under));
 	v.fw_reserved_kib = 1023;
 	assert(!training_pages(&v, bytes, &a, &b, &n));
 	v.fw_reserved_kib = 16384;
@@ -78,6 +84,6 @@ static int training_comparison(void)
 	v.mem_training = XTX_VBIOS_CLEAR;
 	assert(!training_pages(&v, bytes, &a, &b, &n));
 	assert(!a && !b && !n);
-	puts("CPU training layout: 3063 linked matches, 9 short pages refused, 7 controls, no reservation");
+	puts("CPU training layout: 3063 linked matches, 9 short pages refused, 8 controls, no reservation");
 	return 0;
 }

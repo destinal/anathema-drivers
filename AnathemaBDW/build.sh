@@ -18,7 +18,7 @@ clang++ $F $CXX $N -Wno-unused-private-field -c $S/gpu.cpp -o gpu.o
 clang++ $F $CXX $N -c $S/accel_hsw.cpp -o accel.o
 # whether the desktop is drawn on the chip, kept from start to start: NVClean's record, in a file of its own and for this very build
 BID=$(cat $S/*.cpp $S/*.h build.sh ../shared/intel_desk.h ../NVClean/src/kext/{gpuclient,gpusync,gpulimit,accelkeep}.cpp ../NVClean/src/kext/accelstate.h | shasum -a 256 | cut -c1-12)
-R="-DACCEL_NAME=\"anathema-bdw\" -DNVC_BUILD_ID=\"$BID\""
+R="-DACCEL_RETRY -DACCEL_NAME=\"anathema-bdw\" -DNVC_BUILD_ID=\"$BID\""
 clang++ $F $CXX $N $R $ANA_DEFS_DESK -c $S/desk.cpp -o desk.o
 clang++ $F $CXX $N $R -c ../NVClean/src/kext/accelkeep.cpp -o accelkeep.o
 for f in gpuclient gpusync gpulimit surffence; do clang++ $F $CXX $N -Wno-unused-private-field -c ../NVClean/src/kext/$f.cpp -o c_$f.o; done

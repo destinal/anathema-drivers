@@ -9,6 +9,7 @@
  * SPDX-License-Identifier: MIT
  */
 #include "nvos.h"
+#include "mailbox.h"
 #include "nv-gpu-info.h"
 
 nvc_dev *nvc_the_dev;
@@ -190,6 +191,7 @@ static volatile NvU32 *guard_reg[2], *guard_high;
 static NvU32 guard_mask, guard_keep, guard_virt;    /* nvc_r's, for the timer and the panic: no pointer chasing there */
 /* for a panic only: the bind status (0xB80F50), PRAMIN's window register and the first word of the window */
 static volatile NvU32 *panic_bind, *panic_win, *panic_pramin;
+static volatile NvU32 *panic_id;            /* NV_PMC_BOOT_0, offset 0 (ogkm, published/nv_ref.h:108): never all ones on a card that answers */
 static NvU64 panic_bar1, panic_bar1_size;
 static NvU32 panic_win_base, panic_win_clear;
 static NvU32 guard_secs;
@@ -229,6 +231,7 @@ static void guard_arm(const nvc_gpu_desc *desc)
     if (!panic_bind) panic_bind = mk_map_phys(desc->bar[0].phys + R->bind_status, 4, MK_CACHE_UNCACHED);
     if (!panic_win) panic_win = mk_map_phys(desc->bar[0].phys + R->bar0_window, 4, MK_CACHE_UNCACHED);
     if (!panic_pramin) panic_pramin = mk_map_phys(desc->bar[0].phys + 0x700000, 0x10000, MK_CACHE_UNCACHED);
+    if (!panic_id) panic_id = mk_map_phys(desc->bar[0].phys, 4, MK_CACHE_UNCACHED);
     panic_bar1 = desc->bar[1].phys; panic_bar1_size = desc->bar[1].size;
     if (!guard_timer) guard_timer = mk_timer_alloc(guard_fire, NULL);
     if (!guard_timer) mk_trace_pin_error("no timer: this start has no time limit");
@@ -240,13 +243,44 @@ static void guard_arm(const nvc_gpu_desc *desc)
 /* From the panic callback (src/kext/panic.cpp), with the other CPUs stopped: no locks, no tracing, short bounded waits.
  * While the start runs the monitor shows the boot screen (or, from the mode set on, the new surface) and BAR1 may be
  * virtual. nvc_panic reads the state, nvc_panic_bar1 switches between what it found and physical mode, where BAR1 + 0
- * is the start of video memory, and nvc_panic_lands asks the GPU itself whether a write to the boot screen arrived. */
+ * is the start of video memory, and nvc_panic_lands asks the GPU itself whether a write to the boot screen arrived.
+ *
+ * The card may be what the panic is about. A read it doesn't answer holds the processor until PCI Express gives up,
+ * 50 ms by default and up to 64 s where the firmware set it so, and comes back as all ones. So every read is timed: after
+ * PANIC_READ_NS of them together the card is asked nothing more, and one that gave all ones, for its ID too, is gone. */
+#define PANIC_READ_NS 20000000ull       /* a healthy card answers in about 1 us */
+#define PANIC_BIND_NS 10000000ull       /* a BAR1 block that is being bound */
 static NvU32 panic_found[2];
+static NvU64 panic_spent;
+static int panic_mute, panic_gone;      /* no more reads; gone: no writes either */
+
+static NvU32 panic_timed(volatile NvU32 *r)
+{
+    const NvU64 t = mk_now_ns();
+    const NvU32 v = *r;
+    panic_spent += mk_now_ns() - t;
+    if (panic_spent > PANIC_READ_NS) { panic_mute = 1; panic_gone |= v == 0xffffffffu; }
+    return v;
+}
+
+static NvU32 panic_read(volatile NvU32 *r)
+{
+    NvU32 v;
+    if (!r || panic_mute || panic_gone) return 0xffffffffu;
+    v = panic_timed(r);
+    if (v == 0xffffffffu && !panic_mute && panic_id && panic_timed(panic_id) == 0xffffffffu) panic_gone = 1;
+    return v;
+}
+
+int nvc_panic_gone(NvU64 phys)
+{
+    return panic_gone && (!phys || (phys >= panic_bar1 && phys - panic_bar1 < panic_bar1_size));
+}
 
 int nvc_panic(nvc_panic_state *s)
 {
     unsigned i;
-    for (i = 0; i < 2; i++) panic_found[i] = guard_reg[i] ? *guard_reg[i] : 0xffffffffu;
+    for (i = 0; i < 2; i++) panic_found[i] = panic_read(guard_reg[i]);
     s->vf = panic_found[0]; s->bus = panic_found[1];
     s->virt = panic_found[0] != 0xffffffffu && (panic_found[0] & guard_virt) != 0;
     switch (__atomic_load_n(&guard_state, __ATOMIC_ACQUIRE)) {
@@ -259,17 +293,24 @@ int nvc_panic(nvc_panic_state *s)
 
 void nvc_panic_bar1(int physical, nvc_panic_state *s)
 {
+    const NvU64 since = mk_now_ns();
+    NvU32 v;
     unsigned i;
-    for (i = 0; i < 2; i++) {
-        NvU32 v = panic_found[i];
+    for (i = 0; i < 2 && !panic_gone; i++) {
+        v = panic_found[i];
         if (guard_reg[i] && v != 0xffffffffu && (v & guard_mask)) {
             *guard_reg[i] = physical ? v & guard_keep : v;
-            if (i == 0 && guard_high) *guard_high = *guard_high;
+            if (i == 0 && guard_high && (v = panic_read(guard_high)) != 0xffffffffu) *guard_high = v;
         }
     }
-    for (i = 0; i < 1000 && panic_bind && (*panic_bind & 3); i++) mk_delay_us(10);
-    s->vf_now = guard_reg[0] ? *guard_reg[0] : 0xffffffffu;
-    s->bus_now = guard_reg[1] ? *guard_reg[1] : 0xffffffffu;
+    /* by the clock, and no more than a million times if that stands still. Not mk_delay_us: it looks at the thread's stack */
+    for (i = 0; i < 1000000 && panic_bind && !panic_gone && mk_now_ns() - since < PANIC_BIND_NS; i++) {
+        v = panic_mute ? 3 : panic_read(panic_bind);            /* not to be asked any more: the whole time */
+        if (v != 0xffffffffu && !(v & 3)) break;
+        __builtin_ia32_pause();
+    }
+    s->vf_now = panic_read(guard_reg[0]);
+    s->bus_now = panic_read(guard_reg[1]);
 }
 
 int nvc_panic_lands(volatile void *px, NvU64 phys)
@@ -277,17 +318,18 @@ int nvc_panic_lands(volatile void *px, NvU64 phys)
     const NvU32 mark = 0x00a5c33cu;
     NvU64 fb = phys - panic_bar1;
     NvU32 win, got;
-    if (!panic_win || !panic_pramin || phys < panic_bar1 || fb >= panic_bar1_size) return -1;
+    if (!panic_win || !panic_pramin || panic_gone || phys < panic_bar1 || fb >= panic_bar1_size) return -1;
     *(volatile NvU32 *)px = mark;
     __asm__ volatile("sfence" ::: "memory");
-    (void)*(volatile NvU32 *)px;                        /* the write is out once a read behind it returns */
-    win = *panic_win;
+    (void)panic_read((volatile NvU32 *)px);                         /* the write is out once a read behind it returns */
+    win = panic_read(panic_win);
     if (win == 0xffffffffu) return -1;
     *panic_win = (win & ~panic_win_clear) | ((NvU32)(fb >> 16) & panic_win_base);
-    (void)*panic_win;
-    got = panic_pramin[(fb & 0xffff) >> 2];
+    (void)panic_read(panic_win);
+    got = panic_read(&panic_pramin[(fb & 0xffff) >> 2]);
+    if (panic_gone) return -1;
     *panic_win = win;
-    return got == mark;
+    return panic_mute ? -1 : got == mark;
 }
 
 int nvc_start_late(void) { return __atomic_load_n(&guard_state, __ATOMIC_ACQUIRE) == GUARD_FIRED; }
@@ -507,6 +549,8 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     d->dynamic_power = 1;
     mk_trace_pin("dynamic power management set up (never powers down); console_device %d", nv->console_device);
 
+    nvc_mailbox_ask(nv, desc);              /* here in NVIDIA's probe too: before the GSP runs */
+
     rm_set_rm_firmware_requested(NULL, nv);
     mk_log("GSP firmware %s", nv->request_firmware ? "requested" : "NOT requested (open RM needs it)");
     if (!nv->request_firmware) goto fail;
@@ -547,7 +591,9 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     /* How deep RM's start goes: without kernel_stack_pages=8 (16 KiB stacks) a card start was lost here, with no panic */
     const uint32_t left = mk_stack_left();
     mk_stack_mark();
+    nvc_times_begin();
     const int adapter_ok = timed("GPU init with GSP (rm_init_adapter)", rm_init_adapter, nv);
+    nvc_times_end();
     const uint32_t never = mk_stack_low();
     mk_trace_pin("rm_init_adapter: %u bytes of stack left at the call, %u of them used by it (at least %u never)", left,
                  never ? left - never : 0, never);
@@ -557,10 +603,8 @@ int nvc_gpu_start(const nvc_gpu_desc *desc, nvc_progress_fn *cb, void *ctx)
     nv->flags |= NV_FLAG_INITIALIZED;
     nvc_check_adapter_done(d);
     mk_trace_sync(nvc_sync_lines(), 0);
-    /* The UUID: RM first asks the card's PBI mailbox (config 0xb4: command 0xb8, mutex 0xc4), polling up to 100 ms;
-     * on GSP Turing it times out and RM takes the UUID GSP reported. NVIDIA's Linux driver makes the same call. */
     nvc_stage("GPU UUID");
-    rm_get_gpu_uuid_raw(NULL, nv);
+    nvc_mailbox_told(nv, desc);
     nvc_check_after_start(d);
     if (desc->headless) {
         mk_trace_pin("no outputs: BAR1 stays RM's, GPU clients can run");

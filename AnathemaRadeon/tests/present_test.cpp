@@ -34,6 +34,9 @@ static int xkpi_gate_munmap(void *, uint64_t) { return 0; }
 static int xkpi_present_bind(const uint64_t *, uint32_t, void **c) { binds++; if (bindResult == 0) { bound++; *c = &bound; } return bindResult; }
 static void xkpi_present_unbind(void *) { bound--; }
 static int xkpi_present_copy(void *, uint64_t, uint32_t, uint32_t, uint32_t, uint64_t) { return 0; }
+static int xkpi_twin_get(void *, uint64_t, uint64_t, uint32_t, void **) { return ENXIO; }	// run_twins.sh has the twins
+static void xkpi_twin_put(void *) {}
+static int xkpi_twin_copy(void *, uint32_t, uint32_t, uint32_t, uint64_t) { return ENXIO; }
 static void xkpi_thread_release() {}
 static int xkpi_awake_call(int (*f)(void *), void *p, int) { return f(p); }
 static int xb_guarded_call(int (*f)(void *), void *p, int *aborted);

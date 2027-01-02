@@ -28,7 +28,7 @@ static inline void touch_put(uint8_t *p, size_t n, TouchField f, uint32_t v) {
 }
 
 struct Touchpad {
-    enum { kSlots = 10, kSettings = 3 };
+    enum { kSlots = 15, kSettings = 3 };
     struct Slot { TouchField tip, confidence, id, x, y; };
     uint8_t report;                 /* the input report with the fingers */
     uint16_t bytes;                 /* its length with the ID */
@@ -37,6 +37,7 @@ struct Touchpad {
     TouchField scan, count, button;
     int32_t minX, maxX, minY, maxY;
     uint32_t width, height;         /* 0.01 mm */
+    bool sized;                     /* and it is the pad that says so */
     /* what to set to have fingers instead of a mouse: the input mode, then the surface and button switches */
     struct Setting { uint8_t report; uint16_t bytes; TouchField field; } setting[kSettings];
 };
@@ -142,12 +143,22 @@ static inline int touchpad_parse(const uint8_t *d, size_t n, Touchpad *t) {
     }
     for (unsigned k = 0; k < t->slots; k++)
         if (!t->slot[k].tip.size || !t->slot[k].id.size || !t->slot[k].x.size || !t->slot[k].y.size) return 0;
-    if (!t->width || !t->height) {                          /* it does not say: a usual size */
+    t->sized = t->width && t->height;
+    if (!t->sized) {                                        /* it does not say: a usual size */
         t->width = 10500;
         const uint64_t high = (uint64_t)t->width * ((uint32_t)t->maxY - (uint32_t)t->minY) / ((uint32_t)t->maxX - (uint32_t)t->minX);
         t->height = high < 1 ? 1 : high < 100000 ? (uint32_t)high : 100000;
     }
     return 1;
+}
+
+/* the boot argument anpadgesture: 0 a mouse, 1 gestures, 2 gestures if touchpad_sure() */
+#define PADGESTURE_DEFAULT 0u       /* 2u once a real laptop's touchpad has been used with anpadgesture=2 */
+
+/* Does it describe itself well enough to have gestures without being asked? Every distance comes from the size. 30 x 15 mm to 300 x 250 mm:
+ * smaller or larger is a wrong unit or exponent, and a finger would move the pointer by many times too much or too little */
+static inline int touchpad_sure(const Touchpad *t) {
+    return t->sized && t->width >= 3000 && t->width <= 30000 && t->height >= 1500 && t->height <= 25000;
 }
 
 /* The HID-over-I2C command that sets one of the settings, for fingers or for a mouse. Its length, 0 if the pad has none. */
@@ -177,7 +188,8 @@ struct TouchFrame {
     bool button;
     uint16_t scan;                  /* 100 us, by the pad */
     uint32_t clock;                 /* 100 us, by us */
-    struct { uint32_t id; bool tip, palm; int32_t x, y; } finger[Touchpad::kSlots];
+    /* touch and across: how much of it touches, in the pad's own numbers; going: the pad says it is leaving, 5 or 6. 0: the pad doesn't tell */
+    struct { uint32_t id; bool tip, palm; int32_t x, y; uint16_t touch, across; uint8_t going; } finger[Touchpad::kSlots];
 };
 
 /* A pad whose report holds fewer fingers than there are sends the rest in more reports, with a count of 0. */

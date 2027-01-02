@@ -11,6 +11,7 @@ void cez_host_unlock(void);
 int cez_host_wait_idle(void);	/* with the chip locked, returns with it still locked */
 void *cez_host_pci(void);
 unsigned int cez_host_errors(void);
+void cez_host_stalled(void);	/* at the end: says so if the pretend chip waits for a processor still */
 int cez_host_software(void);		/* 1: the desktop was sent back to software drawing */
 uint64_t cez_host_vram(void);		/* where the processor sees the chip's memory */
 uint64_t cez_host_mem(void);		/* the machine's memory, in MiB */

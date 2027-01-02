@@ -14,6 +14,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 enum : uint32_t { BORDER = 65536, GPR = 0x2600, OP_SPIN = 0x7e, OP_WORK = 0x7d, OP_LOOK = 0x7c, IMAGE_AT = 0x90 };       // OP_SPIN: never ends. OP_WORK: us in the next dword. OP_LOOK: GPR = what is at that address
@@ -30,6 +31,7 @@ struct Sim {
 	// again helps. It doesn't always hold them (starts A, B and 7b), so what a driver may count on is neither the old entry nor the new one: here it always gets the old one. fresh: always the new one
 	uint64_t dirs[4][512] = {}; bool fresh = false;
 	uint32_t gpr = 0, ctx = 0;
+	uint64_t latest = 0;                                    // a driver that is still trying then never comes back
 	uint64_t t = 0, busyUntil = 0, nextBus = 0xfff00000ull, nextDir = 0;
 	bool roIgnored = false;                                  // the chip lets clients write to read-only pages
 	bool skip = false;                                       // clients' drawing and dispatches are passed over (bdw_skip.h), for programs in tests/qemu; off, they are refused as ever
@@ -44,6 +46,15 @@ struct Sim {
 	bool never = false, ones = false, loseIrq = false, gdrstStuck = false, frozen = false, hangs = false;
 	int lazyThread = -1, lazySlm = -1, lazyTimes = 1 << 30; uint32_t alsoAt = 0; int hole = -1;       // a thread, a local memory that the clearing job doesn't reach; a mark more, at that dword; an instruction of the clearing that does nothing, though it reads as if it were there
 	std::vector<uint32_t> places; uint32_t asks = 0;       // the clearing job's next page tables, instead of any: it asks once for the place and once for the mark
+	// An engine with an empty ring that still isn't as the books have it (a MacBookAir7,2, 2027-01-01): so many stops of the ring without the idle bit; so many writes of 0 to the head that don't stick
+	int noIdle = 0, headStays = 0; bool idleMissed = false;
+	int behind = 0; bool left = false;                       // so many times it stops for good behind the last number of a client's way out
+	int behindClear = 0; bool cleared = false;              // the same behind the clearing's
+	int flushStuck = 0;                                     // so many times what a client still has under way never ends: the first flush of its way out
+	int saveStuck = 0, loadStuck = 0, kernelStuck = 0;      // so many times it hangs while a client's registers are written to memory (half of the image is), read from there, or the kernel's read
+	uint32_t cantTake = 0;                                  // registers that no engine can take: each loading of them hangs
+	bool kernels(uint32_t c1) const { return drv && (c1 & ~0xfffu) == drv->space[0].ctxGGTT << 12; }
+	bool clients() const { return drv && ctx && ctx != drv->space[0].ctxGGTT << 12; }
 	int mute = 0; bool muteLate = false;            // so many batches from now on get no answer (the clearing jobs aren't batches); late: when all of their commands are done
 	int failAt = -1; uint32_t oddIn = 0; uint32_t oddReg = 0, oddValue = 0; int oddTimes = 0; uint64_t seed = 1;
 	uint32_t writeCount = 0, loseWriteAt = 0;       // that one write to the global table gets lost
@@ -213,7 +224,7 @@ struct Sim {
 			const uint32_t r = i == 10 ? (uint32_t)L3CNTLREG : i == 9 ? (uint32_t)CACHE_MODE_1 : i == 8 ? (uint32_t)GPR : 0x2270 + (7 - i) * 4;
 			if (save) { *gg(at) = r; *gg(at + 4) = i == 8 ? gpr : reg[r]; }
 			else if (*gg(at) != r) { bad("register image without its form", a); }
-			else if (i == 8) gpr = *gg(at + 4); else { reg[r] = *gg(at + 4); holdDirs(r); }
+			else if (i == 8) { gpr = *gg(at + 4); if (gpr == 0xdeadbeef) bad("half of a register image is loaded", a); if (cantTake && gpr == cantTake) { hung = true; acted++; return; } } else { reg[r] = *gg(at + 4); holdDirs(r); }
 		}
 	}
 	void lri(const uint32_t *c, bool priv) { for (uint32_t i = 1; i + 1 < len(c[0]); i += 2) if (c[i] == GPR) gpr = c[i + 1]; else if (!priv) { if (c[i] == CACHE_MODE_1) masked(c[i], c[i + 1]); } else if (c[i] == L3CNTLREG) { if (l3 != 3) bad("the level 3 cache's split changes while it holds something"); reg[c[i]] = c[i + 1]; } else if (c[i] >= 0x2270 && c[i] < 0x2290) { reg[c[i]] = c[i + 1]; holdDirs(c[i]); } else masked(c[i], c[i + 1]); }
@@ -326,25 +337,29 @@ struct Sim {
 			reg[RING_IPEHR] = c[0];
 			if (c[0] >> 27 == PIPE_CONTROL >> 27) {
 				size(c[0], 6);
+				if (flushStuck && clients()) for (uint32_t i = n, k = 0; k < 8; k++) { const uint32_t x = dw(i); if (x >> 23 == OP_SET_CONTEXT && kernels(dw(i + 1))) { flushStuck--; hung = true; acted++; return; } if (x >> 23 != OP_STORE_DW && x >> 23 != OP_ARB_ON_OFF && x) break; i += len(x); }
 				if (c[1] & PC_CS_STALL && c[1] & PC_DC_FLUSH) l3 = l3 == 2 ? 3 : 1; else if ((c[1] & (PC_STATE_INV | PC_CONST_INV | PC_TEX_INV | PC_INSN_INV)) == (PC_STATE_INV | PC_CONST_INV | PC_TEX_INV | PC_INSN_INV) && l3) l3 = 2; else l3 = 0;
 				if (c[1] & PC_TLB_INV) { if (!(c[1] & PC_CS_STALL)) bad("TLB invalidation without a stall"); tlb.clear(); }
 				if (c[1] & PC_QW_WRITE) { if (!(c[1] & PC_GLOBAL_GTT)) bad("write of the ring into a client's space"); uint32_t *q = gg(c[2]); q[0] = c[4]; q[1] = c[5]; }
 			} else switch (c[0] >> 23) {
 			case OP_NOOP: case OP_ARB_ON_OFF: break;
-			case OP_USER_INTERRUPT: irqs++; if (!(reg[RING_IMR] & 1) && !loseIrq) irq = true; break;
+			case OP_USER_INTERRUPT: if (left && behind) { behind--; left = false; hung = true; acted++; return; } if (cleared && behindClear) { behindClear--; cleared = false; hung = true; acted++; return; } left = cleared = false; irqs++; if (!(reg[RING_IMR] & 1) && !loseIrq) irq = true; break;
 			case OP_STORE_DW: size(c[0], 4); *gg(c[1]) = c[3]; break;
 			case OP_SRM: size(c[0], 4); *gg(c[2]) = c[1] == GPR ? gpr : reg[c[1]]; break;
 			case OP_LRI: lri(c, true); break;
 			case OP_SET_CONTEXT: {
 				size(c[0], 2);
+				left = clients();
+				if (saveStuck && clients() && kernels(c[1])) { saveStuck--; acted++; hung = true; const uint32_t keep = gpr; gpr = 0xdeadbeef; image(ctx, true); gpr = keep; return; }
 				if (ctx) image(ctx, true);
 				ctx = c[1] & ~0xfffu;
+				if (int &n = clients() ? loadStuck : kernelStuck; n && !(c[1] & MI_RESTORE_INHIBIT)) { n--; acted++; hung = true; return; }
 				if (!(c[1] & MI_RESTORE_INHIBIT)) image(ctx, false); else for (uint32_t i = 0; i < 8; i++) reg[0x2270 + i * 4] = 0;       // forgotten
 				break;
 			}
 			case OP_BATCH_START:
 				size(c[0], 3);
-				if (!(c[0] & MI_BATCH_PPGTT) && !c[2] && (ram || (drv && drv->euBatch.cpu && gg(c[1]) == drv->euBatch.cpu))) { clearing(c[1]); break; }
+				if (!(c[0] & MI_BATCH_PPGTT) && !c[2] && (ram || (drv && drv->euBatch.cpu && gg(c[1]) == drv->euBatch.cpu))) { clearing(c[1]); cleared = true; break; }
 				if (!(c[0] & MI_BATCH_PPGTT)) { bad("a privileged batch", c[1]); hung = true; break; }
 				if (c[2]) bad("batch above 4 GB");
 				batch(c[1]);
@@ -371,7 +386,11 @@ struct Sim {
 		if (oddIn && !(rnd() % oddIn)) { const uint32_t v = rnd() & 1 ? rnd() : rnd() & 1 ? 0 : ~0u; lied |= r == FORCEWAKE_ACK && v & 1 && !up && upAt; return v; }
 		if (r >= GSM) { const uint64_t e = gtt[(r - GSM) / 8]; return r & 4 ? e >> 32 : (uint32_t)e; }
 		if (r == RING_MI_MODE && (hung || frozen)) acted++;
-		if (r == RING_MI_MODE) return (reg[r] & ~MODE_IDLE) | (!hung && !frozen && t >= busyUntil && ((reg[r] & STOP_RING) || !(reg[RING_CTL] & 1) || reg[RING_HEAD] == reg[RING_TAIL]) ? MODE_IDLE : 0);
+		if (r == RING_MI_MODE) {
+			bool is = !hung && !frozen && t >= busyUntil && ((reg[r] & STOP_RING) || !(reg[RING_CTL] & 1) || reg[RING_HEAD] == reg[RING_TAIL]);
+			if (is && noIdle) { is = false; idleMissed = true; acted++; }
+			return (reg[r] & ~MODE_IDLE) | (is ? MODE_IDLE : 0);
+		}
 		return reg[r];
 	}
 	void wr(uint32_t r, uint32_t v)
@@ -394,7 +413,8 @@ struct Sim {
 		case RING_MI_MODE: case GFX_MODE: case RING_INSTPM: case CACHE_MODE_0: case CACHE_MODE_1: case GT_MODE: case HDC_CHICKEN0: case ROW_CHICKEN: case ROW_CHICKEN2: case HALF_SLICE_CHICKEN3: masked(r, v); break;
 		case 0x4080: case 0x2220: case 0x2228: bad("a register of Haswell's", r); break;
 		case L3CNTLREG: if (reg[RING_CTL] & 1) bad("the level 3 cache's split changes while the ring runs"); reg[r] = v; break;
-		case RING_CTL: reg[r] = v; if (!(v & 1)) ctx = 0; break;
+		case RING_CTL: reg[r] = v; if (!(v & 1)) { ctx = 0; if (idleMissed) { idleMissed = false; noIdle--; } } break;
+		case RING_HEAD: if (!v && reg[r] && headStays) { headStays--; acted++; } else reg[r] = v; break;
 		default: reg[r] = v;
 		}
 		run();
@@ -433,7 +453,7 @@ struct Sim {
 		o.rd = [](void *c, uint32_t r) { return ((Sim *)c)->rd(r); };
 		o.wr = [](void *c, uint32_t r, uint32_t v) { ((Sim *)c)->wr(r, v); };
 		o.now = [](void *c) { return ((Sim *)c)->t += 20; };
-		o.delay = [](void *c, uint32_t us) { Sim *s = (Sim *)c; s->t += us * 1000ull; if (!s->ones) s->run(); };
+		o.delay = [](void *c, uint32_t us) { Sim *s = (Sim *)c; s->t += us * 1000ull; if (s->latest && s->t > s->latest) { printf("FAIL: the driver tries for ever\n"); fflush(stdout); _exit(1); } if (!s->ones) s->run(); };
 		o.alloc = [](void *c, uint32_t n, HgtMem *m) { return ((Sim *)c)->alloc(n, m); };
 		o.free = [](void *c, HgtMem *m) { ((Sim *)c)->free(m); };
 		o.read = [](void *c, uint64_t b, void *to) { uint32_t *p = ((Sim *)c)->page(b); if (p) memcpy(to, p, 4096); return p != nullptr; };

@@ -175,6 +175,18 @@ int main()
         assert(parse(r) && matches(r));
     }
 
+    // Put a nonzero byte just beyond the last inner table. It is
+    // covered by the outer checksum alone, right up to the declared end.
+    static_assert(size < sizeof(bin));
+    bin[size] = 0x5a;
+    w16(10, size+1);
+    w16(8, sum(10, size+1-10));
+    assert(parse(r, size+1) && matches(r));
+    bin[size] ^= 1;
+    char tail_error[96] = {};
+    assert(rp_parse_discovery(bin, size+1, &r, tail_error, sizeof(tail_error)) == -22);
+    assert(!r.count && !strcmp(tail_error, "binary checksum"));
+    fixture();
     assert(!parse(r, size-1));
     bin[gc+12] ^= 1;
     assert(!parse(r));

@@ -270,6 +270,45 @@ static void test_training_flags_and_clocks(void)
 	}
 }
 
+// Synthetic ROM with scalar observations from one 1eae:7901 C8.
+// The clear training bit coexists with a nonzero firmware reservation.
+static void test_c8_reservation(void)
+{
+	uint8_t image[2048];
+	const uint64_t size = 24560ULL << 20;
+	struct synth_bios_spec s = default_xtx_spec();
+	struct xtx_vbios_info v;
+	struct xtx_vram_map m;
+	s.ssvid = 0x1eae;
+	s.ssid = 0x7901;
+	s.fwinfo_size = 108;
+	s.fw_revision = 0x1601020a;
+	s.fw_capability = 0;
+	build_bios(image, sizeof(image), &s);
+	w32(image, s.fwinfo_off + 60u, 3900);
+	w32(image, s.fwinfo_off + 84u, 4096);
+
+	// Seed the output with a hypothetical set bit, then reuse it with
+	// the recorded clear bit. Neither candidate page may survive.
+	w32(image, s.fwinfo_off + 16u, 0x00104401);
+	CHECK(xtx_vbios_parse_image(image, sizeof(image), &v) == XTX_VBIOS_OK);
+	CHECK(v.mem_training == XTX_VBIOS_SET && xtx_vram_layout(&v, size, &m));
+	CHECK(m.c2p_start == 0x5feb00000ULL && m.p2c_start == 0x5feff8000ULL && m.training_bytes == 4096);
+	w32(image, s.fwinfo_off + 16u, 0x00104001);
+	CHECK(xtx_vbios_parse_image(image, sizeof(image), &v) == XTX_VBIOS_OK);
+	CHECK(v.rom_subsystem_vendor_id == 0x1eae && v.rom_subsystem_id == 0x7901);
+	CHECK(v.fwinfo_frev == 3 && v.fwinfo_crev == 4 && v.fwinfo_size == 108);
+	CHECK(v.firmware_revision == 0x1601020a && v.pptable_id == 3900);
+	CHECK(v.firmware_capability == 0x00104001 && v.mem_training == XTX_VBIOS_CLEAR);
+	CHECK(v.fw_reserved_present == 1 && v.fw_reserved_kib == 4096);
+	CHECK(xtx_vram_layout(&v, size, &m));
+	CHECK(m.low_end == (32ULL << 20) && m.reserved_start == 0x5fec00000ULL);
+	CHECK(m.runtime_start == 0x5fef00000ULL && m.discovery_start == 0x5feff0000ULL);
+	CHECK(!m.c2p_start && !m.p2c_start && !m.training_bytes);
+	CHECK(!xtx_vram_layout(&v, 24ULL << 30, &m));
+	CHECK(!xtx_vram_layout(&v, 32ULL << 30, &m));
+}
+
 static void test_supported_and_unsupported_versions(void)
 {
 	uint8_t img[4096];
@@ -1374,6 +1413,7 @@ int main(void)
 {
 	test_clock_helpers();
 	test_training_flags_and_clocks();
+	test_c8_reservation();
 	test_supported_and_unsupported_versions();
 	test_rom_v2_3_and_extended_fwinfo();
 	test_vfct_mixed_and_identity();

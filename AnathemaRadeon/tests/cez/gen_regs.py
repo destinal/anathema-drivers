@@ -8,7 +8,8 @@ BLOCKS = [('NBIO', 'nbio/nbio_7_0_offset.h', 'NBIF0'), ('HDP', 'hdp/hdp_4_0_offs
           ('OSSSYS', 'oss/osssys_4_0_offset.h', 'OSSSYS'), ('SDMA0', 'sdma0/sdma0_4_0_offset.h', 'SDMA0'), ('GC', 'gc/gc_9_0_offset.h', 'GC'),
           ('GC', 'gc/gc_9_1_offset.h', 'GC'), ('MMHUB', 'mmhub/mmhub_1_0_offset.h', 'MMHUB'), ('MP', 'mp/mp_12_0_0_offset.h', 'MP0'),
           ('DCN', 'dcn/dcn_2_1_0_offset.h', 'DCN'), ('SMUIO', 'smuio/smuio_12_0_0_offset.h', 'SMUIO'), ('THM', 'thm/thm_9_0_offset.h', 'THM'),
-          ('DF', 'df/df_1_7_offset.h', 'DF')]
+          ('DF', 'df/df_1_7_offset.h', 'DF'), ('CLK', 'clk/clk_10_0_2_offset.h', 'CLK'),
+          ('DPCS', 'dpcs/dpcs_2_1_0_offset.h', 'DPCS')]
 
 
 def write(inc, out):

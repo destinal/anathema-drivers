@@ -1902,3 +1902,44 @@ int anx_ents_check(const u8 *sb, size_t len, void *work, char key[64]) {
     }
     return ents.platform ? ANX_DV_ENT_PLATFORM : ANX_DV_ENT_PROFILE;
 }
+
+/* ------------------------------------------------------------------------------------------------ bound entitlements */
+
+/* The blob of `slot` against the hash the CodeDirectory has for it: 1 when they belong together, which includes "none and
+ * none declared". An empty dictionary counts as any other blob: it is fine when the CodeDirectory has its hash. */
+static int slot_bound(const u8 *sb, size_t len, const u8 *cd, size_t cd_n, int cdh, size_t keep, u32 slot, u32 magic) {
+    u32 count = be32(sb + 8), at = be32(cd + 16), special = be32(cd + 24), seen = 0, i;
+    const u8 *b, *want = 0;
+    size_t n;
+    u8 h[64], any = 0;
+    if (at > cd_n || special > at / keep || count > (len - 12) / 8) return 0;
+    if (slot <= special) {
+        want = cd + at - slot * keep;
+        for (i = 0; i < keep; i++) any |= want[i];
+    }
+    for (i = 0; i < count; i++) seen += be32(sb + 12 + (size_t)i * 8) == slot;
+    if (!seen) return !any;
+    if (seen != 1 || !any || !(b = sb_slot(sb, len, slot, magic, &n))) return 0;
+    hash(cdh, b, n, h);
+    return eq(want, keep, h, keep);
+}
+
+int anx_ents_bound(const u8 *sb, size_t len, const u8 *cd, const u8 cdhash[20]) {
+    size_t cd_n, keep = 0;
+    int cdh;
+    u8 h[64];
+    if (!sb || !cd || !cdhash || len < 12 || be32(sb) != CSMAGIC_EMBEDDED_SIGNATURE || be32(sb + 4) > len || be32(sb + 4) < 12)
+        return ANX_EB_SHAPE;
+    len = be32(sb + 4);
+    /* the CodeDirectory is one of this signature, and the one whose hash the caller looked up */
+    if (cd < sb || len < 44 || (size_t)(cd - sb) > len - 44 || be32(cd) != CSMAGIC_CODEDIRECTORY) return ANX_EB_SHAPE;
+    cd_n = be32(cd + 4);
+    if (cd_n < 44 || cd_n > len - (size_t)(cd - sb)) return ANX_EB_SHAPE;
+    cdh = cd_hash(cd, &keep);
+    if (!cdh || cd[36] != keep) return ANX_EB_SHAPE;
+    hash(cdh, cd, cd_n, h);
+    if (!eq(h, 20, cdhash, 20)) return ANX_EB_SHAPE;
+    if (!slot_bound(sb, len, cd, cd_n, cdh, keep, CSSLOT_ENTITLEMENTS, CSMAGIC_EMBEDDED_ENTITLEMENTS)) return ANX_EB_XML;
+    if (!slot_bound(sb, len, cd, cd_n, cdh, keep, CSSLOT_DER_ENTITLEMENTS, CSMAGIC_EMBEDDED_DER_ENTITLEMENTS)) return ANX_EB_DER;
+    return ANX_EB_OK;
+}

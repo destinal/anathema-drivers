@@ -90,6 +90,28 @@ class Inventory(unittest.TestCase):
                 self.assertIn("parent=unknown", s)
                 self.assertNotIn("parent=display-", s)
 
+    def test_skipped_level_forgets_parent(self):
+        # After the gap, return to the old card's child depth. Its
+        # parent must stay unknown until a new display is observed.
+        tree = (card() + node(2, "gap", "IOService") + service(1, "lost") +
+                card() + service(1, "found"))
+        s = self.guest(tree)
+        self.assertIn("Partial registry tree", s)
+        self.assertNotIn("parent=display-1", s)
+        self.assertIn("parent=unknown\n  OffscreenGuard = lost", s)
+        self.assertIn("parent=display-2\n  OffscreenGuard = found", s)
+
+    def test_odd_values_on_known_keys(self):
+        for value in ('"private!"', '"private' + 'x' * 250 + '"',
+                      '("private")', '<abcd1234>', '42 trailing'):
+            with self.subTest(value=value):
+                props = ('"Result" = ' + value + '\n"VRAMMiB" = 24560\n'
+                         '"ProfileIssue" = "' + 'x' * 256 + '"')
+                s = self.guest(card() + node(1, "P0", "AnathemaRadeonP0", props))
+                self.assertNotIn("Result", s)
+                self.assertIn("parent=display-1\n  VRAMMiB = 24560", s)
+                self.assertIn("ProfileIssue = " + "x" * 256 + "\n", s)
+
     def test_partial_and_absent(self):
         s = self.guest(service(1, "orphan") + card())
         self.assertIn("Partial registry tree", s)

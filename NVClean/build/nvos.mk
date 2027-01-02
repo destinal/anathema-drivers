@@ -30,6 +30,10 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
 ifeq ($(NVC_TEST_MONITOR),1)
 CFLAGS += -DNVC_TEST_MONITOR
 endif
+# a mailbox that fails, for a card whose mailbox works (src/nvos/mailbox.c): never in what is shipped
+ifeq ($(NVC_TEST_MAILBOX),1)
+CFLAGS += -DNVC_TEST_MAILBOX
+endif
 
 # accel.c on this machine over a model of RM's mapping rules: the same headers and defines, without the kernel's flags
 HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -O2,$(CFLAGS)) -U__linux__ -O1 \
@@ -37,6 +41,13 @@ HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mn
 $(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(HERE)/../tools/agpu-shader.h $(SRC)/accel.c $(SRC)/family.c $(SRC)/../rm/chanstate.h $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
+
+# the system memory of nv.c after a sleep, with no two free pages side by side. Only that part is linked, the rest of nv.c has no callers here
+# The part in C++ is no .o: build.sh links every .o of this directory into the kext
+$(OUT)/pagescheck: $(HERE)/../tools/pagescheck.c $(HERE)/../tools/pageswake.cpp $(SRC)/../kext/cardsleep.h $(SRC)/nv.c $(SRC)/starttimes.h $(SRC)/nvos.h $(SRC)/../mk.h
+	@mkdir -p $(OUT)
+	@$(CLANG) -std=gnu++17 -O1 -Wall -Wextra -fno-exceptions -fno-rtti -c $(HERE)/../tools/pageswake.cpp -o $@-wake.host
+	@$(CLANG) $(HOSTFLAGS) -g -ffunction-sections -fdata-sections -Wl,--gc-sections $< $@-wake.host -o $@
 
 # kms.c with monitors that come and go at bad moments
 $(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/olut.h $(SRC)/mocklut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
@@ -68,12 +79,13 @@ $(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(HERE
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
-OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf card pm
+OURS := os nv registry firmware gpu mailbox kms stubs check family mock accel gputest perf card pm
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
 .DEFAULT_GOAL := all
 $(OUT)/card.o: $(SRC)/doubt.h
+$(OUT)/nv.o: $(SRC)/starttimes.h
 $(OUT)/pm.o: $(SRC)/pmseq.h $(SRC)/tmpfile.h
 $(OUT)/kms.o $(OUT)/plugsim $(OUT)/swapsim $(OUT)/headsim: $(SRC)/kmsq.h $(SRC)/restkms.h $(SRC)/tmpfile.h
 $(OBJS): $(SRC)/cardgate.h

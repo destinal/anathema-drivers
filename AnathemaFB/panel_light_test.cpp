@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "panel_pwm.h"
+#include "light_hold.h"
 #include "../AnathemaPlatform/panel_call.h"
 typedef int IOReturn;
 enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotAttached, kIOReturnBadArgument, kIOReturnNotResponding, kIOServiceSynchronous, kIOServiceRequired = 0x100, kFBIntelHSW = 1, kFBIntelGen9 = 2 };
@@ -17,6 +18,7 @@ static void IOLockUnlock(IOLock *l) { l->held = false; }
 static void IOLog(const char *, ...) {}
 static uint32_t anlight = 1;
 static bool PE_parse_boot_argn(const char *, void *v, int) { *(uint32_t *)v = anlight; return true; }
+struct OSSymbol { const char *s; const char *getCStringNoCopy() const { return s; } };
 class IOService {
 public:
 	int refs = 1; bool registered = false, ended = false; uint64_t place = ~0ull;
@@ -26,7 +28,8 @@ public:
 	bool init() { return true; }
 	void release() { if (!--refs) free(); }
 	virtual IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
-	void setProperty(const char *, uint64_t v, int) { place = v; }
+	virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
+	void setProperty(const char *k, uint64_t v, int) { if (!strcmp(k, "AnathemaPanelAdapter")) place = v; }
 	bool attach(IOService *) { return refuse != 3; }
 	void registerService(int) { registered = true; }
 	void terminate(int) { ended = true; }
@@ -40,7 +43,12 @@ struct IOPCIAddressSpace { uint32_t bits; };
 struct IOPCIBridge : IOService { uint32_t id = 0, asked = 0; uint32_t configRead32(IOPCIAddressSpace s, int) { asked = s.bits; return id; } };
 struct IOPCIDevice { IOService *up; int bus = 0; int getBusNumber() { return bus; } int getDeviceNumber() { return 2; } int getFunctionNumber() { return 0; } IOService *getProvider() { return up; } };
 struct FBHW { IOPCIDevice *pci; int kind, trans; bool bdw = false; };
+static uint64_t mach_absolute_time() { return 1; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
+struct IOTimerEventSource { void setTimeoutMS(int) {} };
 #include "panel_light.inc"
+// the display comes on without having been held dark (that: console_wake_test.cpp)
+static void panelLightAgain(AnathemaPanelPWM *l) { panelLightOn(l, 1, 0); }
 
 typedef PanelPWM P;
 struct Chip { uint32_t ctl1 = 1u << 31, ctl2 = 1000u << 16 | 700, cpu = 1u << 31, data = 0, pp = 1u << 31; int writes = 0; bool gone = false; } chip;
@@ -65,7 +73,7 @@ int main()
 	FBHW h{&pci, kFBIntelGen9, 3};
 	const int had = objects;
 	auto none = [&](const char *what) {
-		AnathemaPanelPWM *l = panelLightStart(nullptr, &h, io);
+		AnathemaPanelPWM *l = panelLightStart(nullptr, &h, io, io);
 		if (l || objects != had || locks || chip.writes) { printf("not left alone: %s\n", what); bad++; }
 	};
 	h.trans = 0; none("no eDP"); h.trans = 3;
@@ -76,7 +84,7 @@ int main()
 	for (refuse = 1; refuse <= 3; refuse++) none("a step refused");
 	refuse = 0;
 
-	AnathemaPanelPWM *l = panelLightStart(nullptr, &h, io);
+	AnathemaPanelPWM *l = panelLightStart(nullptr, &h, io, io);
 	CHECK(l && l->registered && l->place == (2u << 16) && bus.asked == 31u << 11);
 	if (!l) return 1;
 	uint32_t v = 0;
@@ -112,11 +120,11 @@ int main()
 	panelLightStop(l); panelLightAgain(l);
 	CHECK(objects == had && !locks);
 	// never claimed: the end writes nothing either
-	chip.writes = 0; l = panelLightStart(nullptr, &h, io); CHECK(l); panelLightStop(l); CHECK(!chip.writes && objects == had);
+	chip.writes = 0; l = panelLightStart(nullptr, &h, io, io); CHECK(l); panelLightStop(l); CHECK(!chip.writes && objects == had);
 	// a MacBookAir7,2: Broadwell counts as Haswell with a flag, and only the flag knows its chipset
 	chip = Chip(); chip.ctl1 |= 1u << 30;                 // the PCH's own PWM drives it
 	h.kind = kFBIntelHSW; bus.id = 0x9cc38086; none("Broadwell's chipset beside a Haswell");
-	h.bdw = true; l = panelLightStart(nullptr, &h, io); CHECK(l); panelLightStop(l); CHECK(!chip.writes && objects == had);
+	h.bdw = true; l = panelLightStart(nullptr, &h, io, io); CHECK(l); panelLightStop(l); CHECK(!chip.writes && objects == had);
 	if (!bad) puts("panel_light: ok");
 	return bad != 0;
 }

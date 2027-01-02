@@ -146,7 +146,7 @@ try idisp_panel.cpp ' || !(now.planeCtl & TILED) != !idChip(d)->fence.used' ''
 try idisp_panel.cpp 'else if (fenceOver(d->io,' 'else if (false && fenceOver(d->io,'
 # the table's entries, in the test of the whole hardware side
 mkdir -p "$T/kit" "$T/top/fb"; cp -r ../shared "$T/top/shared"; cp ./*.cpp ./*.h "$T/top/fb/"
-for f in $(sed -n 's/^for f in \(.*\); do.*/\1/p' test.sh); do mkdir -p "$T/kit/${f%/*}"; : > "$T/kit/$f"; done
+eval "$(sed -n '/^for f in IOKit/,/pexpert\.h"$/p' test.sh)"	# the same empty headers
 hwBuild() { ${CXX:-c++} -std=gnu++17 -O1 -Wno-multichar -mno-red-zone "$T/top/fb/hw_test.cpp" -I"$T/kit" -o "$T/t"; }
 hwBuild; "$T/t" 30
 table() {      # OLD NEW [the header in shared/ that has it, not hw_intel.cpp]

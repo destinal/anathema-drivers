@@ -83,6 +83,12 @@ public:
     IOReturn channelAlloc(IOExternalMethodArguments *a);
     IOReturn execCall(IOExternalMethodArguments *a);
     IOReturn syncCall(uint32_t selector, IOExternalMethodArguments *a);
+    // what this program asks for and where its calls spend their time, totals in mach units; under the driver's lock but twin*
+    enum { kCallWait, kCallExec, kCallBind, kCallMem, kCallOther, kCalls };
+    struct { uint64_t n[kCalls], at[kCalls], lock, spin, nap, naps, polls, brief, late, twin, twinAt, shown; } did;
+    char who[40];                                   // process number and name
+    uint32_t pause(uint64_t us);
+    void showCalls(uint64_t now);
     bool syncValid(uint32_t h) { return h >= 1 && h <= xe::kMaxSync && syncMine[h - 1]; }
     bool waitSyncs(const struct agpu_sync *w, uint32_t n, uint64_t timeoutUs);
 };
@@ -129,6 +135,9 @@ bool AnathemaXeUserClient::initWithTask(task_t owningTask, void *securityToken, 
     setProperty("IOUserClientDefaultLockingSetProperties", kOSBooleanFalse);
     setProperty("IOUserClientDefaultLockingSingleThreadExternalMethod", kOSBooleanFalse);
     task = owningTask;
+    char name[32] = "";
+    proc_selfname(name, sizeof name);
+    snprintf(who, sizeof who, "%d %s", proc_selfpid(), name);
     bos = (Bo *)IOMallocZero(sizeof(Bo) * xe::kMaxBo);
     return bos != nullptr;
 }
@@ -241,8 +250,47 @@ IOReturn AnathemaXeUserClient::clientMemoryForType(UInt32 type, IOOptionBits *op
 
 IOReturn AnathemaXeUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) {
     if (!a || !dev) return kIOReturnNotReady;
-    if (selector == AGPU_SURFACE_TWIN) return surfaceTwin(a);      // without the driver's lock: nothing of the GPU's is touched
+    if (selector == AGPU_SURFACE_TWIN) {             // without the driver's lock: nothing of the GPU's is touched
+        const uint64_t t0 = mach_absolute_time();
+        const IOReturn r = surfaceTwin(a);
+        __atomic_fetch_add(&did.twinAt, mach_absolute_time() - t0, __ATOMIC_RELAXED);
+        __atomic_fetch_add(&did.twin, 1, __ATOMIC_RELAXED);
+        return r;
+    }
     return call(selector, a);
+}
+
+// One step of a wait, with the driver's lock open: 20 us of spinning at first, then naps. Returns the us it asked for.
+uint32_t AnathemaXeUserClient::pause(uint64_t us) {
+    const uint64_t t0 = mach_absolute_time();
+    if (us < 400) {
+        IOLockUnlock(dev->lock);
+        IODelay(20);
+        IOLockLock(dev->lock);
+        did.spin += mach_absolute_time() - t0;
+        return 20;
+    }
+    const uint32_t asked = xeNap(dev->lock);
+    did.nap += mach_absolute_time() - t0;
+    did.naps++;
+    return asked;
+}
+
+// Once a second into the registry, on the connection itself. wait, exec, bind, mem, other, twin: calls/us in them. Of these us,
+// lock_us went by before the driver's lock was free, spin_us spinning for the GPU, nap_us asleep between two looks at it.
+// Waits: poll asked with a timeout of 0, brief with less than 1 ms, late ended without what they waited for.
+void AnathemaXeUserClient::showCalls(uint64_t now) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - did.shown, &ns);
+    if (ns < 1000000000ull) return;
+    did.shown = now;
+    auto us = [](uint64_t t) { uint64_t v = 0; absolutetime_to_nanoseconds(t, &v); return v / 1000; };
+    char line[512];
+    snprintf(line, sizeof line, "%s: up_ms=%llu wait=%llu/%llu exec=%llu/%llu bind=%llu/%llu mem=%llu/%llu other=%llu/%llu twin=%llu/%llu lock_us=%llu spin_us=%llu nap_us=%llu naps=%llu poll=%llu brief=%llu late=%llu",
+             who, us(now) / 1000, did.n[kCallWait], us(did.at[kCallWait]), did.n[kCallExec], us(did.at[kCallExec]), did.n[kCallBind], us(did.at[kCallBind]),
+             did.n[kCallMem], us(did.at[kCallMem]), did.n[kCallOther], us(did.at[kCallOther]), did.twin, us(did.twinAt),
+             us(did.lock), us(did.spin), us(did.nap), did.naps, did.polls, did.brief, did.late);
+    setProperty("AnathemaXeCalls", line);
 }
 
 // Only the display server (_windowserver, or root): BUSY / IDLE and (where gXeTwin is on) display surface twins.
@@ -496,11 +544,7 @@ bool AnathemaXeUserClient::waitSyncs(const struct agpu_sync *w, uint32_t n, uint
         if (torn) return false;
         if (all) { if (us) dev->spCallerWait += mach_absolute_time() - t0; return true; }
         if (us >= timeoutUs) return false;
-        if (us < 400) {
-            IOLockUnlock(dev->lock);
-            IODelay(20);
-            IOLockLock(dev->lock);
-        } else us += xeNap(dev->lock) - 20;
+        us += pause(us) - 20;
         if (!torn) dev->sampleClock();              // the driver may be stopping, too
     }
 }
@@ -532,20 +576,16 @@ IOReturn AnathemaXeUserClient::execCall(IOExternalMethodArguments *a) {
         if ((pushes[i].va & 3) || (pushes[i].va >> 48 && (pushes[i].va >> 47) != 0x1ffff) || !pushes[i].va_len) { dev->refuse("bad batch address", (uint32_t)pushes[i].va, (uint32_t)(pushes[i].va >> 32)); return kIOReturnBadArgument; }
         va[i] = pushes[i].va;
     }
-    if (!waitSyncs(waits, e.wait_count, 5000000)) { dev->refuse("wait timed out", e.wait_count, waits[0].handle); return kIOReturnTimeout; }
+    if (!waitSyncs(waits, e.wait_count, 5000000)) { did.late++; dev->refuse("wait timed out", e.wait_count, waits[0].handle); return kIOReturnTimeout; }
     // another program's job is on the engine: let it finish, with the lock open so that everybody else can go on
-    for (uint32_t us = 0; us < 100000 && !torn && chans[e.channel] && dev->engineBusy(chans[e.channel]);) {
-        if (us < 400) {
-            IOLockUnlock(dev->lock);
-            IODelay(20);
-            IOLockLock(dev->lock);
-            us += 20;
-        } else us += xeNap(dev->lock);
-    }
+    for (uint32_t us = 0; us < 100000 && !torn && chans[e.channel] && dev->engineBusy(chans[e.channel]);) us += pause(us);
     // the lock was open while waiting: the channel or a sync may be gone
     if (torn || !chans[e.channel]) return kIOReturnNotReady;
     for (uint32_t i = 0; i < e.sig_count; i++) if (!syncValid(sigs[i].handle)) return kIOReturnNotFound;
-    return dev->exec(chans[e.channel], va, e.push_count, sigIdx, sigVal, e.sig_count) ? kIOReturnSuccess : kIOReturnIOError;
+    const uint64_t spun = dev->spBusyWait;
+    const uint32_t job = dev->exec(chans[e.channel], va, e.push_count, sigIdx, sigVal, e.sig_count);
+    did.spin += dev->spBusyWait - spun;
+    return job ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 IOReturn AnathemaXeUserClient::syncCall(uint32_t selector, IOExternalMethodArguments *a) {
@@ -605,6 +645,8 @@ IOReturn AnathemaXeUserClient::syncCall(uint32_t selector, IOExternalMethodArgum
     memcpy(pts, in.p + sizeof w, w.count * sizeof pts[0]);
     for (uint32_t i = 0; i < w.count; i++) if (!syncValid(pts[i].handle)) return kIOReturnNotFound;
     uint64_t timeoutUs = w.timeout_ns == UINT64_MAX ? UINT64_MAX : w.timeout_ns / 1000;
+    if (!w.timeout_ns) did.polls++;
+    else if (w.timeout_ns < 1000000) did.brief++;
     const uint64_t t0 = mach_absolute_time();
     for (uint64_t us = 0;; us += 20) {
         uint32_t reached = 0, which = 0;
@@ -617,18 +659,16 @@ IOReturn AnathemaXeUserClient::syncCall(uint32_t selector, IOExternalMethodArgum
         bool done = (w.flags & AGPU_SYNC_WAIT_ALL) ? reached == w.count : reached > 0;
         if (done && us) dev->spCallerWait += mach_absolute_time() - t0;
         if (done) { a->scalarOutput[0] = (w.flags & AGPU_SYNC_WAIT_ALL) ? 0 : which; return kIOReturnSuccess; }
-        if (timeoutUs != UINT64_MAX && us >= timeoutUs) return kIOReturnTimeout;
-        if (us < 400) {
-            IOLockUnlock(dev->lock);
-            IODelay(20);
-            IOLockLock(dev->lock);
-        } else us += xeNap(dev->lock) - 20;
+        if (timeoutUs != UINT64_MAX && us >= timeoutUs) { if (timeoutUs) did.late++; return kIOReturnTimeout; }
+        us += pause(us) - 20;
         if (!torn) dev->sampleClock();              // the driver may be stopping, too
     }
 }
 
 IOReturn AnathemaXeUserClient::call(uint32_t selector, IOExternalMethodArguments *a) {
+    const uint64_t t0 = mach_absolute_time();
     IOLockLock(dev->lock);
+    did.lock += mach_absolute_time() - t0;
     if (torn || !dev->m) { IOLockUnlock(dev->lock); return kIOReturnNotReady; }
     IOReturn r = kIOReturnUnsupported;
     switch (selector) {
@@ -699,7 +739,11 @@ IOReturn AnathemaXeUserClient::call(uint32_t selector, IOExternalMethodArguments
         for (int us = 0; busy && us < 5000000; us += 100) {
             busy = false;
             for (uint32_t i = 0; i < xe::kMaxChan; i++) if (chans[i] && !dev->chanIdle(chans[i])) busy = true;
-            if (busy) { IOLockUnlock(dev->lock); IODelay(100); IOLockLock(dev->lock); }
+            if (busy) {
+                const uint64_t t0 = mach_absolute_time();
+                IOLockUnlock(dev->lock); IODelay(100); IOLockLock(dev->lock);
+                did.spin += mach_absolute_time() - t0;
+            }
             if (torn) { busy = false; break; }
         }
         r = busy ? kIOReturnTimeout : kIOReturnSuccess;
@@ -711,6 +755,12 @@ IOReturn AnathemaXeUserClient::call(uint32_t selector, IOExternalMethodArguments
     default:
         r = selector >= AGPU_SELECTOR_LIMIT ? kIOReturnBadArgument : kIOReturnUnsupported;
     }
+    const int kind = selector == AGPU_SYNC_WAIT || selector == AGPU_BO_CPU_PREP ? kCallWait : selector == AGPU_EXEC ? kCallExec : selector == AGPU_VM_BIND ? kCallBind
+        : selector == AGPU_BO_NEW || selector == AGPU_BO_FROM_USER || selector == AGPU_BO_CLOSE ? kCallMem : kCallOther;
+    const uint64_t now = mach_absolute_time();
+    did.n[kind]++;
+    did.at[kind] += now - t0;
+    if (!torn) showCalls(now);                      // else the driver may be stopping
     IOLockUnlock(dev->lock);
     return r;
 }

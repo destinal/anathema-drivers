@@ -1,10 +1,10 @@
 #!/bin/bash
 # test_start.sh: test_start.cpp with AnathemaPlatform.cpp itself, then once more with a deliberate mistake for each cure:
-# every one has to be noticed. SRC=DIR: the driver in another folder (then without the mistakes)
+# every one has to be noticed. SRC=DIR: the driver in another folder (then without the mistakes); QUICK=1: without them too
 set -euo pipefail
 cd "$(dirname "$0")"
 S=$(cd "${SRC:-.}" && pwd); O=$(mktemp -d); trap 'rm -rf -- "$O"' EXIT
-mkdir -p "$O/IOKit/pwr_mgt" "$O/IOKit/graphics" "$O/IOKit/hid" "$O/IOKit/acpi" "$O/pexpert"
+mkdir -p "$O/IOKit/pwr_mgt" "$O/IOKit/graphics" "$O/IOKit/hid" "$O/IOKit/acpi" "$O/pexpert" "$O/kern"
 for h in $(sed -n 's/^#include <\(.*\)>/\1/p' "$S/AnathemaPlatform.cpp"); do : > "$O/$h"; done
 build() {       # the driver, the program
     sed -e '/storage_trace.h"/d' -e 's/^private:/public:/' -e '/^static inline .* \(inb_\|outb_\|inw_\|outw_\)(/d' -e "s|#include \"\(.*\)\"|#include \"$S/\1\"|" \
@@ -13,7 +13,7 @@ build() {       # the driver, the program
 }
 export ASAN_OPTIONS=detect_leaks=0
 build "$S/AnathemaPlatform.cpp" "$O/t"; timeout 60 "$O/t"
-[ -z "${SRC:-}" ] || exit 0
+[ -z "${SRC:-}${QUICK:-}" ] || exit 0
 while IFS= read -r line; do
     FROM="${line%% =>*}" TO="${line#*=>}" python3 -I -c 'import os,sys; s=open(sys.argv[1]).read(); f,t=(os.environ[k].replace("\\n","\n") for k in ("FROM","TO")); assert f in s, f; open(sys.argv[2],"w").write(s.replace(f,t,1))' "$S/AnathemaPlatform.cpp" "$O/wrong.cpp"
     build "$O/wrong.cpp" "$O/w"
@@ -105,5 +105,40 @@ lift && latch.may => latch.may
 return now == (named ? MUTE_ON : MUTE_OFF); => return true;
 !integer(device, "HMUT", &named) => false
 if (!ec_quiet(&health, now())) { => {
+    void pace(unsigned ms) { hurry = ms; }\n    bool batteryEmpty() => void pace(unsigned) {}\n    bool batteryEmpty()
+        waitForLock(); =>
+        if (news) news->remove();           // waits =>        // waits
+        if (due) between(answered); =>
+        if (due) between(answered); => if (due) answered(this, nullptr, nullptr, nullptr, nullptr);
+        thread_call_cancel_wait(me->due);\n        for => for
+!me->glue.late.answer(*me); i++) IOSleep(100); => false; i++) IOSleep(100);
+i++) IOSleep(100); => i++) break;
+IOSleep(100);\n        thread_call_cancel_wait(me->due); => IOSleep(100);
+        thread_call_free(me->due); =>
+        me->due = nullptr; =>
+        news = nullptr;\n =>
+type != kIOMessageSystemWillSleep || =>
+|| !argument || => ||
+|| size < sizeof(IOPowerStateChangeNotification)) => )
+n->returnValue = me->glue.late.asked => me->glue.late.asked
+clock_interval_to_deadline(ms, => clock_interval_to_deadline(1,
+return r == kIOReturnSuccess; => return true;
+return ns / 1000000 + 1; => return ns / 1000 + 1;
+return ns / 1000000 + 1; => return 1;
+if (power == kIODisplayPowerStateOff) wipeScreen(); => wipeScreen();
+if (power == kIODisplayPowerStateOff) wipeScreen(); =>
+v.v_rowBytes * v.v_height; => v.v_rowBytes * (v.v_height + 1);
+map && done < bytes && us < 300000 => map && done < bytes
+at && bytes && bytes <= => bytes && bytes <=
+bytes, kIODirectionInOut) => bytes, kIODirectionOut)
+uint64_t at = v.v_baseAddr & ~3UL; => uint64_t at = v.v_baseAddr;
+if (bytes && !(v.v_baseAddr & 1)) { => if (false) {
+at = first && last - first == => at = first && true || last - first ==
+at = first && last - first == => at = last - first ==
+        OSSafeReleaseNULL(map); =>
+        OSSafeReleaseNULL(d);\n    }\n    // A built-in => }\n    // A built-in
+if (type == kAnathemaMessageWipe) { => if (0) {
+glue.late.begin(*this, due != nullptr); =>
+news = due ? registerSleepWakeInterest(hears, this) : nullptr; => news = registerSleepWakeInterest(hears, this);
 M
 echo "every mistake noticed"

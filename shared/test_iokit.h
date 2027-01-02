@@ -60,7 +60,8 @@ struct OSString : OSObject { std::string s; static OSString *withCString(const c
 struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { if (refused()) return nullptr; auto *o = new OSSymbol; o->s = c; return o; } };
 struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused()) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint32_t unsigned32BitValue() const { return (uint32_t)v; } uint64_t unsigned64BitValue() const { return v; } };
 struct OSData : OSObject { std::vector<uint8_t> b; static OSData *withBytes(const void *p, size_t n) { if (refused()) return nullptr; auto *o = new OSData; o->b.assign((const uint8_t *)p, (const uint8_t *)p + n); return o; } const void *getBytesNoCopy() const { return b.data(); } unsigned getLength() const { return (unsigned)b.size(); }
-    static OSData *withCapacity(unsigned) { return refused() ? nullptr : new OSData; } bool appendBytes(const void *p, size_t n) { if (refused()) return false; b.insert(b.end(), (const uint8_t *)p, (const uint8_t *)p + n); return true; } };
+    static OSData *withCapacity(unsigned) { return refused() ? nullptr : new OSData; } bool appendByte(uint8_t v, unsigned n) { if (refused()) return false; b.insert(b.end(), n, v); return true; }
+    bool appendBytes(const void *p, size_t n) { if (refused()) return false; b.insert(b.end(), (const uint8_t *)p, (const uint8_t *)p + n); return true; } };
 struct OSArray : OSObject {
     std::vector<OSObject *> a;
     static OSArray *withCapacity(unsigned) { return refused() ? nullptr : new OSArray; }

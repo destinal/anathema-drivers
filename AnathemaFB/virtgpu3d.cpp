@@ -207,14 +207,21 @@ bool vgSurfaceBusy(VGPU *g, uint32_t sid, uint64_t *mark)
 }
 
 // seq: the command buffer's submission number (address field), not 0
-static IOReturn vgBusy(VGPU *g, uint32_t sid, uint64_t seq, bool start)
+// how, state: the command's size and answer
+static IOReturn vgBusy(VGPU *g, uint32_t sid, uint64_t seq, bool start, uint64_t how, uint64_t *state)
 {
 	if (!seq) return kIOReturnBadArgument;
 	IOReturn rc = kIOReturnSuccess;
+	const uint64_t now = mach_absolute_time();
 	IOLockLock(g->lock);
 	if (!start) g->busy.remove(sid, seq);
-	else if (!g->busy.add(sid, seq, mach_absolute_time(), busyStale()))
-		rc = kIOReturnNoResources;    // the caller waits for its GPU instead
+	else if (!g->busy.add(sid, seq, now, busyStale())) {
+		// only read for a shown one: from a server that keeps its own other textures of it back (gated.h in its Metal layer)
+		if (how == ANVGPU_TWIN_KNOWS && !g->busy.isShown(sid, now, busyStale()) && g->busy.isFed(sid, now, busyStale()) && g->busy.put(sid, seq, now, busyStale()))
+			*state = ANVGPU_TWIN_SOURCE;
+		else
+			rc = kIOReturnNoResources;    // the caller waits for its GPU instead
+	}
 	IOLockUnlock(g->lock);
 	return rc;
 }
@@ -227,12 +234,26 @@ static bool vgIsServer(VGPU *g, task_t task)
 	return is;
 }
 
+// t->address: the surface that is drawn from t->surface_id
+static IOReturn feedsAsked(const anvgpu_surface_twin *t)
+{
+	return !t->address || t->address >> 32 || t->address == t->surface_id ? kIOReturnBadArgument : kIOReturnSuccess;
+}
+static IOReturn vgFeeds(VGPU *g, uint32_t sid, uint32_t target)
+{
+	IOLockLock(g->lock);
+	const bool yes = g->busy.feeds(sid, target, mach_absolute_time(), busyStale());
+	IOLockUnlock(g->lock);
+	return yes ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
 static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint64_t *state)
 {
 	*state = 0;
-	if (!t->surface_id || t->op > ANVGPU_TWIN_IDLE || t->pad) return kIOReturnBadArgument;
+	if (!t->surface_id || t->op > ANVGPU_TWIN_FEEDS || t->pad || (t->op == ANVGPU_TWIN_FEEDS && feedsAsked(t))) return kIOReturnBadArgument;
 	if (!task || task != g->server) return kIOReturnNotPrivileged;
-	if (t->op == ANVGPU_TWIN_BUSY || t->op == ANVGPU_TWIN_IDLE) return vgBusy(g, t->surface_id, t->address, t->op == ANVGPU_TWIN_BUSY);
+	if (t->op == ANVGPU_TWIN_BUSY || t->op == ANVGPU_TWIN_IDLE) return vgBusy(g, t->surface_id, t->address, t->op == ANVGPU_TWIN_BUSY, t->size, state);
+	if (t->op == ANVGPU_TWIN_FEEDS) return vgFeeds(g, t->surface_id, (uint32_t)t->address);
 	VScanout s = {};
 	if (t->op == ANVGPU_TWIN_SET) {
 		if (!t->size || t->size > (64ull << 20) || t->address + t->size < t->address || (t->address & 3) || !t->pitch ||
@@ -249,7 +270,7 @@ static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint6
 	IOLockLock(g->lock);
 	const bool usable = twinsUsable(g);
 	for (auto &q : g->shownSids) if (q.sid == t->surface_id) absolutetime_to_nanoseconds(now - q.at, &age);
-	const bool shown = age < 10000000000ull;
+	const bool room = twinRoom(g->twins, g->shownSids, t->surface_id, now), shown = age < 10000000000ull;
 	VGPU::VTwin *slot = nullptr, *empty = nullptr;
 	for (auto &q : g->twins) {
 		if (q.sid == t->surface_id) slot = &q;
@@ -260,7 +281,7 @@ static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint6
 		slot = nullptr;
 	} else if (t->op == ANVGPU_TWIN_SET && usable) {
 		if (!shown) rc = kIOReturnNotReady;
-		else if (!slot && !(slot = empty)) rc = kIOReturnNoResources;    // another surface's pages may be stale
+		else if (!room || (!slot && !(slot = empty))) rc = kIOReturnNoResources;    // another surface's pages may be stale
 		else {
 			// the blob may have gone since the lookup
 			bool there = false;
@@ -269,7 +290,7 @@ static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint6
 			else rc = kIOReturnNotFound;
 		}
 	}
-	if (!rc && usable) *state = (shown ? ANVGPU_TWIN_SHOWN : 0) | (slot && !slot->stale ? ANVGPU_TWIN_IS_SET : 0);
+	if (!rc && usable) *state = (shown && room ? ANVGPU_TWIN_SHOWN : 0) | (slot && !slot->stale ? ANVGPU_TWIN_IS_SET : 0);
 	IOLockUnlock(g->lock);
 	if (t->op == ANVGPU_TWIN_SET)
 		FB_LOG("virtgpu: surface %u: twin in resource %u at 0x%llx, %u bytes a row -> 0x%x", t->surface_id, s.res, (unsigned long long)s.offset, t->pitch, rc);
@@ -1444,7 +1465,7 @@ void vgMarksPublish(IOService *fb, VGPU *g)
 {
 	if (!g || g->virgl || g->marks) return;       // (with a 3D side AnathemaVirtGPU takes them)
 	g->marks = anaMarksPublish(fb, {g, [](void *c, const void *t) { return vgIsServer((VGPU *)c, (task_t)t); },
-	                                [](void *c, uint32_t sid, uint64_t seq, bool start) { return vgBusy((VGPU *)c, sid, seq, start); }});
+	                                [](void *c, uint32_t sid, uint64_t seq, bool start) { uint64_t none; return vgBusy((VGPU *)c, sid, seq, start, 0, &none); }});
 }
 
 void vgMarksUnpublish(VGPU *g)

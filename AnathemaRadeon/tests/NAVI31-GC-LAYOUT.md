@@ -46,8 +46,10 @@ An entry for instance 1 leaves instance 0 available. A later entry for
 instance 0 excludes it, including when another entry comes first.
 
 The test flips each bit of the 16-bit outer checksum with every inner
-record intact. It also changes one padding byte before the relocated GC
-table. Correcting just the outer checksum must restore a successful parse.
+record intact. It checks a nonzero last byte beyond the inner tables,
+then changes just that byte. It also changes one padding byte before the
+relocated GC table. Correcting just the outer checksum must restore a
+successful parse.
 
 The F32 observation uses two distinct replies in RAM. The short aperture
 case must return no sample and make no reads. This is a host test. It

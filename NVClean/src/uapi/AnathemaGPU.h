@@ -28,7 +28,7 @@
 #define AGPU_CLIENT_TYPE 0x4e564b00u            /* 'NVK\0' */
 
 #define AGPU_ABI_MAJOR 1                        /* an incompatible change bumps it; user space refuses another major */
-#define AGPU_ABI_MINOR 6                        /* additions only: selectors, parameters, feature bits, struct tails */
+#define AGPU_ABI_MINOR 7                        /* additions only: selectors, parameters, feature bits, struct tails */
 /* What each number brought, for good: a line is only ever added at the end, with the next number, and never changed or used again (1.4 once
  * meant two things in two builds, and the marks of the one were refused by the other). So user space asks for "this number or higher".
  * tools/abicheck.sh compares this list, line by line, with tools/abinumbers.txt and with the copy in metal/runtime/agpu.h.
@@ -38,6 +38,7 @@
  * 1.4 AGPU_TWIN_BUSY=3 AGPU_TWIN_IDLE=4
  * 1.5 AGPU_METAL_OFF=0x4c AGPU_METAL_NO_DEVICE=0 AGPU_METAL_NO_ANSWER=1
  * 1.6 AGPU_SYNC_STATUS=0x23 AGPU_JOB_ENDED=0 AGPU_JOB_CUT_OFF=1 AGPU_JOB_NEVER_RAN=2 AGPU_JOB_NOT_KNOWN=3
+ * 1.7 AGPU_TWIN_FEEDS=5 AGPU_TWIN_KNOWS=1 AGPU_TWIN_SOURCE=0x80000000
  */
 #define AGPU_ABI_VERSION ((AGPU_ABI_MAJOR << 16) | AGPU_ABI_MINOR)
 
@@ -288,6 +289,14 @@ struct agpu_surface_write_fence {
  * the GPU before "scheduled"). A mark older than 1 s, or a new display server, is gone. Works with or without a twin. */
 #define AGPU_TWIN_BUSY  3u
 #define AGPU_TWIN_IDLE  4u
+/* FEEDS (va: another surface's id; size, pitch 0): a command buffer of the display server reads the surface and draws that other one. Is
+ * that one shown lately, then BUSY takes the surface, a canvas, too for the next 0.5 s; kIOReturnNotFound if not. To be repeated while it goes on.
+ * BUSY takes a canvas only from a caller that says AGPU_TWIN_KNOWS in size, and answers AGPU_TWIN_SOURCE: the picture is not in the canvas's pages
+ * before its IDLE, and nothing holds back who reads them, the caller's own other textures of it neither. Else kIOReturnNoResources.
+ * Drivers from before FEEDS, and those that take no canvases: kIOReturnBadArgument. */
+#define AGPU_TWIN_FEEDS 5u
+#define AGPU_TWIN_KNOWS 1u                   /* in size */
+#define AGPU_TWIN_SOURCE 0x80000000u         /* out */
 #define AGPU_TWIN_SHOWN  0x1u                   /* out: the display showed this surface lately and can show a twin */
 #define AGPU_TWIN_IS_SET 0x2u                   /* out: it has a twin */
 struct agpu_surface_twin {

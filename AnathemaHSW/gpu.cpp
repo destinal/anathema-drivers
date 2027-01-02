@@ -74,8 +74,9 @@ bool agpu_is_ram(uint64_t phys) { return !(phys >> 39) && pmap_valid_page((ppnum
 IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *) { return kIOReturnUnsupported; }
 void scan_twin_gone(const void *) {}
 // but it holds frames back that the chip still draws (AnaBusyMarks.h), and it knows whose marks count
-IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start, uint64_t, uint64_t *state)
 {
+	if (state) *state = 0;
 	if (!seq) return kIOReturnBadArgument;
 	IOService *fb[kHswScreens];
 	const uint32_t n = hswDeskScreens(fb);
@@ -86,6 +87,8 @@ IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
 	for (uint32_t i = 0; i < n; i++) fb[i]->release();
 	return r == kIOReturnUnsupported ? kIOReturnNoResources : r;
 }
+// no canvases here: the caller waits for the chip itself before it says "scheduled", and stops reporting what it reads at this answer
+IOReturn scan_feeds(const void *, uint32_t, uint32_t) { return kIOReturnBadArgument; }
 // no list of programs that are kept out: a user's lost time is hgt.cpp's
 void program_id(uint8_t id[20], uint64_t *process) { memset(id, 0, 20); *process = 0; }
 bool nvc_desktop_card(void) { return false; }           // who may open is hswMayOpen's to say

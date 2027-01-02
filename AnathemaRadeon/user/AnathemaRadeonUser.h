@@ -24,10 +24,27 @@ enum {
 	ANRADEON_MMAP = 2,
 	/* in: address of a mapping made by ANRADEON_MMAP, whole mappings only; out: errno */
 	ANRADEON_MUNMAP = 3,
+	/* WindowServer only. in: struct anradeon_surface_twin; out: ANRADEON_TWIN_* bits. kIOReturnUnsupported: this driver has none */
+	ANRADEON_SURFACE_TWIN = 4,
 	ANRADEON_SELECTORS
 };
 
 #define ANRADEON_WAIT_NS 250000000ull
+
+/* A surface the display shows may have its picture in a linear buffer of the chip's memory instead of in its pages (the same layout and
+ * values as NVClean's agpu_surface_twin). SET once the chip has finished a picture in it; later ones are waited for. From then on the
+ * pages are not looked at, until CLEAR. When IS_SET is gone without a CLEAR the driver gave the twin up: write the pages, then CLEAR. */
+#define ANRADEON_TWIN_QUERY 0u
+#define ANRADEON_TWIN_SET 1u
+#define ANRADEON_TWIN_CLEAR 2u
+#define ANRADEON_TWIN_SHOWN 1u		/* out: shown lately, and can have a twin */
+#define ANRADEON_TWIN_IS_SET 2u
+#define ANRADEON_TWIN_ROW 256u		/* rows are whole multiples of this many bytes */
+struct anradeon_surface_twin {
+	uint32_t surface_id, op;
+	uint64_t va, size;		/* SET: GPU address, on a page; bytes */
+	uint32_t pitch, pad;
+};
 
 struct anradeon_info {
 	uint32_t abi;

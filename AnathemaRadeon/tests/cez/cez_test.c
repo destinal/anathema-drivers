@@ -55,8 +55,11 @@ static void
 report(void)
 {
 	const struct cez_stats *s = cez_stats(cez_host_chip());
-	unsigned int i;
+	const char *first;
+	unsigned int i, n;
 
+	for (i = 0; (n = cez_complaint(cez_host_chip(), i, &first)) != 0; i++)
+		printf("%u times: %s\n", n, first);
 	printf("SMU messages:");
 	for (i = 0; i < s->nsmu; i++)
 		printf(" %02x%s", s->smu[i].msg, s->smu[i].way ? "(indirect)" : "");
@@ -71,6 +74,7 @@ main(int argc, char **argv)
 {
 	int r, bad = 0;
 	uint64_t off, room;
+	char panel[800];
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc < 2)
@@ -89,6 +93,12 @@ main(int argc, char **argv)
 		xkpi_wipe_play = play;
 	if (getenv("CEZ_WIPESTUCK") != NULL)	/* every wipe of the shader units hangs, from the start on */
 		xkpi_wipe_stuck = 1;
+	if (getenv("CEZ_PANEL") != NULL && cez_panel_set(cez_host_chip(), getenv("CEZ_PANEL")) == 0)
+		cez_firmware_picture(cez_host_chip());	/* its size may be another one now */
+	else if (getenv("CEZ_PANEL") != NULL) {	/* how the panel starts and fails */
+		printf("CEZ_PANEL=%s: no such switch\n", getenv("CEZ_PANEL"));
+		return (2);
+	}
 	r = xkpi_main(cez_host_pci(), argv[1]);
 	printf("xkpi_main: %d\n", r);
 	if (strcmp(argv[1], "discovery") == 0) {	/* it has to stop by itself, and only look */
@@ -116,6 +126,9 @@ main(int argc, char **argv)
 			bad = 1;
 		}
 	}
+	cez_panel_end(cez_host_chip());
+	cez_panel_text(cez_host_chip(), panel, sizeof(panel));
+	printf("panel: %s\n", panel);
 	report();
 	bad += cez_host_errors() != 0;
 	cez_host_unlock();
@@ -124,6 +137,7 @@ main(int argc, char **argv)
 		bad = 1;
 	}
 	printf("cez %s %s: %s\n", argv[1], argc > 2 ? argv[2] : "", r == 0 && !bad ? "ok" : "FAILED");
+	cez_host_stalled();
 	fflush(stdout);
 	_exit(r != 0 || bad);
 }

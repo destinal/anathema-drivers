@@ -182,10 +182,18 @@ struct anvgpu_blob_from_memory {
  * has finished a command buffer that draws into the surface, and with twins off its pages hold the result. The display
  * pipe holds a frame of the surface back (at most 100 ms) until every mark submitted before the frame is gone, so the
  * caller may report the command buffer "scheduled" at submission. At most 64 marks; BUSY answers kIOReturnNoResources
- * when they are taken (wait for the GPU instead). A mark older than 1 s, or the server's connection made again, is gone.
- * Works with or without a twin. */
+ * when they are taken, or when the surface is neither shown lately nor read for a shown one (wait for the GPU instead). A mark
+ * older than 1 s, or the server's connection made again, is gone. Works with or without a twin. */
 #define ANVGPU_TWIN_BUSY  3u
 #define ANVGPU_TWIN_IDLE  4u
+/* FEEDS (address: another surface's id; size, pitch 0): a command buffer of the display server reads the surface and draws that other one. Is
+ * that one shown lately, then BUSY takes the surface, a canvas, too for the next 0.5 s; kIOReturnNotFound if not. To be repeated while it goes on.
+ * BUSY takes a canvas only from a caller that says ANVGPU_TWIN_KNOWS in size, and answers ANVGPU_TWIN_SOURCE: the picture is not in the canvas's pages
+ * before its IDLE, and nothing holds back who reads them, the caller's own other textures of it neither. Else kIOReturnNoResources.
+ * Drivers from before FEEDS, and those that take no canvases: kIOReturnBadArgument. */
+#define ANVGPU_TWIN_FEEDS 5u
+#define ANVGPU_TWIN_KNOWS 1u                   /* in size */
+#define ANVGPU_TWIN_SOURCE 0x80000000u         /* out */
 #define ANVGPU_TWIN_SHOWN  0x1u        /* out: the display showed this surface lately and can show a twin */
 #define ANVGPU_TWIN_IS_SET 0x2u        /* out: it has a twin */
 struct anvgpu_surface_twin {

@@ -136,21 +136,27 @@ others_work(struct amdgpu_ring *ring)
  * between two of them. So after a job that ran for W while others waited, its program gets nothing onto the units for 4 x W (several that
  * follow each other add up, six seconds at most), and then one job
  * at a time, when nobody else has them. A submission for both queues at once waits for the pause's end, too, but takes normal turns then.
- * Programs opened since the trouble began count as such too: else one would just come back as another. But only until a job of theirs has gone
- * by that wasn't long: else a harmless program opened beside a hostile one would draw one picture per pause for as long as that one runs.
+ * Programs opened since the trouble began count as such too, once more than two programs (FREE), old or new, have had a long job: else one
+ * would just come back as another for ever. Not before: the program somebody opens after one or two others hung has done nothing, and amdgpu
+ * too refuses the guilty context only (amdgpu_cs_parser_init). What that costs the desktop: one that does come back as another for ever takes
+ * 36 % of the first ten seconds rather than 26, over half a minute 24 rather than 22 (made-up chip). And only until a job of theirs has gone by that wasn't long: else a harmless program opened
+ * beside a hostile one would draw one picture per pause for as long as that one runs.
  * A program is a process, with all its connections (xkpi_app_new). Many that were there before, or have shown a short job, could take a
  * long one each, one after another: from the fourth on, all but the desktop stand back. It is over ten seconds after the last such job. */
 #define TROUBLE		10000000000ull	/* ns */
 #define SHARE		4
 #define LONGEST		6000000000ull
 #define MANY		4
+#define FREE		2		/* each costs the desktop up to a second: the next one makes it three in a row; with four it stood still for 43 % of ten seconds */
 #define SHOWN		300000000ull	/* ns, by then xkpi_sched.c has reported a long job (LONG, and its look every 50 ms) */
 #define STARVED		2000000000ull	/* held back for so long after a pause, by programs that never leave the units free: it takes turns again */
 int xkpi_wipe_shown = 1;		/* the tests switch it off */
 int xkpi_wipe_pauses = 1;		/* the tests switch it off */
+int xkpi_wipe_new = FREE;		/* so many programs may have had a long job before newcomers stand back; the tests change it */
 static u64 trouble_from, trouble_last, pause_until;	/* under lock */
 static u64 paid_to;				/* the time up to here is in pause_until: jobs side by side count once */
 static int trouble_by;				/* so many programs from before it had long jobs. Under xkpi_apps_lock */
+static int trouble_new;				/* and so many that came since. Under xkpi_apps_lock */
 static struct dma_fence *pause_now;		/* signaled when it is over */
 static DEFINE_SPINLOCK(pause_lock);
 static const char *pause_name(struct dma_fence *f) { return ("pause"); }
@@ -186,7 +192,7 @@ xkpi_wipe_long(u32 pasid, u64 ms)
 	struct xkpi_app *a;
 	unsigned long flags;
 	u64 t = xb_uptime_ns(), from;
-	int pid = 0, found = 0, first = 0, begins;
+	int pid = 0, found = 0, first = 0, old = 0, begins;
 
 	if (!xkpi_wipe_pauses || bo == NULL || (f = kzalloc(sizeof(*f), GFP_KERNEL)) == NULL)
 		return;
@@ -199,14 +205,15 @@ xkpi_wipe_long(u32 pasid, u64 ms)
 	spin_unlock_irqrestore(&lock, flags);
 	spin_lock_irqsave(&xkpi_apps_lock, flags);
 	if (begins)
-		trouble_by = 0;
+		trouble_by = trouble_new = 0;
 	list_for_each_entry(a, &xkpi_apps, link)
 		if (a->fpriv != NULL && a->fpriv->vm.pasid == pasid)
-			found = 1, pid = a->pid, first = a->long_at < from && (a->born < from || a->shown);
+			found = 1, pid = a->pid, first = a->long_at < from, old = a->born < from || a->shown;
 	list_for_each_entry(a, &xkpi_apps, link)
 		if (found && !a->system && a->pid == pid)
 			a->long_at = t;
-	trouble_by += first;
+	trouble_by += first && old;
+	trouble_new += first && !old;
 	spin_unlock_irqrestore(&xkpi_apps_lock, flags);
 	spin_lock_irqsave(&lock, flags);
 	trouble_last = t;
@@ -244,7 +251,7 @@ stands_back(u32 pasid, int *starved)
 		if (a->fpriv != NULL && a->fpriv->vm.pasid == pasid) {
 			if (xkpi_wipe_shown && a->went != 0 && t > a->went + SHOWN && a->long_at < a->went)
 				a->shown = 1;
-			r = !a->system && (a->long_at >= from || (a->born >= from && !a->shown) || trouble_by >= MANY);
+			r = !a->system && (a->long_at >= from || (a->born >= from && !a->shown && trouble_by + trouble_new > xkpi_wipe_new) || trouble_by >= MANY);
 			if (r && a->asked == 0)
 				a->asked = t;
 			a->called = 0;

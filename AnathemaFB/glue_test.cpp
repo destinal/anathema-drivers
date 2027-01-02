@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <atomic>
 #include <thread>
+static thread_local char threadMark;
+static void *current_thread() { return &threadMark; }
 #if __has_include("irq_client.h")
 #include "irq_client.h"
 #include "../shared/mirror_end.h"
@@ -53,10 +55,11 @@ static void kitDelete(void *p) { CHECK(!spinLock); free(p); }
 enum { kIOFBUserRequestProbe = 1, kIOReturnNotFound = (int)0xe00002f0 };
 #define OSSafeReleaseNULL(x) ((x) = nullptr)
 static void IODelay(unsigned us) { usleep(us); }
-static void IOSleep(unsigned) {}
+static std::atomic<int> napped;
+static void IOSleep(unsigned ms) { if (ms == 1) { napped++; usleep(1000); } }     // the wait for a listener's call; nothing else waits here
 static uint64_t mach_absolute_time() { return 1; }
 
-struct OSObject {};
+struct OSObject { int kept = 0; void retain() { kept++; } };
 struct IOService : OSObject { virtual IOReturn requestProbe(IOOptionBits) { return kIOReturnUnsupported; } };
 typedef void (*IOFBInterruptProc)(OSObject *, void *);
 struct IOInterruptEventSource {};
@@ -85,7 +88,7 @@ struct FBHW {
 	uint32_t head;
 	void *intel;
 	uint32_t flags, modeCount, edidLen;
-	bool hwCursor, powerStays, powerGoes;
+	bool hwCursor, powerStays, powerGoes, textOnly = false;
 	uint8_t edid[256];
 	struct { uint32_t srcW, srcH; } modes[1];
 	uint32_t curMode, stride;
@@ -103,14 +106,21 @@ static void virtioCursorHide(FBHW *) {}
 static bool flipped;                   // a flipped buffer is on the screen
 static void virtioPipeRelease(FBHW *) { flipped = false; }
 static void intelFlipHome(FBHW *, bool program) { if (program) flipped = false; }
+static void gen12FlipRestore(FBHW *) { flipped = false; }
 static const uint8_t *virtioEdidBlock(FBHW *, uint32_t) { return nullptr; }
 // a laptop panel's light (panel_light.h): let go of before the chip is
 struct PanelIO {};
 struct AnathemaPanelPWM {} aLight;
 static int lights, lightsLate;
-static PanelIO intelPanelIO(FBHW *) { return {}; }
-static AnathemaPanelPWM *panelLightStart(void *, FBHW *, const PanelIO &) { lights++; return &aLight; }
+static PanelIO intelPanelIO(FBHW *, bool = false) { return {}; }
+static AnathemaPanelPWM *panelLightStart(void *, FBHW *, const PanelIO &, const PanelIO &) { lights++; return &aLight; }
 static void panelLightStop(AnathemaPanelPWM *&l) { if (l) { lights--; if (stops) lightsLate++; } l = nullptr; }
+// the panic text (panic_text.h) draws on the chip as well
+struct AnathemaPanicText {} aPanic;
+struct PanicScreen;
+static int panics, panicsLate;
+static AnathemaPanicText *panicTextStart(void *, void *, bool (*)(void *, PanicScreen *)) { panics++; return &aPanic; }
+static void panicTextStop(AnathemaPanicText *&t) { if (t) { panics--; if (stops) panicsLate++; } t = nullptr; }
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
@@ -166,7 +176,7 @@ static bool wakeLights;            // the driver before the dark wake was known
 static bool intelWake(FBHW *, bool lit) { return !(chipDark = !(chipUp && (lit || wakeLights))); }
 static bool intelFenceBack(FBHW *) { return true; }
 static int panelLit;
-static void panelLightAgain(AnathemaPanelPWM *) { panelLit++; }
+static bool intelFlipped(FBHW *) { return flipped; }
 static void virtioSleep(FBHW *) {} static bool virtioWake(FBHW *) { return true; }
 static void svgaSleep(FBHW *) {} static bool svgaWake(FBHW *) { return true; }
 static void bochsSleep(FBHW *) {} static bool bochsWake(FBHW *) { return true; }
@@ -184,6 +194,7 @@ static bool changed;
 static uint32_t lookIn;
 static bool intelSocketsChanged(FBHW *) { return changed; }
 static uint32_t intelLookAgain(FBHW *) { return lookIn; }
+static uint32_t intelNobody(FBHW *, uint32_t *, uint32_t *) { return 0; }
 static uint32_t intelDry(FBHW *) { return 0; }
 static void intelFlipCheck(FBHW *) {}
 static bool intelIrqCheck(FBHW *) { return false; }
@@ -230,7 +241,8 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t headCount = 0;
 	uint32_t outputs() { return hw.kind == kFBVirtio ? scanouts : hw.intel ? outputsN : 1; }
 	void blanked() { vblanks++; vblankAt = 1; irqClient[0].call(); }
-	IOTimerEventSource *plugTimer = nullptr, *darkTimer = nullptr;
+	IOTimerEventSource *plugTimer = nullptr, *darkTimer = nullptr, *refreshTimer = nullptr;
+	bool managed = false;
 	static void stillDark(OSObject *owner, IOTimerEventSource *t);
 	IOTimerEventSource *wakeLook = nullptr;
 	bool darkWake = false, displayOn = false;
@@ -241,9 +253,14 @@ struct AnathemaFB : IOFramebuffer {
 	void displayPower(bool on);
 	bool oldPicture = false;
 	void dropPicture(const char *when);
+	// the panel's light while there is no picture: console_wake_test.cpp
+	bool flipsIn = false;
+	void lightOff() {}
+	void lightOn() { panelLit++; }
+	void noPicture(const char *) { flipsIn = false; }
 	void darkWakeOver(const char *how);
 	static void darkWakeLook(OSObject *owner, IOTimerEventSource *t);
-	uint32_t gtStormsSaid = 0, irqBack = 0, drySeen = 0, drySaid = 0;
+	uint32_t gtStormsSaid = 0, irqBack = 0, drySeen = 0, drySaid = 0, nobodySeen = 0, nobodySaid = 0;
 	MirrorEnd mirrorEnd = {};
 	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
 	uint64_t nowNS() { return ms * 1000000; }
@@ -256,6 +273,8 @@ struct AnathemaFB : IOFramebuffer {
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
 	AnathemaPanelPWM *light = nullptr;
+	AnathemaPanicText *panicText = nullptr;
+	static bool panicScreen(void *, PanicScreen *) { return false; }
 	bool poweredOff = false, monitorIn = false, seen = false;
 	void monitorSeen(bool there) { seen = there; }
 	uint64_t goneAt = 0, ms = 5000;
@@ -371,15 +390,16 @@ static void testStartRefused()
 	fb.startsUp = false;
 	fb.hw.kind = kFBIntelHSW;
 	fb.hw.intel = &chip;
-	stops = lights = lightsLate = 0;
+	stops = lights = lightsLate = panics = panicsLate = 0;
 	CHECK(!fb.start(&pci) && stops == 1);
 	CHECK(!lights && !lightsLate && !fb.light);
+	CHECK(!panics && !panicsLate && !fb.panicText);
 	free(fb.cursorPlane);
 	AnathemaFB vm;
 	vm.startsUp = false;
 	vm.hw.kind = kFBSvga;
 	stops = 0;
-	CHECK(!vm.start(&pci) && stops == 100 && !lights);
+	CHECK(!vm.start(&pci) && stops == 100 && !lights && !panics);
 }
 
 // the memory for Metal's frames on Intel's Gen12: once, for a display that started, and for no other card
@@ -444,6 +464,92 @@ static void testClient()
 	end = true;
 	chip.join();
 	CHECK(deadCalls == 0);
+}
+
+// a listener's call that hangs about until it is let go (its thread is off the CPU), or that takes itself off the list
+struct Slow : OSObject {
+	AnathemaFB *fb = nullptr;
+	void *volatile ref = nullptr;
+	std::atomic<int> in{0}, out{0}, back{0};
+	std::atomic<bool> hold{false}, self{false};
+};
+static void slow(OSObject *t, void *)
+{
+	Slow *l = (Slow *)t;
+	l->in++;
+	if (l->self.exchange(false)) { CHECK(l->fb->unregisterInterrupt(l->ref) == kIOReturnSuccess); l->back++; }
+	else while (l->hold) usleep(100);
+	l->out++;
+}
+
+static void testSlowListener()
+{
+	// vblank from the chip, hot plug from a thread, each in the middle of a call when the driver ends; then the same with the
+	// display off and the machine asleep before. Nobody may be in the listener once it is let go
+	for (int asleep = 0; asleep < 2; asleep++) for (int type = 0; type < 2; type++) {
+		AnathemaFB fb;
+		Slow l;
+		IOFilterInterruptEventSource src;
+		fb.irqSource = &src;
+		fb.hw.kind = type ? kFBSvga : kFBIntelHSW;
+		void *ref = nullptr;
+		CHECK(fb.registerForInterruptType(type ? kIOFBConnectInterruptType : kIOFBVBLInterruptType, slow, &l, nullptr, &ref) == kIOReturnSuccess);
+		l.hold = true;
+		std::atomic<bool> end{false};
+		std::thread caller([&] { do if (type) fb.monitorBack(); else AnathemaFB::irqFilter(&fb, nullptr); while (!end); });
+		while (!l.in) usleep(100);
+		if (asleep) { fb.displayPower(false); fb.hardwareSleep(); }        // these don't wait for it
+		CHECK(!l.out);
+		std::thread late([&] { usleep(400000); l.hold = false; });
+		CHECK(fb.unregisterInterrupt(ref) == kIOReturnSuccess);
+		const int in = l.in, out = l.out;
+		CHECK(in == out && !l.kept);
+		usleep(2000);                                                      // the interrupt keeps coming, to nobody
+		CHECK(l.in == in);
+		if (asleep) fb.hardwareWake();
+		end = true;
+		caller.join();
+		late.join();
+		CHECK(l.in == in);
+	}
+	// off the list from inside its own call: back at once, and the place is free for the next one
+	AnathemaFB fb;
+	Slow l;
+	fb.hw.kind = kFBSvga;
+	l.fb = &fb;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, slow, &l, nullptr, (void **)&l.ref) == kIOReturnSuccess);
+	napped = 0;
+	l.self = true;
+	fb.monitorBack();
+	CHECK(!napped && l.in == 1 && l.back == 1 && l.out == 1 && !l.kept && !fb.irqClient[1].kept);
+	fb.monitorBack();
+	CHECK(l.in == 1);
+	// the same while another CPU is in a call too: waiting could be for ever, if that one wants the same. So the listener stays
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, slow, &l, nullptr, (void **)&l.ref) == kIOReturnSuccess);
+	l.hold = true;
+	std::thread other([&] { fb.monitorBack(); });
+	while (l.in != 2) usleep(100);
+	l.self = true;
+	fb.monitorBack();
+	CHECK(!napped && l.back == 2 && l.out == 2 && l.kept == 1);
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, slow, &l, nullptr, (void **)&l.ref) == kIOReturnBusy);
+	l.hold = false;
+	other.join();
+	CHECK(l.out == 3);
+	// a call that never ends: given up on, the listener stays and its place isn't used again
+	FBIrqClient<IOFBInterruptProc, OSObject> c;
+	memset((void *)&c, 0, sizeof c);
+	Slow dead;
+	dead.hold = true;
+	CHECK(c.take(slow, &dead, nullptr));
+	std::thread stuck([&] { c.call(); });
+	while (!dead.in) usleep(100);
+	uint32_t asked = 0;
+	CHECK(!c.drop([&](uint32_t n) { asked = n; return n < 20; }, [](OSObject *o) { o->retain(); }));
+	CHECK(asked == 20 && dead.kept == 1 && !c.take(slow, &l, nullptr));
+	dead.hold = false;
+	stuck.join();
+	CHECK(!c.running);
 }
 
 // Intel, two outputs: numbers of their own, each hears only its own vblanks, through the one interrupt
@@ -929,11 +1035,15 @@ static void testDarkWake()
 		}
 	setsModes = true; switches = false; chipUp = false; chipDark = true;
 	AnathemaFB amd;
+	IOTimerEventSource refresh;                                // looks for the first new picture, which lights the display
+	amd.refreshTimer = &refresh;
 	amd.hw.kind = kFBAmd; amd.hw.powerStays = true;
 	amd.hardwareSleep(); amd.hardwareWake(false);
-	CHECK(amdLitAt == 0 && amd.darkWake);
+	CHECK(amdLitAt == 0 && amd.darkWake && !refresh.ms);
+	CHECK(amd.hw.textOnly);                                    // nobody has opened the screen: the kernel's text stays
 	amd.displayPower(true);
-	CHECK(amdLitAt == 1 && !amd.darkWake);
+	CHECK(amdLitAt == 1 && !amd.darkWake && refresh.ms == 1);
+	amd.managed = true;
 	amd.hw.powerStays = false; amd.hw.powerGoes = true;        // the chip's power goes: the firmware lights the panel, and amdWake has to know
 	IOTimerEventSource look;
 	amd.wakeLook = &look;
@@ -945,15 +1055,17 @@ static void testDarkWake()
 		amd.displayPower(true);
 		CHECK(amdLitAt == 1 && !amd.darkWake && amd.saidLooks == 1 && amd.saidLit == 0 && !look.ms);
 	}
+	refresh.ms = 0;
 	amd.hardwareSleep(); amd.hardwareWake();
-	CHECK(amdLitAt == 1 && !amd.darkWake);
+	CHECK(amdLitAt == 1 && !amd.darkWake && refresh.ms == 1 && !amd.hw.textOnly);
 }
 
 // the memory the screen shows is empty before the output goes off and before it is lit again, and only then
 static void testPicture()
 {
-	static const int kinds[] = { kFBBochs, kFBVirtio, kFBSvga, kFBIntelHSW };
+	static const int kinds[] = { kFBBochs, kFBVirtio, kFBSvga, kFBIntelHSW, kFBIntelGen12 };
 	for (int kind : kinds) {
+		const bool flips = kind == kFBVirtio || kind == kFBIntelHSW || kind == kFBIntelGen12;
 		AnathemaFB fb;
 		int chip = 0;
 		fb.hw = FBHW{};
@@ -967,10 +1079,10 @@ static void testPicture()
 		CHECK(oldRows() == sizeof shownRows);
 		for (int i = 0; i < 3; i++) {
 			memset(shownRows, 7, sizeof shownRows);
-			flipped = kind == kFBVirtio || kind == kFBIntelHSW;
+			flipped = flips;
 			fb.displayPower(false);
 			CHECK(!flipped);
-			flipped = kind == kFBVirtio || kind == kFBIntelHSW;
+			flipped = flips;
 			CHECK(oldRows() == 256 && (!fb.hw.intel || litOld == 256));
 			memset(shownRows, 9, 512);           // one more frame on the way
 			fb.displayPower(true);
@@ -1000,6 +1112,16 @@ static void testPicture()
 		fb.fFrameBuffer = nullptr;  // not open yet
 		fb.displayPower(false); fb.displayPower(true);
 	}
+	AnathemaFB amd;                                      // the Radeon's own part does it, in steps: nobody waits for a whole screen here
+	amd.hw = FBHW{};
+	amd.hw.kind = kFBAmd;
+	amd.hw.stride = 256; amd.hw.modes[0].srcW = 64; amd.hw.modes[0].srcH = 63;
+	amd.fFrameBuffer = shownRows;
+	memset(shownRows, 7, sizeof shownRows);
+	amd.displayPower(true); amd.displayPower(false); amd.displayPower(true);
+	amd.hardwareSleep(); amd.hardwareWake();
+	CHECK(oldRows() == sizeof shownRows);
+	amd.fFrameBuffer = nullptr;
 	chipUp = false; chipDark = true;
 }
 
@@ -1014,6 +1136,7 @@ int main()
 	testCursor();
 	testColours();
 	testClient();
+	testSlowListener();
 	testTakenOver();
 	testStartRefused();
 	testShadow();

@@ -6,12 +6,20 @@
 #include <stdint.h>
 #include "accelstate.h"
 // The desktop on the card, from start to start (accelstate.h). why: the reason the record has, or gets.
-enum { kAccelUse, kAccelRests, kAccelStaysOff, kAccelNoRecord, kAccelNotWanted };
+enum { kAccelUse, kAccelRests, kAccelStaysOff, kAccelNoRecord, kAccelNotWanted, kAccelPauses };
+// -DACCEL_RETRY: what macOS outlived switches the driver off for a while only (accelstate.h, retry). kAccelPauses is that while
+#ifdef ACCEL_RETRY
+static const bool kAccelRetry = true;
+#else
+static const bool kAccelRetry = false;
+#endif
 // force: asked for by hand. kAccelNotWanted then, or kAccelRests in the one start after a lost card.
 // want: the desktop is to be drawn on the card. *card: what to do with the card itself (AccelCard).
 int persist_accel_start(bool want, bool force, const char *cardId, int *card, char *why, size_t size);
 void persist_accel_card(bool late, bool write);     // the card's start is over, or ran into the time limit
-void persist_accel_result(bool good, const char *why);
+void persist_accel_result(bool good, const char *why, bool offered = true);      // offered: accelFailed
+bool persist_accel_rested(const char *why);         // this start in software was a good one (accelRested)
+void persist_accel_next(char *t, size_t size);      // in words: when it is tried again
 void accel_no_picture_log(AccelWait verdict, uint64_t waited, uint64_t limit, uint64_t firstOpen, const AccelJobs &jobs);
 void persist_accel_slow(const char *why);           // no picture in time, and nothing against the card (accelSlow)
 bool persist_accel_lost(const char *why, bool shown);       // the card stopped answering under the desktop; shown: after its first picture, or asked for by hand. true: written

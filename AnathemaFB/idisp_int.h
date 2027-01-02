@@ -61,6 +61,7 @@ void bdwWellIrqs(IDisp *d);                        // Broadwell's power well has
 
 // idisp_panel.cpp
 bool panelPower(IDisp *d, bool on);
+bool panelRest(IDisp *d);                  // off, lit by somebody else: nothing of it is kept for the next time
 
 // bits of irqBits: Haswell's own; Gen9 has the vertical blank as bit 0 and only means these two by them
 const uint32_t DE_MASTER = 1u << 31, DE_PCH = 1u << 28;
@@ -75,6 +76,7 @@ bool gen9IrqCheck(IDisp *d);
 uint32_t gen9Irq(IDisp *d, uint64_t ms);
 bool gen9Back(IDisp *d);
 bool gen9Power(IDisp *d, bool on);
+bool gen9Rest(IDisp *d);                   // the same
 bool gen9Fits(IDisp *d, uint32_t pclkKHz);
 bool gen9Cold(IDisp *d);                           // clocks and power for a start from nothing, everything else off
 bool gen9AllOff(IDisp *d);

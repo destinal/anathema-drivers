@@ -153,7 +153,7 @@ static std::atomic<bool> over;
 static void *asks(void *task)
 {
     uint64_t state;
-    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); scan_busy(task, 7, 5, true); scan_busy(task, 7, 5, false); }
+    while (!over) { scan_twin(task, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin_gone(task); scan_busy(task, 7, 5, true); scan_feeds(task, 8, 7); scan_busy(task, 7, 5, false); }
     return nullptr;
 }
 
@@ -379,6 +379,33 @@ static void allAtOnce(void *server)
 
 #include "scan_copy_test.cpp"
 
+/* A surface that only feeds a shown one, a canvas, is taken from a server that says it knows, and the answer says it is one */
+static void canvases(const void *server, const void *other)
+{
+    static uint32_t lit[64 * 16];
+    uint64_t mark = 0, state = 9;
+    ScanPipe *p = scan_create(0, lit, 64, 16, 256);
+    const auto busy = [&](uint32_t sid, uint64_t seq, uint64_t how) { state = 9; return scan_busy(server, sid, seq, true, how, &state); };
+    const auto held = [&](uint32_t sid, uint64_t seq) { mark = 0; return scan_surface_busy(p, sid, &mark) && mark == seq; };
+    const auto refused = [&](uint32_t sid, uint64_t how) { return busy(sid, 3, how) == kIOReturnNoResources && !state && !scan_surface_busy(p, sid, &(mark = 99)); };
+    scan_surface_busy(p, 7, &mark);                                          // shown
+    CHECK(refused(10, AGPU_TWIN_KNOWS));                                     // not reported yet
+    CHECK(scan_feeds(server, 10, 7) == kIOReturnSuccess && scan_feeds(server, 12, 10) == kIOReturnNotFound);
+    CHECK(refused(10, 0) && refused(10, 2));                                 // a Metal layer that knows nothing of it
+    CHECK(refused(12, AGPU_TWIN_KNOWS) && refused(13, AGPU_TWIN_KNOWS));     // the source of a source, and one nobody spoke of
+    CHECK(busy(10, 3, AGPU_TWIN_KNOWS) == kIOReturnSuccess && state == AGPU_TWIN_SOURCE && held(10, 3));
+    state = 9;
+    CHECK(scan_busy(server, 10, 3, false, 0, &state) == kIOReturnSuccess && !state && !scan_surface_busy(p, 10, &(mark = 99)));
+    /* a shown one is none, whatever the caller says, also if it feeds another one as well */
+    CHECK(busy(7, 5, AGPU_TWIN_KNOWS) == kIOReturnSuccess && !state && held(7, 5) && scan_busy(server, 7, 5, false) == kIOReturnSuccess);
+    CHECK(!scan_surface_busy(p, 11, &(mark = 0)) && scan_feeds(server, 11, 7) == kIOReturnSuccess);
+    CHECK(busy(11, 5, AGPU_TWIN_KNOWS) == kIOReturnSuccess && !state && scan_busy(server, 11, 5, false) == kIOReturnSuccess);
+    /* somebody else's */
+    state = 9;
+    CHECK(scan_busy(other, 10, 6, true, AGPU_TWIN_KNOWS, &state) == kIOReturnNotPrivileged && !state && !scan_surface_busy(p, 10, &(mark = 99)));
+    scan_destroy(p);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "threads")) { allAtOnce((void *)0x1000); printf("pipecheck threads: %s\n", fails ? "FAILED" : "ok"); return fails != 0; }
@@ -395,8 +422,11 @@ int main(int argc, char **argv)
     CHECK(scan_twin(server, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnSuccess);
     CHECK(scan_twin(other, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state) == kIOReturnNotPrivileged);
 
+    canvases(server, other);
+
     /* the server's busy marks: nobody else's, none without a pipe, gone with the server, and a frame waits only for work before it */
     CHECK(scan_busy(server, 7, 1, true) == kIOReturnNoResources && scan_busy(server, 7, 1, false) == kIOReturnSuccess);
+    CHECK(scan_feeds(server, 8, 7) == kIOReturnNotFound);
     {
         ScanPipe *b = scan_create(0, lit, 64, 16, 256);
         uint64_t mark = 0;
@@ -407,6 +437,20 @@ int main(int argc, char **argv)
         CHECK(scan_busy(server, 7, 1, false) == kIOReturnSuccess && !scan_surface_busy(b, 7, &(mark = 1)));
         CHECK(scan_surface_busy(b, 7, &(mark = 0)) && mark == 2);
         CHECK(scan_busy(server, 9, 3, true) == kIOReturnNoResources);       // the display never showed 9: a program may read it
+        // ... what the server draws a shown surface from is taken, on the server's report alone, and only if it knows (canvases);
+        // a frame of it is held back like any other
+        const uint64_t g = AGPU_TWIN_KNOWS;
+        CHECK(scan_feeds(other, 10, 7) == kIOReturnNotPrivileged && scan_feeds(server, 10, 9) == kIOReturnNotFound && scan_busy(server, 10, 3, true, g) == kIOReturnNoResources);
+        CHECK(scan_feeds(server, 10, 7) == kIOReturnSuccess && scan_busy(other, 10, 3, true, g) == kIOReturnNotPrivileged);
+        CHECK(scan_busy(server, 10, 3, true, g) == kIOReturnSuccess);
+        CHECK(scan_feeds(server, 12, 10) == kIOReturnNotFound && scan_busy(server, 12, 3, true, g) == kIOReturnNoResources);
+        CHECK(scan_surface_busy(b, 10, &(mark = 0)) && mark == 3 && scan_busy(server, 10, 3, false) == kIOReturnSuccess);
+        {                                                                   // a second screen that never showed it takes the mark as well
+            ScanPipe *c = scan_create(1, lit, 64, 16, 256);
+            CHECK(c && scan_busy(server, 10, 4, true, g) == kIOReturnSuccess && scan_surface_busy(c, 10, &(mark = 0)) && mark == 4);
+            CHECK(scan_busy(server, 10, 4, false) == kIOReturnSuccess);
+            scan_destroy(c);
+        }
         CHECK(!scan_surface_busy(b, 9, &(mark = 0)));
         for (uint32_t i = 0; i < 63; i++) CHECK(scan_busy(server, 9, i + 3, true) == kIOReturnSuccess);
         CHECK(scan_busy(server, 9, 99, true) == kIOReturnNoResources);      // 64 are taken

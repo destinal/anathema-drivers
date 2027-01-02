@@ -55,7 +55,7 @@ struct IOPCIDevice : IOService {
 // ---- AnathemaFB
 #include "kinds.inc"
 enum { kANFBEnable = 1, kANFBModes = 32 };
-struct FBHW { FBKind kind; IOPCIDevice *pci; uint32_t flags; uint16_t deviceID; };
+struct FBHW { FBKind kind; IOPCIDevice *pci; uint32_t flags; uint16_t deviceID; bool bdw, staysLit; };
 #define FB_PROBE(n) static bool n(FBHW *) { return true; }
 FB_PROBE(bochsProbe) FB_PROBE(intelProbe) FB_PROBE(gen12Probe) FB_PROBE(virtioProbe) FB_PROBE(svgaProbe) FB_PROBE(amdProbe)
 #define FB_FREE(n) static void n(FBHW *) {}

@@ -724,6 +724,20 @@ wide_window(void)
 	assert(xtx_offscreen_capture(&b, &io, &memory));
 	assert(xtx_offscreen_stable(&a, &b));
 	for (n = 0; n < XTX_PIPES; ++n) {
+		/* Both captures can be idle despite a changed pipe control. */
+		*hubp(n, XTX_HUBP_CNTL) ^= XTX_HUBP_TTU_DISABLE;
+		assert(xtx_offscreen_capture(&b, &io, &memory));
+		assert(!xtx_offscreen_stable(&a, &b));
+		*hubp(n, XTX_HUBP_CNTL) ^= XTX_HUBP_TTU_DISABLE;
+		*otg(n) = 0;
+		assert(xtx_offscreen_capture(&b, &io, &memory));
+		assert(!xtx_offscreen_stable(&a, &b));
+		*otg(n) = 0x300;
+		/* Leftover surface addresses on a blanked pipe may still vary. */
+		*hubp(n, XTX_SURFACE_ADDR) ^= 256;
+		assert(xtx_offscreen_capture(&b, &io, &memory));
+		assert(xtx_offscreen_stable(&a, &b));
+		*hubp(n, XTX_SURFACE_ADDR) ^= 256;
 		*hubp(n, XTX_HUBP_CNTL) ^= 1u << 4;
 		assert(xtx_offscreen_capture(&b, &io, &memory));
 		assert(!xtx_offscreen_stable(&a, &b));

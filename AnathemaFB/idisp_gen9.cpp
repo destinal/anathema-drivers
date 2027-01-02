@@ -739,6 +739,17 @@ bool idi::gen9Back(IDisp *d)
 	return !d->dead;
 }
 
+bool idi::gen9Rest(IDisp *d)
+{
+	const IDGen9Out was = d->g9;                                  // what macOS believes is on the output, for the way back
+	d->on = true;
+	const bool dark = off(d);
+	const uint32_t fails = d->g9.offFails;
+	d->g9 = was;
+	d->g9.offFails = fails;
+	return dark;
+}
+
 bool idi::gen9Power(IDisp *d, bool want)
 {
 	if (want == d->on) return !want || idClockOn(d);
@@ -757,6 +768,24 @@ inline uint32_t pipeIrq(const IDisp *d, uint32_t reg) { return 0x44400 + 0x10 * 
 enum { IMR = 4, IIR = 8, IER = 12 };
 // the render and the copy engine: they wait in the same word, and their driver clears and switches them itself
 const uint32_t MASTER_GT = 3, GT_IER = 0x4430C;
+// every cause behind the master, and the register that switches it off
+const struct { uint32_t bits, ier; } CAUSES[] = {
+	{MASTER_GT, GT_IER}, {3u << 2, 0x4431C}, {3u << 4, 0x4432C}, {1u << 6, 0x4433C},                      // 3D and copy, video, power, video enhance
+	{1u << 16, 0x4440C}, {1u << 17, 0x4441C}, {1u << 18, 0x4442C}, {1u << 20, 0x4444C}, {1u << 22, 0x4446C},  // pipes, ports, the display's rest
+	{MASTER_PCH, SDEIER}, {1u << 24, 0x4448C}, {1u << 30, 0x444EC},                                        // sockets, sound, power controller
+};
+// Switching the master on with a cause standing makes the next interrupt at once, and whoever this CPU was running never gets on: for
+// ever, if the thread that could clear it waits for that one. So a cause that nobody here clears is switched off and acknowledged, whoever
+// switched it on. Nothing in an interrupt may log, the log's lock can be what they wait for: nobody and nobodyBits are told later
+void causesOff(IDisp *d, uint32_t bits)
+{
+	for (const auto &c : CAUSES) {
+		if (!(bits & c.bits)) continue;
+		wr(d, c.ier, 0);
+		for (int i = 0; i < 2; i++) wr(d, c.ier - 4, ~0u);                 // its IIR, twice for the event held back
+	}
+}
+const uint32_t GT_ALL = 0x7f;              // the 3D driver's: none of them without it
 inline uint32_t vblankOf(const IDisp *d) { return idChip(d)->irqBits >> d->pipe & 1 ? VBLANK_EV : 0; }
 inline uint32_t masterOn(const IDisp *d) { return idChip(d)->irqBits || idChip(d)->gt ? DE_MASTER : 0; }
 
@@ -781,6 +810,7 @@ void idi::gen9IrqOn(IDisp *d, bool vblank, bool hotplug)
 	c->irqHpd = c->hpdFor ? kIDSockets : 0;
 	c->irqBits = ev || c->hpdFor ? DE_MASTER | ev | (c->hpdFor ? DE_PCH : 0) : 0;
 	sources(d);
+	if (!c->gt) causesOff(d, GT_ALL);                  // the firmware may have left some on
 	if (!shared(d) || c->irqHpd != was)                // watch() forgets the events that wait: another output may need them
 		if (const IDPlug *p = idPlug(d)) p->watch(d, c->irqHpd);
 	wr(d, MASTER, masterOn(d));                        // the 3D driver's interrupts go on
@@ -810,6 +840,8 @@ void idi::gen9IrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 {
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
+	// Taken away: off first, then the handler. None is inside, the caller's lock is the interrupt's. New: on is the 3D driver's to say, after this
+	if (!fn || !idChip(d)->gt) causesOff(d, GT_ALL);
 	idChip(d)->gt = fn;
 	idChip(d)->gtCtx = ctx;
 	idChip(d)->gtOff = idChip(d)->gtPause = 0;
@@ -858,15 +890,28 @@ bool idi::gen9IrqCheck(IDisp *d)
 	return true;
 }
 
+// Interrupts in a row that left their cause standing. By number and time and not by the second: in a VM one can take so long that
+// there are never many in a second
+static bool stuck(uint32_t *row, uint64_t *at, bool left, uint64_t ms)
+{
+	if (!left) { *row = 0; return false; }
+	if (!(*row)++) *at = ms;
+	return *row >= 200 && ms - *at >= 20;
+}
+
 uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, pipes = 0;
+	bool idle = false;                 // the sockets' part was up, but no socket had anything
 	wr(d, MASTER, 0);
 	const uint32_t m = rd(d, MASTER);
 	const bool gone = m == ~0u;
 	if (idChip(d)->irqHpd) wr(d, SDEIER, 0);                   // as in idIrq()
 	if (!gone && idChip(d)->irqHpd && m & MASTER_PCH)
+	{
 		if (const uint32_t at = idPlug(d)->event(d)) { idChip(d)->plugSeen |= at; ev |= kIDEvHotplug; }
+		else idle = true;
+	}
 	for (uint32_t i = 0; !gone && i < kIDOuts; i++) {
 		IDisp *o = nth(d, i);
 		if (!o || !(m & masterPipe(o))) continue;
@@ -881,21 +926,30 @@ uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 		idChip(d)->gt(idChip(d)->gtCtx);
 		// As in idIrq(): off, and another try after 1 s, then 2, 4 up to 64. Only what still waits after its handler counts, since
 		// many short jobs make 25000 honest ones a second. Also in a pause: an engine reset switches its causes on again
-		if (rd(d, MASTER) & MASTER_GT && ++idChip(d)->irqAll > 20000) {
+		const bool left = rd(d, MASTER) & MASTER_GT, row = stuck(&idChip(d)->gtRow, &idChip(d)->gtRowAt, left, ms);
+		if (left && (++idChip(d)->irqAll > 20000 || row)) {
 			idChip(d)->gtIer = rd(d, GT_IER);
 			wr(d, GT_IER, 0);
 			idChip(d)->gtOff = idChip(d)->gtPause = idChip(d)->gtPause ? idChip(d)->gtPause < 64 ? idChip(d)->gtPause * 2 : 64 : 1;
-			idChip(d)->irqAll = 0;
+			idChip(d)->irqAll = idChip(d)->gtRow = 0;
 			ev |= kIDEvGTStorm;
 		}
 	}
-	if (!gone && m & (pipes | MASTER_PCH) && ++idChip(d)->irqCount > 5000) {
+	if (const uint32_t left = gone ? 0 : m & ~(DE_MASTER | pipes | (idChip(d)->irqHpd ? MASTER_PCH : 0) | (idChip(d)->gt ? GT_ALL : 0))) {
+		causesOff(d, left);
+		idChip(d)->nobodyBits |= left;
+		idChip(d)->nobody++;
+	}
+	const bool row = !gone && idChip(d)->irqRow >= 200 && ms - idChip(d)->irqRowAt >= 20;      // as the last one left it
+	if (!gone && m & (pipes | MASTER_PCH) && (++idChip(d)->irqCount > 5000 || row)) {
 		for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = nth(d, i)) gen9IrqOn(o, false, false);
 		idChip(d)->irqOff = true;
+		idChip(d)->irqRow = 0;
 		return ev | kIDEvStorm;
 	}
 	wr(d, MASTER, masterOn(d));
-	(void)rd(d, MASTER);
+	const uint32_t after = rd(d, MASTER);
+	stuck(&idChip(d)->irqRow, &idChip(d)->irqRowAt, !gone && (after & pipes || idle), ms);
 	if (idChip(d)->irqHpd) wr(d, SDEIER, idChip(d)->irqHpd << 20);
 	return ev;
 }

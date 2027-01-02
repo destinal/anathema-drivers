@@ -42,6 +42,9 @@ int xkpi_gate_munmap(void *cookie, uint64_t addr);
 int xkpi_present_bind(const uint64_t *phys, uint32_t n, void **out);
 void xkpi_present_unbind(void *cookie);
 int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
+int xkpi_twin_get(void *client, uint64_t va, uint64_t size, uint32_t row, void **out);
+void xkpi_twin_put(void *cookie);
+int xkpi_twin_copy(void *cookie, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
 void xkpi_thread_release(void);	// lkpi/bsd_thread.c
 extern unsigned int xkpi_dcn_base;
 }
@@ -144,6 +147,7 @@ backlight(IOPCIDevice *pci)
 
 static IOLock *presentLock;	// the desktop's frames, below
 static IOLock *sleepLock;	// mainDone
+static void twins_start();	// twins.h
 static bool mainDone, mainFailed;
 
 class AnathemaRadeon : public IOService {
@@ -283,6 +287,7 @@ AnathemaRadeon::start(IOService *provider)
 	}
 	device.pci->retain();
 	presentLock = IOLockAlloc();
+	twins_start();
 	sleepLock = IOLockAlloc();
 	if (presentLock == NULL || sleepLock == NULL) {
 		device.pci->setProperty(kRadeonDeskWait, false);
@@ -436,6 +441,7 @@ class AnathemaRadeonClient : public IOUserClient {
 	void *token;
 	IORWLock *gate;		// shared: a call is inside; exclusive: the connection opens or closes
 	void *cookie;
+	bool display;		// WindowServer's
 public:
 	bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
 	bool start(IOService *provider) override;
@@ -454,7 +460,7 @@ OSDefineMetaClassAndStructors(AnathemaRadeonClient, IOUserClient)
 static volatile bool gateDead;
 
 struct gate_call {
-	enum { OPEN, CLOSE, IOCTL, MMAP, MUNMAP, BIND, UNBIND, COPY } what;
+	enum { OPEN, CLOSE, IOCTL, MMAP, MUNMAP, BIND, UNBIND, COPY, TWIN_GET, TWIN_PUT, TWIN_COPY } what;
 	void *cookie, *data, *task;
 	unsigned int cmd;
 	uint64_t offset, size, addr;
@@ -479,6 +485,9 @@ gate_body(void *p)
 	case gate_call::BIND: return xkpi_present_bind((const uint64_t *)c->data, (uint32_t)c->size, &c->cookie);
 	case gate_call::UNBIND: xkpi_present_unbind(c->cookie); return 0;
 	case gate_call::COPY: return xkpi_present_copy(c->cookie, c->offset, c->row, c->w, c->h, c->addr);
+	case gate_call::TWIN_GET: return xkpi_twin_get(c->data, c->addr, c->size, c->row, &c->cookie);
+	case gate_call::TWIN_PUT: xkpi_twin_put(c->cookie); return 0;
+	case gate_call::TWIN_COPY: return xkpi_twin_copy(c->cookie, c->row, c->w, c->h, c->addr);
 	}
 	return EINVAL;
 }
@@ -489,7 +498,8 @@ gate_awake(void *p)
 {
 	const gate_call *c = (const gate_call *)p;
 
-	return xkpi_awake_call(gate_body, p, c->what != gate_call::BIND && c->what != gate_call::UNBIND && c->what != gate_call::COPY);
+	return xkpi_awake_call(gate_body, p, c->what != gate_call::BIND && c->what != gate_call::UNBIND && c->what != gate_call::COPY &&
+	    c->what != gate_call::TWIN_COPY);
 }
 
 static int
@@ -509,6 +519,9 @@ gate_enter(gate_call *c)
 	xkpi_thread_release();
 	return r;
 }
+
+static bool presentDead;
+#include "twins.h"
 
 // ---- the PC's sleep (xkpi_sleep.c) ----
 
@@ -541,6 +554,7 @@ AnathemaRadeon::setPowerState(unsigned long state, IOService *)
 			return kIOPMAckImplied;
 		}
 		pcAsleep = true;
+		twins_dark(TWINS_SLEEP, true);
 	}
 	r = gateDead ? EIO : xb_guarded_call(sleep_body, down ? NULL : this, &aborted);
 	if (!gateDead && aborted) {
@@ -549,8 +563,10 @@ AnathemaRadeon::setPowerState(unsigned long state, IOService *)
 		xkpi_awake_open();	// who waits is turned away now
 	} else if (!gateDead)
 		xkpi_thread_release();
-	if (!down)
+	if (!down) {
 		pcAsleep = false;
+		twins_dark(TWINS_SLEEP, false);
+	}
 	IOLog("AnathemaRadeon: sleep: %s: %d\n", down ? "down" : "up", r);
 	return kIOPMAckImplied;
 }
@@ -565,7 +581,6 @@ static struct present_source {
 	uint64_t used;
 	uint64_t first, pages;	// the part of it in GART, in pages
 } sources[6];
-static bool presentDead;
 
 static int
 present_source_for(IOMemoryDescriptor *md, uint64_t off, uint64_t need, present_source **out)
@@ -647,20 +662,39 @@ present_source_for(IOMemoryDescriptor *md, uint64_t off, uint64_t need, present_
 	return 0;
 }
 
-// "AnathemaRadeonPresent"(descriptor, offset of the first pixel, screen's offset in VRAM << 32 | bytes per row, height << 32 | width):
+// "AnathemaRadeonTwin"(what, surface ID): 'dark' and 'lit ', the screen goes off or is lit: no picture from before is shown again. 'miss': this
+// frame doesn't come through "AnathemaRadeonPresent"; kIOReturnSuccess: the surface's pages are old, nobody may show them.
+// "AnathemaRadeonPresent"(descriptor, surface ID << 32 | offset of the first pixel, screen's offset in VRAM << 32 | bytes per row, height << 32 | width):
 // a whole frame from a surface into one of the hidden screens, done when it returns success. Anything else: the caller copies the frame itself.
+// kIOReturnAborted: no picture to show this time, the one before stays.
 IOReturn
 AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
+	if (name != NULL && name->isEqualTo("AnathemaRadeonTwin")) {
+		const uint32_t what = (uint32_t)(uintptr_t)p1;
+
+		if (what == 'miss')
+			return twins_missed((uint32_t)(uintptr_t)p2) ? kIOReturnSuccess : kIOReturnNotFound;
+		twins_dark(TWINS_SCREEN, what != 'lit ');
+		return kIOReturnSuccess;
+	}
 	if (name == NULL || !name->isEqualTo("AnathemaRadeonPresent"))
 		return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 	if (p1 == NULL || presentLock == NULL || presentDead)
 		return kIOReturnUnsupported;
 	IOLockLock(presentLock);
 	present_source *s = NULL;
-	const uint64_t off = (uint64_t)p2, need = (uint64_t)(uint32_t)(uintptr_t)p3 * ((uintptr_t)p4 >> 32);
-	int r = presentDead ? EIO : present_source_for((IOMemoryDescriptor *)p1, off, need, &s);
-	if (r == 0) {
+	const uint64_t off = (uint32_t)(uintptr_t)p2, need = (uint64_t)(uint32_t)(uintptr_t)p3 * ((uintptr_t)p4 >> 32);
+	int r = presentDead ? EIO : 0;
+	const bool twin = r == 0 && twins_present((uint32_t)((uintptr_t)p2 >> 32), (uint32_t)(uintptr_t)p3, (uint32_t)(uintptr_t)p4,
+	    (uint32_t)((uintptr_t)p4 >> 32), (uintptr_t)p3 >> 32, &r);
+	if (twin && r == ESTALE) {
+		IOLockUnlock(presentLock);
+		return kIOReturnAborted;
+	}
+	if (r == 0 && !twin)
+		r = present_source_for((IOMemoryDescriptor *)p1, off, need, &s);
+	if (r == 0 && !twin) {
 		gate_call c = {};
 		c.what = gate_call::COPY;
 		c.cookie = s->cookie;
@@ -746,6 +780,7 @@ AnathemaRadeonClient::start(IOService *provider)
 	c.what = gate_call::OPEN;
 	c.pid = proc_selfpid();		// IOServiceOpen runs in the program that will use it
 	c.system = client_system(token);
+	display = kauth_getuid() == 88;
 	if (gate_enter(&c) != 0) {
 		IOUserClient::stop(provider);
 		return false;
@@ -760,6 +795,7 @@ AnathemaRadeonClient::shut()
 	gate_call c = {};
 
 	IORWLockWrite(gate);
+	twins_gone(this);
 	c.what = gate_call::CLOSE;
 	c.cookie = cookie;
 	cookie = NULL;
@@ -804,6 +840,29 @@ AnathemaRadeonClient::externalMethod(uint32_t selector, IOExternalMethodArgument
 		owner->info(&i);
 		memcpy(a->structureOutput, &i, sizeof(i));
 		a->structureOutputSize = sizeof(i);
+		return kIOReturnSuccess;
+	}
+	if (selector == ANRADEON_SURFACE_TWIN) {
+		const anradeon_surface_twin *t = (const anradeon_surface_twin *)a->structureInput;
+		uint64_t state = 0;
+
+		if (!twinsOn)
+			return kIOReturnUnsupported;
+		if (!display)
+			return kIOReturnNotPrivileged;
+		if (t == NULL || a->structureInputSize != sizeof(*t) || a->scalarOutputCount != 1 || t->op > ANRADEON_TWIN_CLEAR)
+			return kIOReturnBadArgument;
+		const anradeon_surface_twin want = *t;
+		IORWLockRead(gate);
+		if (cookie != NULL && want.op == ANRADEON_TWIN_SET)
+			state = twins_set(this, cookie, want.surface_id, want.va, want.size, want.pitch);
+		else if (cookie != NULL) {
+			if (want.op == ANRADEON_TWIN_CLEAR)
+				twins_clear(this, want.surface_id);
+			state = twins_state(this, want.surface_id);
+		}
+		IORWLockUnlock(gate);
+		a->scalarOutput[0] = state;
 		return kIOReturnSuccess;
 	}
 	if (a->scalarOutputCount < (selector == ANRADEON_MMAP ? 2 : 1))

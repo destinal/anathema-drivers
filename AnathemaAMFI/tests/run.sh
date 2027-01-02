@@ -32,6 +32,9 @@ printf '#include <stdint.h>\n#include <stddef.h>\ntypedef uint64_t user_addr_t;\
 printf '#define SYSCTL_INT(p, n, name, ...) static int sysctl_##p##_##name\n#define SYSCTL_QUAD SYSCTL_INT\n#define SYSCTL_STRING SYSCTL_INT\n' >"$T/sys/sysctl.h"
 build "$T/po" -I"$T" -Wno-unused-parameter -Wno-unused-variable "$H/policy_test.c" "$H/../taskport.c" "$H/../devid.c" "$H/../trustcache.c"
 "$T/po" "$T/devid"
+# the same for the build made for comparing, with its boot argument anx_tc_bound=0
+build "$T/pt" -DANX_TEST_TC_BOUND -I"$T" -Wno-unused-parameter -Wno-unused-variable "$H/policy_test.c" "$H/../taskport.c" "$H/../devid.c" "$H/../trustcache.c"
+"$T/pt" "$T/devid"
 # the AMFI interface's answers (amfi_rules.c) against a made-up kernel
 build "$T/ar" "$H/amfi_rules_test.c" "$H/../amfi_rules.c"
 "$T/ar"

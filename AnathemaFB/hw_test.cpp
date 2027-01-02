@@ -803,10 +803,13 @@ static void testBochs()
 		bochs(&h, 1280, 800, virt);
 		CHECK(vga::bochsProbe(&h) && vga::bochsStart(&h));
 		regs[0x500 / 4 + vga::ENABLE / 2] = 0;
+		regs[0x400 / 4] = 0;
 		vga::bochsSleep(&h);
 		vga::bochsLook(&h);
+		CHECK(!regs[0x400 / 4]);
 		CHECK(!r[XRES] || !(r[vga::ENABLE] & 1));           // nothing is touched while it sleeps
 		CHECK(vga::bochsWake(&h) && r[VIRT_W] == virt && h.stride == virt * 4 && (r[vga::ENABLE] & 0x41) == 0x41);
+		CHECK((regs[0x400 / 4] & 0xff) == 0x20 && (regs[0x400 / 4] >> 16 & 1));         // the reset had switched the picture off
 		// a card without power at the wake, and one that lost its registers while running: the next look brings the picture back
 		for (bool asleep : {true, false}) {
 			cleared = 0;

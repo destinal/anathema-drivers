@@ -36,13 +36,13 @@ echo '#include <stdint.h>' > "$tmp/stubs/linux/types.h"
 "${CXX:-c++}" -std=gnu++17 "${flags[@]}" -I"$tmp/stubs" tests/xtx_service.cpp -o "$tmp/service"
 "$tmp/service" | sed '/^AnathemaRadeon: gate /d'
 
-sed -n -e '/^static struct present_source {/,/^static bool presentDead;/p' \
+sed -n -e '/^static bool presentDead;/p' -e '/^static struct present_source {/,/^} sources\[/p' \
     -e '/^present_source_for(/,/^}/p' AnathemaRadeon.cpp |
     sed 's/^present_source_for(/static int present_source_for(/' > "$tmp/present_source.inc"
 sed -n '/^AnathemaRadeon::callPlatformFunction(/,/^}/p' AnathemaRadeon.cpp > "$tmp/present_call.inc"
-"${CXX:-c++}" -std=c++17 "${flags[@]}" tests/xtx_present_cleanup.cpp -o "$tmp/cleanup"
+"${CXX:-c++}" -std=c++17 "${flags[@]}" -Wno-multichar tests/xtx_present_cleanup.cpp -o "$tmp/cleanup"
 "$tmp/cleanup"
-for path in success timeout error; do "$tmp/cleanup" "$path"; done
+for path in success timeout error twins; do "$tmp/cleanup" "$path"; done
 
 sed -n -e '/^struct source {/,/^#define NODE(/p' \
     -e '/^static struct amdgpu_device \*present_dev;/,/^static uint32_t panel_row/p' \

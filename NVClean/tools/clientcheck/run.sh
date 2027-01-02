@@ -6,6 +6,7 @@ set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd); W=$1; O=${OUT:-$W/out/clientcheck${SAN:+-san}}; mkdir -p "$O/inc/mach"
 while read -r h; do mkdir -p "$O/inc/${h%/*}"; echo '#include "kern.h"' > "$O/inc/$h"; done < "$T/headers"
 for h in mach mach_time; do echo '#include "machshim.h"' > "$O/inc/mach/$h.h"; done
+rm -f "$O/rm.o"           # make knows dates, not contents (fresh.sh)
 make -s -f "$T/../../build/nvos.mk" NV="$W/ogkm" OUT="$O" "$O/rm.o"
 F=(-O2 -g -Wall -Wno-unused-parameter -Wno-unknown-warning-option -I"$O/inc" -I"$T" -DSTACK=${SAN:+16*}16384 ${SAN:+-fsanitize=address,undefined -fno-sanitize-recover=undefined} ${USERMEM:+-DAGPU_USER_MEMORY=0x8000000ull})
 clang "${F[@]}" -D_GNU_SOURCE -DSMOKE_THREADS -Dmain=smoke_main -Dprintf=smoke_printf -c "$T/../agpu-smoke.c" -o "$O/smoke.o" &
