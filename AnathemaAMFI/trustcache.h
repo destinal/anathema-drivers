@@ -71,7 +71,8 @@ typedef int (*anx_copyout_fn)(const void *kaddr, uint64_t uaddr, size_t len, voi
 
 /* AMFI call 95 (0x5f), the trust cache query of 27.3's Security.framework. `arg` points at the caller's 24-byte
  * block: +0 u64 address of a 64-byte hash buffer, +8 u32 number of valid hash bytes (20..64), +12 u32 unused,
- * +16 u64 result. The first 20 bytes of the hash are looked up and the result is written as 1 (found) or 0.
+ * +16 u64 result. The first 20 bytes of the hash are looked up and the result is written as 1 (found) or 0. An entry
+ * of our own (ANX_TC_FLAG_OWN) that the kernel does not mark as platform is answered 0, as if it were not listed.
  * Returns 0, EINVAL for a length outside 20..64, EFAULT when the block or the hash cannot be read or the result
  * cannot be written (callers take any error as "not trusted"). `cdhash_out` (20 bytes, may be NULL) gets the
  * hash looked up, `found_out` (may be NULL) the answer, for the caller's log. */
@@ -83,8 +84,9 @@ void anx_sha256(const uint8_t *data, size_t len, uint8_t out[32]);
 /* Entry flags, as crates/anathema-media/src/trustcache.rs writes them. */
 #define ANX_TC_FLAG_M27AOT 1        /* an m27aot output */
 #define ANX_TC_FLAG_APPLE 2         /* an Apple x86_64 original shipped unchanged */
-#define ANX_TC_FLAG_NO_PLATFORM 4   /* listed for `anchor apple`, never marked platform at exec */
+#define ANX_TC_FLAG_NO_PLATFORM 4   /* never marked platform at exec; `anchor apple` passes unless it is OWN */
 #define ANX_TC_FLAG_APPLE_PATCHED 8 /* an Apple binary our build patched and re-signed */
+#define ANX_TC_FLAG_OWN 0x40        /* a program of our own (trustcache.rs, OWN): no mark, no `anchor apple` */
 
 /* The flags of the entry for `cdhash` (20 bytes), or -1 when it is not in the table. */
 int anx_tc_flags(const struct anx_tc *t, const uint8_t *cdhash);
