@@ -34,10 +34,29 @@ static void vkGetPhysicalDeviceProperties(char id, VkPhysicalDeviceProperties *p
     p->deviceID=id=='A'?0x1638:(id=='I'||id=='D'||id=='C'||id=='V')?0x13c0:0x744c;
     p->deviceType=(id=='I'||id=='S'||id=='V')?1:id=='C'?4:2;
 }
+typedef unsigned VkQueueFlags;
+typedef struct { VkQueueFlags queueFlags; uint32_t queueCount; } VkQueueFamilyProperties;
+enum { VK_QUEUE_GRAPHICS_BIT=1, VK_QUEUE_COMPUTE_BIT=2, VK_QUEUE_TRANSFER_BIT=4 };
+static void vkGetPhysicalDeviceQueueFamilyProperties(char id, uint32_t *n, VkQueueFamilyProperties *q)
+{
+    const char *s=getenv("QUEUES");
+    if (id!='I') exit(3);
+    if (strlen(s)<*n) *n=(uint32_t)strlen(s);
+    for (uint32_t i=0; i<*n; i++) {
+        char f[]={s[i],0};
+        /* Each hex digit is a family. Zero models a transfer family with no queues. */
+        q[i].queueFlags=s[i]=='0'?4:(unsigned)strtoul(f,NULL,16);
+        q[i].queueCount=s[i]!='0';
+    }
+}
 C
 sed -n '/^static void check(/,/^}/p; /^int main(/,/step("loading Vulkan");/{ /step("loading Vulkan");/!p; }' vktest.c >> "$tmp/check.c"
 echo '(void)lib; (void)stop_after; (void)h;' >> "$tmp/check.c"
 sed -n '/VkPhysicalDevice pds\[/,/stop("list", stop_after);/{ /stop("list", stop_after);/!p; }' vktest.c >> "$tmp/check.c"
+echo 'if (getenv("QUEUES")) {' >> "$tmp/check.c"
+sed -n '/VkQueueFamilyProperties q\[/,/float prio =/{ /float prio =/!p; }' vktest.c >> "$tmp/check.c"
+echo '}' >> "$tmp/check.c"
+unset QUEUES
 printf '%s\n' 'printf("selected=%u\n", pick); return 0; }' >> "$tmp/check.c"
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror "$tmp/check.c" -o "$tmp/check"
 cases=0
@@ -109,4 +128,28 @@ run IX usage --library --stop-after list
 run XI usage --610m --stop-after nowhere
 run XI usage --xtx --library
 run IX usage --610m --stop-after
+run IX 0 --610m --transfer-only
+run XI 1 --transfer-only --610m --stop-after copy
+run XI usage --610m --transfer-only --stop-after compute
+run XI usage --610m --library --transfer-only
+run XI usage --610m --stop-after --transfer-only
+
+# Run the actual queue-family selection with the integrated device second.
+queues() {
+    cases=$((cases+1))
+    flags=$1 code=$2 pattern=$3
+    shift 3
+    status=0
+    result=$(CARDS=XI QUEUES="$flags" "$tmp/check" --610m "$@") || status=$?
+    if [ "$status" -ne "$code" ] || ! printf '%s\n' "$result" | grep -Fxq "vktest: $pattern"; then
+        printf 'vktest families %s, args %s, status %s\n%s\n' "$flags" "$*" "$status" "$result" >&2
+        exit 1
+    fi
+}
+queues 7650c 0 'queue family 4, flags 0xc, queue 0 of 1' --transfer-only
+queues 44 0 'queue family 0, flags 0x4, queue 0 of 1' --transfer-only
+queues 7650 1 'FAIL: no transfer-only queue' --transfer-only
+queues '' 1 'FAIL: no transfer-only queue' --transfer-only
+queues 47 0 'queue family 1, flags 0x7, queue 0 of 1'
+queues c 1 'FAIL: no compute queue'
 echo "vktest selector passed $cases synthetic cases"

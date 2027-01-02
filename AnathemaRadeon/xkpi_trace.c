@@ -81,7 +81,7 @@ flush_repeats(void)
 	repeats = 0;
 }
 
-/* the SMU's mailbox, known from IP discovery on; the same three registers on SMU 10, 12 and 14 */
+/* The SMU mailbox is available after IP discovery. MP1 13.0.5 uses a different register bank. */
 static struct xkpi_smu_box smu_box;
 
 static bool
@@ -90,6 +90,10 @@ smu_filtered(struct amdgpu_device *adev)
 	if (xkpi_chip == NULL || xkpi_chip->smu == NULL)
 		return (false);
 	if (smu_box.msg_reg == 0 && adev->reg_offset[MP1_HWIP][0] != NULL) {
+		if (xkpi_chip->gc == XKPI_GC103) {
+			xkpi_granite_mailbox(&smu_box, adev->reg_offset[MP1_HWIP][0][0]);
+			return (true);
+		}
 		smu_box.resp_reg = SOC15_REG_OFFSET(MP1, 0, regMP1_SMN_C2PMSG_90);
 		smu_box.msg_reg = SOC15_REG_OFFSET(MP1, 0, regMP1_SMN_C2PMSG_66);
 	}
@@ -272,8 +276,18 @@ dump_state(struct amdgpu_device *adev)
 	xkpi_irq_state(adev);
 	printf("AnathemaRadeon: state: PSP alive %#x, ring %#x written to %#x\n", RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_81),
 	    RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_64), RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_67));
-	printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n", RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66),
-	    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
+	if (adev->reg_offset[MP1_HWIP][0] != NULL) {
+		if (xkpi_chip && xkpi_chip->gc == XKPI_GC103) {
+			struct xkpi_smu_box box = {0};
+			xkpi_granite_mailbox(&box, adev->reg_offset[MP1_HWIP][0][0]);
+			printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n",
+			    RREG32(box.msg_reg), RREG32(box.arg_reg), RREG32(box.resp_reg));
+		} else {
+			printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n",
+			    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82),
+			    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
+		}
+	}
 	if (adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status)
 		printf("AnathemaRadeon: state: MMHUB fault status %#x\n",
 		    RREG32(adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status));

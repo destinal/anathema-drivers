@@ -9,7 +9,7 @@
 #define R(x) R_(x)
 #define R_(x) reg##x
 #include "xkpi_regs_dcn.h"
-_Static_assert(mmMMMC_VM_FB_LOCATION_BASE_BASE_IDX == 1 && mmMMMC_VM_SYSTEM_APERTURE_HIGH_ADDR_BASE_IDX == 1, "register segments");
+_Static_assert(mmMMMC_VM_FB_LOCATION_BASE_BASE_IDX == 1 && mmMMMC_VM_AGP_BOT_BASE_IDX == 1 && mmMMMC_VM_SYSTEM_APERTURE_HIGH_ADDR_BASE_IDX == 1, "register segments");
 
 const struct xkpi_guard_regs xkpi_regs_dcn315 = {
 	.name = "DCN 3.1.5",

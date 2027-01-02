@@ -34,7 +34,7 @@ struct pci_dev *xkpi_pci_attached(void);
  * Of the Vega ones only Cezanne has run on the hardware. Barcelo differs from it in nothing but the PCI id, as far as amdgpu knows. */
 static const struct xkpi_chip chips[] = {
 #ifdef ANATHEMA_GRANITE
-	{ 0x13C0, XKPI_GC103, "Granite Ridge (Radeon 610M)", &xkpi_regs_dcn315, NULL },
+	{ 0x13C0, XKPI_GC103, "Granite Ridge (Radeon 610M)", &xkpi_regs_dcn315, xkpi_granite_rules },
 #endif
 #ifdef ANATHEMA_C8_DESKTOP
 	{ 0x744C, XKPI_GC110, "Navi 31 (Radeon RX 7900 XTX)", &xkpi_regs_dcn32, xkpi_navi31_rules },

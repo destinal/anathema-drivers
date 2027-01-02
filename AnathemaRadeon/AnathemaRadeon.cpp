@@ -228,7 +228,7 @@ AnathemaRadeon::probe(IOService *provider, SInt32 *score)
 	if (strcmp(mode, "off") == 0 || anxOff("radeon"))
 		return NULL;
 #ifdef ANATHEMA_GRANITE
-	if (!radeonGraniteBoard(pci))
+	if (!radeonGraniteAsked() || strcmp(mode, "sdma") || !radeonGraniteBoard(pci))
 		return NULL;
 #endif
 #ifdef ANATHEMA_C8_DESKTOP
@@ -257,6 +257,12 @@ AnathemaRadeon::start(IOService *provider)
 		return false;
 	}
 	device.pci = OSDynamicCast(IOPCIDevice, provider);
+#ifdef ANATHEMA_GRANITE
+	if (!radeonGraniteAsked() || !radeonGraniteBoard(device.pci)) {
+		provider->setProperty(kRadeonDeskWait, false);
+		return false;
+	}
+#endif
 #ifdef ANATHEMA_C8_DESKTOP
 	if (!radeonC8Board(device.pci)) {
 		provider->setProperty(kRadeonDeskWait, false);

@@ -364,7 +364,7 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	/* GMC 10 reads the framebuffer location and UMA carve-out from GFXHUB.
 	 * MMHUB 2.4.1 provides the aperture registers but no get_fb_location. */
 	const int granite = xkpi_chip->gc == XKPI_GC103;
-	if (granite && (!(adev->flags & AMD_IS_APU) ||
+	if (granite && (!(adev->flags & AMD_IS_APU) || adev->reg_offset[MP1_HWIP][0] == NULL ||
 	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 3, 6) ||
 	    amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 6) ||
 	    amdgpu_ip_version(adev, DCE_HWIP, 0) != IP_VERSION(3, 1, 5) ||
@@ -405,7 +405,7 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	}
 	/* Before anything is written: such a chip has a running PSP and power controller that this driver can't reset. On the real 1002:1638
 	 * the next start failed at psp-hw, and during the one after that the whole PC hung. */
-	if (xkpi_fbguard_used(xkpi_chip->gc == XKPI_GC9, mmhub_before[4])) {
+	if (xkpi_fbguard_used(xkpi_chip->gc == XKPI_GC9 || granite, mmhub_before[4])) {
 		printf("AnathemaRadeon: guard: the GPU wasn't reset since a driver last ran it (AGP_BOT %#x), left alone; "
 		    "switch the PC off and on for acceleration\n", mmhub_before[4]);
 		return (0);

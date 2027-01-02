@@ -67,6 +67,7 @@ struct IOPCIDevice : IOService {
 	void setBusMasterEnable(bool on) { assert(!on); ++writes; if (!stuck) command &= ~4; }
 };
 #include "../../shared/radeon_c8.h"
+#include "../../shared/radeon_granite.h"
 static int xkpi_apps_default;
 struct AnathemaRadeon : IOService {
 	char mode[64] = {};
@@ -106,6 +107,7 @@ static bool probe(IOPCIDevice &p)
 	return took;
 }
 
+#ifdef ANATHEMA_C8_DESKTOP
 int main()
 {
 	IOPCIDevice p;
@@ -183,3 +185,43 @@ int main()
 	}
 	puts("C8 desktop board: probe and PCI handoff ok");
 }
+#elif defined(ANATHEMA_GRANITE)
+int main()
+{
+	IOPCIDevice p;
+	p.cfg[0] = 0x13c01002;
+	p.cfg[8] = 0x030000c2;
+	p.cfg[0x2c] = 0x88771043;
+	assert(radeonGraniteBoard(&p) && !radeonGraniteBoard(nullptr));
+	args = {{"radeon","sdma"},{"radeonapps","1"}};
+	AnathemaRadeon r;
+	assert(!probe(p) && !frame(p));
+	args["r610display"] = "1";
+	for (auto value : {"0", "2"}) {
+		args["granitedesktop"] = value;
+		assert(!probe(p) && !frame(p));
+		p.waits = true;
+		assert(!r.start(&p) && !p.waits && !p.writes);
+	}
+	args["granitedesktop"] = "1";
+	args.erase("r610display");
+	assert(probe(p) && !frame(p));
+	assert(r.start(&p) && !p.writes);
+	args["radeon"] = "gmc";
+	assert(!probe(p));
+	args["radeon"] = "sdma";
+	args["r610display"] = "1";
+	assert(frame(p));
+	for (auto reg : {0, 8, 0x2c}) {
+		for (auto mask : {1u, 0x10000u}) {
+			auto b = p;
+			b.cfg[reg] ^= mask;
+			assert(!radeonGraniteBoard(&b) && !probe(b));
+			b.waits = true;
+			assert(!r.start(&b) && !b.waits && !b.writes);
+			if (reg != 0) assert(!frame(b));
+		}
+	}
+	puts("Granite 610M desktop: board, opt-in and display gates ok");
+}
+#endif

@@ -21,3 +21,6 @@ echo ' (void)hasArg; (void)score; return this; }' >>"$out/board_fb.inc"
 "${CXX:-clang++}" -std=c++17 -Wall -Werror -I"$out" -DANATHEMA_C8_DESKTOP=1 \
   desktop_board.cpp -o "$out/c8-board"
 "$out/c8-board"
+"${CXX:-clang++}" -std=c++17 -Wall -Werror -I"$out" -DANATHEMA_GRANITE=1 \
+  desktop_board.cpp -o "$out/granite-board"
+"$out/granite-board"

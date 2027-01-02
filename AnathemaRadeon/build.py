@@ -748,6 +748,21 @@ def xtx_pins():
     return pins
 
 
+def granite_pins():
+    """Uncompressed AMD images used for the 13c0:c2 guest run."""
+    return {
+        'gc_10_3_6_ce': (263296, bytes.fromhex('ed5fe8488d16ecc0923ff34afe8aa67177d5e1f3242e1de48ef1643b263ba33b')),
+        'gc_10_3_6_me': (263424, bytes.fromhex('776d2299bc4f3abffd4a7999f5a21a4e38aced8b6b4c199a83610dbabf08176d')),
+        'gc_10_3_6_mec': (268592, bytes.fromhex('7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8')),
+        'gc_10_3_6_mec2': (268592, bytes.fromhex('7003c4a77537e9edaf67064104cd9371fac38a84f71f948349140b28d3c210e8')),
+        'gc_10_3_6_pfp': (263424, bytes.fromhex('042f5d2d223aac6a62b500a47d0d0bf33984200110da0ffca4fe5df9a96571c0')),
+        'gc_10_3_6_rlc': (177104, bytes.fromhex('acfbac75c0dcfbfe40e222640ef17eb3dc8d206d30bc3863f275f2dd1cb132a5')),
+        'psp_13_0_5_ta': (246784, bytes.fromhex('0b7fc5a0bea6e3559df9791a57ae5a648ec6246679f8f8a6bc27defb2aa7a75e')),
+        'psp_13_0_5_toc': (1792, bytes.fromhex('2dfcc2b4d6b7f072a471da3852164560ae709bb563626997c41ef1ef17588bbe')),
+        'sdma_5_2_6': (34048, bytes.fromhex('3a163db00eb7e4752be8adbd61cf7dd8f08d924e59a6f798ced7dfcd89f340ed')),
+    }
+
+
 def fw_files():
     chips = [c for c in os.environ.get('RADEON_CHIPS', 'krackan').split(',') if c]
     if 'navi31_c8' in chips:
@@ -804,6 +819,10 @@ def firmware_object(out, c):
         pins = xtx_pins()
         if not fwdir or FW_FILES != list(pins):
             sys.exit('navi31_c8 needs FIRMWARE and the complete C8 set')
+    if GRANITE:
+        pins = granite_pins()
+        if len(pins) != 9 or len(FW_FILES) != 9 or set(FW_FILES) != set(pins):
+            sys.exit('granite_610m needs the complete pinned set')
     if XTX_C8 or GRANITE:
         if not fwdir:
             sys.exit('granite_610m needs FIRMWARE')
@@ -830,10 +849,10 @@ def firmware_object(out, c):
                 open(dst, 'wb').write(subprocess.run(['xz', '-d', '-c', src + '.xz'], check=True, capture_output=True).stdout)
             else:
                 sys.exit(f'firmware {src} not found')
-            if XTX_C8:
+            if XTX_C8 or GRANITE:
                 payload = Path(dst).read_bytes()
                 if (len(payload), hashlib.sha256(payload).digest()) != pins[n]:
-                    sys.exit('C8 firmware size or hash mismatch: ' + n)
+                    sys.exit(('Granite' if GRANITE else 'C8') + ' firmware size or hash mismatch: ' + n)
             names.append(n)
     asm = ['.section __TEXT,__const']
     for k, n in enumerate(names):

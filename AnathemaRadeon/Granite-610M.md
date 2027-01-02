@@ -36,9 +36,11 @@ export AMD_NOTICE=/usr/share/licenses/amd-gpu-firmware/LICENSE.amdgpu
 python3 -IB build.py /path/to/fresh/output
 ```
 
-The build reads six GC 10.3.6 images (CE, PFP, ME, MEC, MEC2 and RLC),
+The build checks the exact size and SHA-256 of six GC 10.3.6 images
+(CE, PFP, ME, MEC, MEC2 and RLC),
 PSP 13.0.5 TOC and TA, and SDMA 5.2.6. The APU supplies its SMU
-firmware. The AMD notice goes in the local bundle. The compiler
+firmware. The pins in `granite_pins()` cover the uncompressed images
+from this run. The AMD notice goes in the local bundle. The compiler
 dependency check covered 2,108 inputs with no GPL-only files. No
 firmware, kernel collection or system volume is included here.
 
@@ -51,6 +53,28 @@ Metal bundle containing RADV. The measured pair had mark
 ```text
 radeon=sdma radeonapps=1 radeonpresent=0 radeonprograms=1 anvgpu3d=0 anametal=2 anaiop=1
 ```
+
+## Review revision
+
+For the current branch, add `granitedesktop=1` to the measured options
+above. The dedicated build requires the exact board, that opt-in and
+the SDMA stage. Omit `r610display` for the windowed setup. A request
+for physical output cannot opt the device in on its own.
+
+The driver checks the MP1 register segment and uses the 13.0.5
+mailbox at C2PMSG 2, 33 and 34. The list in `xkpi_smu_rules.h`
+permits identification, readback, queries and keeping graphics awake.
+It excludes resets, table uploads, clock changes and video power
+commands. MP1 is shared with the processor.
+
+The recorded `MMMC_VM_AGP_BOT` value changed from `0` to `0xffffff`
+during initialization. A nonzero initial value now stops the driver
+before it programs the memory hub. Shutting down a guest alone does
+not prove a reset occurred.
+
+The revised Radeon, framebuffer and accelerator cross-linked locally.
+The board and queue checks use synthetic hardware. The measurements
+below predate these changes. The revised build has not been booted.
 
 ## What ran
 
@@ -98,9 +122,12 @@ at zero. Mesa 26.3.1 maps this RADV transfer family to AMD_IP_SDMA.
 The queue choice and data are observable here. The ring's hardware
 pointers and fences were not sampled independently.
 
-Later, WindowServer exited after 448 seconds for an unknown reason.
-Its replacement rendered on the same GPU. The final capture recorded
-13,574 graphics jobs in all, with no hangs, abandoned jobs or resets.
+The serial log records WindowServer PID 146 ending after 448 seconds
+and 510 frames, with PID 1180 taking over. The saved guest artifacts
+contain no WindowServer crash report. The disposable session is gone,
+so the reason for the exit remains unknown. The replacement rendered
+on the same GPU. The final capture recorded 13,574 graphics jobs
+in all, with no hangs, abandoned jobs or resets.
 
 ## Limits
 
