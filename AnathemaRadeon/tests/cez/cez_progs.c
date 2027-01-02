@@ -3375,6 +3375,44 @@ by_size(const void *a, const void *b)
 	return ((x > y) - (x < y));
 }
 
+#ifndef __APPLE__
+/* A long job costs its program the connection only when another program waits, and the log names that one. Its own work never counts: more of it
+ * on both rings, and a stream of short jobs beside it */
+extern int xkpi_cut_for;
+static void
+t_behind(void)
+{
+	struct prog a, b;
+	struct buf ia[3], ca, ib, db, is, ds;
+	uint64_t seq, t0;
+	unsigned int n;
+	int ip, i, r, pb = next_pid;
+
+	CHECK(prog_open(&b) == 0 && buf_all(&b, &ib, 4096, GTT, VA(1)) == 0 && buf_all(&b, &db, 4096, GTT, VA(2)) == 0);
+	for (ip = 0; ip < 2 && !bad; ip++) {
+		if (ip)
+			usleep(11000000);	/* as in hang() */
+		xkpi_cut_for = -1;
+		CHECK(prog_open(&a) == 0 && buf_all(&a, &ca, 4096, GTT, VA(20)) == 0 && buf_all(&a, &is, 4096, GTT, VA(21)) == 0 && buf_all(&a, &ds, 4096, GTT, VA(22)) == 0);
+		for (i = 0; i < 3 && !bad; i++)
+			CHECK(buf_all(&a, &ia[i], 4096, GTT, VA(1 + i)) == 0 && endless(&a, &ia[i], &ca, ip, 0, &seq) == 0);
+		for (n = 0, t0 = ms(); !bad && ms() - t0 < 2000; n++)	/* its own, on the other ring; well over the limit */
+			if ((r = job(&a, &is, &ds, !ip, 0, 0, n)) != 0) {
+				printf("behind: its own job %u failed with %d after %llu ms, cut for %d\n", n, r, (unsigned long long)(ms() - t0), xkpi_cut_for);
+				CHECK(r == 0);
+			}
+		CHECK(xkpi_cut_for == -1);
+		t0 = ms();
+		r = job(&b, &ib, &db, ip, 0, 0, 3);
+		printf("behind: %s: %u jobs of its own beside the long one; then the other program's job came back after %llu ms with %d, cut for process %d (is %d)\n",
+		    ip ? "compute" : "graphics", n, (unsigned long long)(ms() - t0), r, xkpi_cut_for, pb);
+		CHECK(r == 0 && xkpi_cut_for == pb);
+		xkpi_gate_close(a.cl);
+	}
+	xkpi_gate_close(b.cl);
+}
+#endif
+
 /* the desktop's picture every 16 ms for so many seconds: the longest wait, and the share of the time (%) that went by in waits over 100 ms */
 struct seen { unsigned int pictures, median, worst, still; };
 static struct seen
@@ -4339,6 +4377,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "wipeshut", t_wipeshut },
 	{ "died", t_died },
 	{ "price", t_price },
+	{ "behind", t_behind },
 	{ "holderwake", t_holder_wake },
 	{ "newcomers", t_newcomers },
 	{ "innocent", t_innocent },

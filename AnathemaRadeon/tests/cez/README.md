@@ -31,6 +31,7 @@ invalidation, a ring entry read before it was written, a write pointer inside a 
 | `exitlive` | another program's running job is ahead of the hung one when its program closes: that one is not put out, the hung one goes as soon as it is through. Without asking again while closing (`xkpi_app_close`) it takes three seconds |
 | `exitpair` | two programs with hung jobs on both kinds of ring close at the same moment, freed late: both are through in two seconds, a third one draws |
 | `outlate` | as `exitlate`, but the program is out and keeps its connection: nobody is closing who could ask again |
+| `behind` | a long job with more of its own program's work behind and beside it is left alone; one job of another program, and it is cut off, and the log names that other program |
 | `vmid`, `reach`, `regread` | what one program's commands can name of another's: its address space, addresses nobody mapped for it, registers |
 | `nonsense` | commands that are none, too long, not there, call themselves, or are the kernel's (`CEZ_K` 0 to 5) |
 | `twinbuf` | whose buffer a twin may be: the same system program's, whole, mapped there now |
