@@ -166,6 +166,7 @@ void anacpiFindS3Block(void) {} uint64_t anacpiFirmwareMemory(uint64_t pa, uint6
 void anacpiUsesLink(void *) {} bool anacpiCanSleep(void) { return true; } void anacpiSetEcam(uint64_t, unsigned, unsigned) {}
 #ifdef HAS_PCI_READY
 bool anacpiPCIReady(void) { return !refused(); }
+void anacpiPCINode(void *, IOPCIDevice *) {}
 #endif
 uint32_t anacpiConfigRead(unsigned, unsigned, unsigned, unsigned, unsigned width) { return realTables ? filler() & (width < 32 ? (1u << width) - 1 : ~0u) : ~0u; }
 void anacpiConfigWrite(unsigned, unsigned, unsigned, unsigned, uint64_t, unsigned) {}

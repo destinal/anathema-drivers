@@ -904,6 +904,7 @@ static void followPCIPower(IOPCIDevice *device) {
     bool shortOf = false;
     ACPI_HANDLE bus = pciNode(device->getProvider() ? device->getProvider()->getProvider() : NULL, &shortOf), node = NULL;
     while ((node = nextAt(bus, pciAddress(device), node, &shortOf))) {
+        anacpiPCINode(node, device);
         if (!hasMethod(node, "_PS3") && !hasMethod(node, "_PS0")) continue;
         void *known;        // a device plugged in again finds the one of its node
         if (ACPI_FAILURE(AcpiGetData(node, pciPowerData, &known))) {

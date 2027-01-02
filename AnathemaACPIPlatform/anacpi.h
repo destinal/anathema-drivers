@@ -28,6 +28,8 @@ bool     anacpiClearAlarm(void);      // true if it has gone off
 void     anacpiMaskPIC(void);
 void     anacpiUsesLink(void *handle); // a PCI interrupt link device whose routing sleep has to keep
 bool     anacpiCanSleep(void);
+class IOPCIDevice;
+void     anacpiPCINode(void *node, IOPCIDevice *device);     // the function this namespace node stands for
 bool     anacpiGPERuns(struct acpi_device_info *info);     // events.cpp: its wake GPE is used while the machine runs too
 
 // sleep_low.cpp: firmware memory the kernel was loaded over, and S3 with it put back

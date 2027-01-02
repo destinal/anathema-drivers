@@ -9,6 +9,7 @@
 #include "sleep_guard.h"
 #include "wake_light.h"
 #include "lid_opened.h"
+#include "usb_wake.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
@@ -29,14 +30,19 @@ struct WakeDevice {
     UINT32 gpe;
     char name[5];
     bool enabled;
+    bool needsPower, unknownPower;  // _PRW names power resources; one that isn't there to switch
+    bool armed;                     // by armUSB, for one sleep
+    UsbWakeArm pme;
+    HushedWake hushed;
+    EarlyWakes early;
 };
 enum { kMaxWakeDevices = 48 };
 static WakeDevice gWake[kMaxWakeDevices];
 static unsigned gWakeCount;
 
 // The user's own switches always wake the machine: lid, power and sleep button, and a PS/2 keyboard. Anything else
-// (USB, network, PCI ports) is left to its driver, through setDeviceWakeEnable: a source nobody asked for ends a
-// sleep at once on many boards.
+// (network, PCI ports) is left to its driver, through setDeviceWakeEnable: a source nobody asked for ends a sleep at once
+// on many boards. USB controllers are armed for each sleep anew, by armUSB below.
 static bool wakesByDefault(ACPI_DEVICE_INFO *info) {
     static const char *const ids[] = { "PNP0C0C", "PNP0C0D", "PNP0C0E", "PNP0303", "PNP030B", "PNP0320" };
     for (size_t i = 0; i < sizeof(ids) / sizeof(ids[0]); i++) {
@@ -50,6 +56,9 @@ static bool wakesByDefault(ACPI_DEVICE_INFO *info) {
 
 static void setWake(WakeDevice *w, bool enable) {
     if (w->enabled == enable) return;
+    if (!enable)        // one event can belong to several devices: it stays on while another needs it
+        for (unsigned i = 0; i < gWakeCount; i++)
+            if (&gWake[i] != w && gWake[i].enabled && gWake[i].gpe == w->gpe && gWake[i].gpeBlock == w->gpeBlock) { w->enabled = false; return; }
     if (ACPI_SUCCESS(AcpiSetGpeWakeMask(w->gpeBlock, w->gpe, enable ? ACPI_GPE_ENABLE : ACPI_GPE_DISABLE))) w->enabled = enable;
 }
 
@@ -59,7 +68,8 @@ static ACPI_STATUS addWakeDevice(ACPI_HANDLE device, UINT32, void *events, void 
     ACPI_OBJECT *p = (ACPI_OBJECT *)out.Pointer;
     if (p && p->Type == ACPI_TYPE_PACKAGE && p->Package.Count >= 2 && p->Package.Elements[1].Type == ACPI_TYPE_INTEGER &&
         p->Package.Elements[1].Integer.Value >= ACPI_STATE_S3) {
-        WakeDevice w = { device, NULL, 0, { 0 }, false };
+        WakeDevice w = {};
+        w.device = device;
         ACPI_OBJECT *e = &p->Package.Elements[0];
         bool ok = false;
         if (e->Type == ACPI_TYPE_INTEGER) {
@@ -68,10 +78,16 @@ static ACPI_STATUS addWakeDevice(ACPI_HANDLE device, UINT32, void *events, void 
                    e->Package.Elements[0].Type == ACPI_TYPE_LOCAL_REFERENCE && e->Package.Elements[1].Type == ACPI_TYPE_INTEGER) {
             w.gpeBlock = e->Package.Elements[0].Reference.Handle; w.gpe = (UINT32)e->Package.Elements[1].Integer.Value; ok = true;
         }
+        for (UINT32 i = 2; i < p->Package.Count; i++) {
+            ACPI_OBJECT *r = &p->Package.Elements[i];
+            w.needsPower = true;
+            if (r->Type != ACPI_TYPE_LOCAL_REFERENCE || r->Reference.ActualType != ACPI_TYPE_POWER || !r->Reference.Handle) w.unknownPower = true;
+        }
         ACPI_DEVICE_INFO *info;
         if (ok && ACPI_SUCCESS(AcpiGetObjectInfo(device, &info))) {
             memcpy(w.name, &info->Name, 4);
-            if (ACPI_SUCCESS(AcpiSetupGpeForWake(device, w.gpeBlock, w.gpe))) {
+            ACPI_STATUS set = AcpiSetupGpeForWake(device, w.gpeBlock, w.gpe);
+            if (ACPI_SUCCESS(set) || set == AE_ALREADY_EXISTS) {        // events.cpp was here first, where there is no _Lxx for it
                 if (wakesByDefault(info)) setWake(&w, true);
                 // ACPICA has just turned it off for the time the machine runs, when a lid still has to report
                 if (events && anacpiGPERuns(info)) AcpiEnableGpe(w.gpeBlock, w.gpe);
@@ -91,6 +107,135 @@ IOReturn AnathemaPlatform::setDeviceWakeEnable(IOACPIPlatformDevice *device, boo
             return gWake[i].enabled == enable ? kIOReturnSuccess : kIOReturnError;
         }
     return kIOReturnUnsupported;
+}
+
+// ---- USB controllers: a key or the mouse wakes the PC, as on a Mac. Why it is ours to do: usb_wake.h ----
+
+struct PCIConfig {
+    UInt8 bus, device, function;
+    unsigned read(unsigned reg, unsigned width) { return (unsigned)anacpiConfigRead(bus, device, function, reg, width); }
+    void write(unsigned reg, unsigned v, unsigned width) { anacpiConfigWrite(bus, device, function, reg, v, width); }
+};
+static PCIConfig configOf(IOPCIDevice *d) { PCIConfig c = { d->getBusNumber(), d->getDeviceNumber(), d->getFunctionNumber() }; return c; }
+
+// Which PCI function a node stands for is kept with the node: devices turn up before and after the list of _PRWs is made.
+static void pciFunction(ACPI_HANDLE, void *) {}         // only the key AcpiAttachData files it under
+static IOPCIDevice *functionOf(const WakeDevice *w) {
+    void *d;
+    return ACPI_SUCCESS(AcpiGetData(w->device, pciFunction, &d)) ? (IOPCIDevice *)d : NULL;
+}
+void anacpiPCINode(void *node, IOPCIDevice *device) {
+    void *known;
+    if (ACPI_SUCCESS(AcpiGetData(node, pciFunction, &known))) {
+        if (known == device) return;
+        AcpiDetachData(node, pciFunction);              // another one is plugged in there now. Nobody looks but a sleep
+        ((IOPCIDevice *)known)->release();
+    }
+    device->retain();
+    if (ACPI_FAILURE(AcpiAttachData(node, pciFunction, device))) device->release();
+}
+
+// The power resources _PRW names have to be on for the signal to come through, or the device isn't armed. Switched on by
+// us they stay on: another device may have come to need them.
+static bool wakePower(WakeDevice *w) {
+    if (!w->needsPower) return true;
+    if (w->unknownPower) return false;
+    ACPI_BUFFER out = { ACPI_ALLOCATE_BUFFER, NULL };
+    if (ACPI_FAILURE(AcpiEvaluateObject(w->device, (char *)"_PRW", NULL, &out))) return false;
+    ACPI_OBJECT *p = (ACPI_OBJECT *)out.Pointer;
+    bool on = p && p->Type == ACPI_TYPE_PACKAGE && p->Package.Count > 2;
+    for (UINT32 i = 2; on && i < p->Package.Count; i++) {
+        ACPI_OBJECT *r = &p->Package.Elements[i];
+        if (r->Type != ACPI_TYPE_LOCAL_REFERENCE || !r->Reference.Handle) { on = false; break; }
+        ACPI_OBJECT sta = {};
+        ACPI_BUFFER got = { sizeof(sta), &sta };
+        if (ACPI_SUCCESS(AcpiEvaluateObjectTyped(r->Reference.Handle, (char *)"_STA", NULL, &got, ACPI_TYPE_INTEGER)) && sta.Integer.Value) continue;
+        on = ACPI_SUCCESS(AcpiEvaluateObject(r->Reference.Handle, (char *)"_ON", NULL, NULL));
+    }
+    if (out.Pointer) AcpiOsFree(out.Pointer);
+    return on;
+}
+
+static bool stillReported(WakeDevice *w) {
+    ACPI_EVENT_STATUS es = 0;
+    AcpiClearGpe(w->gpeBlock, w->gpe);
+    return ACPI_FAILURE(AcpiGetGpeStatus(w->gpeBlock, w->gpe, &es)) || (es & ACPI_EVENT_FLAG_STATUS_SET);
+}
+
+static bool sameEvent(const WakeDevice &a, const WakeDevice &b) { return a.gpe == b.gpe && a.gpeBlock == b.gpeBlock; }
+
+// Every driver is done by now
+static void armUSB(IOService *platform) {
+    char told[128] = "";
+    uint32_t wanted = 1;
+    PE_parse_boot_argn("anusbwake", &wanted, sizeof(wanted));
+    for (unsigned i = 0; wanted && i < gWakeCount; i++) {
+        WakeDevice *w = &gWake[i];
+        IOPCIDevice *device = functionOf(w);
+        if (w->enabled || w->early.given || !device || device->isInactive()) continue;
+        PCIConfig pci = configOf(device);
+        if (pci.read(8, 32) >> 16 != 0x0c03) continue;
+        bool twice = false;         // a second node for the same controller
+        for (unsigned k = 0; k < i; k++) twice |= gWake[k].armed && functionOf(&gWake[k]) == device;
+        if (twice) continue;
+        const char *why = "needs power nobody can switch on";
+        if (wakePower(w)) {
+            for (unsigned k = 0; k < gWakeCount; k++) {
+                WakeDevice *o = &gWake[k];
+                IOPCIDevice *sharer = functionOf(o);
+                if (!sharer || sharer == device || o->enabled || o->hushed.reg || !sameEvent(*o, *w)) continue;
+                PCIConfig other = configOf(sharer);
+                if (other.read(8, 32) >> 16 == 0x0c03) continue;        // has its own turn here
+                o->hushed.hush(other);
+                if (o->hushed.reg) kprintf("AnathemaACPI: USB wake: %s shares the event, its own signal is off for this sleep\n", o->name);
+            }
+            UsbWake got = w->pme.arm(pci);
+            why = usbWakeText(got);
+            if (got == kWakeArmed) {
+                bool on = false;
+                if (stillReported(w)) why = "shares its event with a device that reports one without an end";
+                else { setWake(w, true); on = w->enabled; if (!on) why = "has an event that can't be enabled"; }
+                if (on) w->armed = true; else w->pme.disarm(pci);
+            }
+        }
+        kprintf("AnathemaACPI: USB wake: %s %s\n", w->name, why);
+        size_t at = strlen(told);
+        snprintf(told + at, sizeof(told) - at, "%s%s %s", at ? "; " : "", w->name, why);
+    }
+    platform->setProperty("AnathemaUSBWake", told);     // for ioreg: kprintf shows on a serial line only
+}
+
+// Right after the wake, before the run-time events come on: a controller that goes on reporting would keep its event busy.
+// Returns the one that reported
+static WakeDevice *quietUSB(void) {
+    WakeDevice *by = NULL;
+    for (unsigned i = 0; i < gWakeCount; i++) {
+        if (!gWake[i].armed) continue;
+        PCIConfig pci = configOf(functionOf(&gWake[i]));
+        if (!by && gWake[i].pme.reported(pci)) by = &gWake[i];
+        gWake[i].pme.disarm(pci);
+    }
+    return by;
+}
+
+static void disarmUSB(void) {
+    for (unsigned i = 0; i < gWakeCount; i++) {
+        WakeDevice *w = &gWake[i];
+        if (w->armed) {
+            PCIConfig pci = configOf(functionOf(w));
+            w->pme.disarm(pci);
+            w->pme.reg = 0;
+            setWake(w, false);
+            w->armed = false;
+        }
+        if (w->hushed.reg) { PCIConfig pci = configOf(functionOf(w)); w->hushed.giveBack(pci); }
+    }
+}
+
+static void countEarlyWakes(WakeDevice *by, long seconds) {
+    for (unsigned i = 0; i < gWakeCount; i++)
+        if (gWake[i].armed && gWake[i].early.ended(&gWake[i] == by, seconds))
+            kprintf("AnathemaACPI: USB wake: %s ended %d sleeps in a row at once, left alone until the next start\n", gWake[i].name, (int)EarlyWakes::kMost);
 }
 
 // _DSW (or the older _PSW): tells the device's own AML that it is to wake the machine, or no longer
@@ -319,6 +464,7 @@ void AnathemaPlatform::sleepMachine(void) {
     root->setProperty("Wake Type", "");
     root->setProperty("Wake Reason", "");
 
+    armUSB(this);
     armDevices(true);
     saveLinks();
     uint64_t vector = gCanSleep ? anacpiWakeVector() : 0;
@@ -336,7 +482,7 @@ void AnathemaPlatform::sleepMachine(void) {
         if (ioapic) ioapic->restore();
         ml_set_interrupts_enabled(interrupts);
         if (vector) { AcpiLeaveSleepStatePrep(ACPI_STATE_S3); AcpiLeaveSleepState(ACPI_STATE_S3); }     // _WAK undoes half a _PTS
-        restoreLinks(); armDevices(false);
+        restoreLinks(); armDevices(false); disarmUSB();
         if (opened) {               // no failure. The user did it: the display comes on
             root->setProperty("Wake Type", "User");
             root->setProperty("Wake Reason", "LID");
@@ -346,6 +492,7 @@ void AnathemaPlatform::sleepMachine(void) {
     int alarm = armAlarm(this);
     gAlarmArmed = alarm >= 0;
     gStillAwake = false;
+    long since = getGMTTimeOfDay();
     kprintf("AnathemaACPI: sleep %u, entering S3\n", cycle);
 
     boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
@@ -358,7 +505,8 @@ void AnathemaPlatform::sleepMachine(void) {
     AcpiEnable();                   // SCI_EN is the firmware's to set on an S3 resume, and not all do
     UINT32 pm1 = 0;
     AcpiHwRegisterRead(ACPI_REGISTER_PM1_STATUS, &pm1);
-    const char *gpeName = NULL;
+    WakeDevice *usb = quietUSB();
+    const char *gpeName = usb ? usb->name : NULL;       // firmware clears the event on some boards, the controller still knows
     for (unsigned i = 0; i < gWakeCount && !gpeName; i++) {
         ACPI_EVENT_STATUS es = 0;
         if (gWake[i].enabled && ACPI_SUCCESS(AcpiGetGpeStatus(gWake[i].gpeBlock, gWake[i].gpe, &es)) && (es & ACPI_EVENT_FLAG_STATUS_SET))
@@ -374,6 +522,8 @@ void AnathemaPlatform::sleepMachine(void) {
     AcpiLeaveSleepState(ACPI_STATE_S3);     // _WAK, the run-time GPEs, the power button
     restoreLinks();
     armDevices(false);
+    countEarlyWakes(usb, getGMTTimeOfDay() - since);
+    disarmUSB();
     bool slept = !gStillAwake && !anacpiNeverSlept();
     if (!slept) kprintf("AnathemaACPI: sleep %u, this PC did not enter S3\n", cycle);
     tried(slept);
