@@ -22,6 +22,7 @@ echo "== desktop display register layouts"
   bash "$T/run_desktop_regs.sh"
   bash "$T/run_xtx_guard.sh"
   bash "$T/run_mes_gate.sh"
+  bash "$T/run_c8_lab.sh"
 )
 
 echo "== SDMA copies against the AMD writers"
