@@ -270,7 +270,7 @@ static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint6
 	IOLockLock(g->lock);
 	const bool usable = twinsUsable(g);
 	for (auto &q : g->shownSids) if (q.sid == t->surface_id) absolutetime_to_nanoseconds(now - q.at, &age);
-	const bool shown = age < 10000000000ull;
+	const bool room = twinRoom(g->twins, g->shownSids, t->surface_id, now), shown = age < 10000000000ull;
 	VGPU::VTwin *slot = nullptr, *empty = nullptr;
 	for (auto &q : g->twins) {
 		if (q.sid == t->surface_id) slot = &q;
@@ -281,7 +281,7 @@ static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint6
 		slot = nullptr;
 	} else if (t->op == ANVGPU_TWIN_SET && usable) {
 		if (!shown) rc = kIOReturnNotReady;
-		else if (!slot && !(slot = empty)) rc = kIOReturnNoResources;    // another surface's pages may be stale
+		else if (!room || (!slot && !(slot = empty))) rc = kIOReturnNoResources;    // another surface's pages may be stale
 		else {
 			// the blob may have gone since the lookup
 			bool there = false;
@@ -290,7 +290,7 @@ static IOReturn vgTwin(VGPU *g, task_t task, const anvgpu_surface_twin *t, uint6
 			else rc = kIOReturnNotFound;
 		}
 	}
-	if (!rc && usable) *state = (shown ? ANVGPU_TWIN_SHOWN : 0) | (slot && !slot->stale ? ANVGPU_TWIN_IS_SET : 0);
+	if (!rc && usable) *state = (shown && room ? ANVGPU_TWIN_SHOWN : 0) | (slot && !slot->stale ? ANVGPU_TWIN_IS_SET : 0);
 	IOLockUnlock(g->lock);
 	if (t->op == ANVGPU_TWIN_SET)
 		FB_LOG("virtgpu: surface %u: twin in resource %u at 0x%llx, %u bytes a row -> 0x%x", t->surface_id, s.res, (unsigned long long)s.offset, t->pitch, rc);

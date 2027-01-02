@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """check_table.py [PDL]: compares btv_table.h with the packet definitions of rootcanal (Apache-2.0; only read, nothing taken from them).
+PDL is its packets/hci_packets.pdl, as the argument or in the environment variable HCI_PDL (test.sh and mutants.py pass that on).
 Without that file there is nothing to compare: says so and is content."""
 import os, re, sys
 here = os.path.dirname(os.path.abspath(__file__))
-pdl = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/anthem-work/bt-bench/src/rootcanal/packets/hci_packets.pdl")
+pdl = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("HCI_PDL", "")
 if not os.path.exists(pdl): print("no packet definitions here, table not compared"); sys.exit()
 s = re.sub(r"/\*.*?\*/", "", re.sub(r"//.*", "", open(pdl).read()), flags=re.S)
 def enum(n): i = s.index("enum %s " % n); return {a: int(b, 0) for a, b in re.findall(r"(\w+) = (0x[0-9A-Fa-f]+|\d+)", s[i:s.index("\n}", i)])}
