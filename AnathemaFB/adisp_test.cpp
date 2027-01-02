@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // Host test of adisp.cpp on a made-up DCN 2.1: the numbers are spelled out here, so a wrong constant can't agree with itself.
 #include "adisp.h"
 #include "apanel.h"
@@ -191,8 +192,66 @@ static void panel()
 	}
 }
 
+// Model the C8 firmware handoff without relying on the driver's constants.
+// BLANK_EN can be clear on idle DCN 3.2 pipes. The live plane and its OTG
+// must agree, and all of the other planes must be accounted for.
+static void lit32(int p)
+{
+	lit(p);
+	d.dcn32 = true;
+	for (int i = 0; i < 4; i++)
+		c.r[0x34c0 + 0x5f3 + i * 0xdc] = (i == p ? 0u : 0xf000au) | (i << 4);
+	c.hubp(0x624) = 0x00100000;
+	c.hubp(0x625) = 0xf4;
+	c.hubp(0x626) = 0x7777; // make the DCN 2.1 pair give a different answer
+}
+
+static void desktop32()
+{
+	for (int p = 0; p < 4; p++) {
+		lit32(p);
+		CHECK(adTakeOver(&d) == kADOk && d.taken && d.pipe == p && c.writes == 0);
+		ADState state = {};
+		CHECK(adState(&d, &state) == kADOk && state.inUse == 0xf400100000ULL);
+		CHECK(adFlipDone(&d));
+		c.hubp(0x624) += 0x1000;
+		CHECK(!adFlipDone(&d));
+		uint32_t rg = 0, b = 0;
+		CHECK(adCrc(&d, &rg, &b) == kADBadArg && c.writes == 0);
+		CHECK(d.fwLamp == 0xffffffff && adLamp(&d, false) && c.writes == 0);
+		// The older pipe must still account for these unblanked planes.
+		lit32(p); d.dcn32 = false;
+		CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+		lit32(p); c.hubp(0x5e5) = 0x808;
+		CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+		lit32(p); c.hubp(0x5f3) ^= 0x10;
+		CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+		for (int i = 0; i < 4; i++) {
+			const int hub = 0x34c0 + 0x5f3 + i * 0xdc;
+			const int otg = 0x34c0 + 0x1b41 + i * 0x80;
+			lit32(p); c.r[hub] = 0xffffffff;
+			CHECK(adTakeOver(&d) == kADGone && !d.taken && !c.writes);
+			lit32(p); c.r[otg] = 0xffffffff;
+			CHECK(adTakeOver(&d) == kADGone && !d.taken && !c.writes);
+			if (i == p) continue;
+			for (unsigned bit = 1; bit <= 0x80000; bit <<= 1) {
+				if (!(bit & 0xf000a)) continue;
+				lit32(p); c.r[hub] &= ~bit;
+				CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+			}
+			lit32(p); c.r[hub] ^= 0x10;
+			CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+			lit32(p); c.r[otg] = 0x10000;
+			CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+			lit32(p); c.r[otg] = 1;
+			CHECK(adTakeOver(&d) == kADNotPlain && !d.taken && !c.writes);
+		}
+	}
+}
+
 int main()
 {
+	desktop32();
 	panel();
 	ADState s;
 	uint32_t rg, b, rg2;

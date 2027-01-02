@@ -3,8 +3,9 @@
 // host test (adisp_test.cpp) and a Linux vfio program give it register access and a delay through ADIO.
 // So far: takes over the one output the firmware lit (reads only), flips its plane to another picture and back, and tells
 // from the display block itself what is on the screen: the address in use, the frame counter, underflow, the CRC.
-// It sets no timing, no clock and no link. DCN 2.1 only (Renoir, Lucienne, Cezanne, Barcelo).
+// It sets no timing, no clock and no link. DCN 2.1 or a single firmware-lit output on Navi 31 (DCN 3.2).
 // Register numbers: AMD's dcn_2_1_0_offset.h and dcn_2_1_0_sh_mask.h (MIT, Copyright (C) 2019 Advanced Micro Devices, Inc.).
+// Navi 31: AMD dcn_3_2_0_offset.h and dcn_3_2_0_sh_mask.h (MIT, Copyright (C) 2022 Advanced Micro Devices, Inc.).
 #pragma once
 #include "fbmode.h"
 
@@ -28,6 +29,7 @@ struct ADisp {
 	uint64_t shown;           // asked for last
 	bool taken;               // adTakeOver went well
 	bool dead;                // gone, or doesn't do what it is told: no more writes
+	bool dcn32;               // external display, no laptop power sequencer
 };
 
 enum ADResult { kADOk = 0, kADGone, kADNoPicture, kADNotPlain, kADStuck, kADBusy, kADBadArg };

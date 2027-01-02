@@ -26,6 +26,13 @@
 
 /* ---- registers ---- */
 
+/* Observe the pre-scheduler GMC callback without changing any access or return value. */
+#ifdef ANATHEMA_SDMA6
+void xkpi_c8_tlb_event(struct amdgpu_device *, uint32_t, uint32_t, bool);
+#else
+#define xkpi_c8_tlb_event(...) ((void)0)
+#endif
+
 uint32_t xkpi_real_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags);
 void xkpi_real_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t acc_flags);
 
@@ -100,8 +107,11 @@ amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags)
 
 	if (gc_refused("R", reg))
 		return (0);
-	if (!trace)
-		return (xkpi_real_rreg(adev, reg, acc_flags));
+	if (!trace) {
+		v = xkpi_real_rreg(adev, reg, acc_flags);
+		xkpi_c8_tlb_event(adev, reg, v, false);
+		return (v);
+	}
 	again = reg == last_reg;	/* a poll: only its changes are worth a line */
 	if (!again) {
 		flush_repeats();
@@ -115,6 +125,7 @@ amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags)
 		printf("AnathemaRadeon: reg R %#x = %#x\n", reg, v);
 	last_reg = reg;
 	last_val = v;
+	xkpi_c8_tlb_event(adev, reg, v, false);
 	return (v);
 }
 
@@ -137,6 +148,7 @@ amdgpu_device_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_
 			printf("AnathemaRadeon: reg W %#x = %#x\n", reg, v);
 	}
 	xkpi_real_wreg(adev, reg, v, acc_flags);
+	xkpi_c8_tlb_event(adev, reg, v, true);
 }
 
 /* ---- single calls inside amdgpu (build.py RENAMES) ---- */

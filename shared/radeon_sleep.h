@@ -11,7 +11,7 @@
 #include "radeon_desk.h"
 static inline bool radeonSleeps(uint16_t vendor, uint16_t device, uint32_t arg, bool idleSleep)
 {
-	return radeonPanelChip(vendor, device) && ((arg == 1 && idleSleep) || arg == 2 || (arg == 3 && !idleSleep));
+	return radeonLaptopPanel(vendor, device) && ((arg == 1 && idleSleep) || arg == 2 || (arg == 3 && !idleSleep));
 }
 #ifdef KERNEL
 #include <IOKit/IOPlatformExpert.h>

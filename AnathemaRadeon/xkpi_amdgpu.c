@@ -33,6 +33,9 @@ struct pci_dev *xkpi_pci_attached(void);
  * discovery table, amdgpu knows their blocks by heart; Renoir to Barcelo (PSP and SMU 12, DCN 2.1) have one.
  * Of the Vega ones only Cezanne has run on the hardware. Barcelo differs from it in nothing but the PCI id, as far as amdgpu knows. */
 static const struct xkpi_chip chips[] = {
+#ifdef ANATHEMA_C8_DESKTOP
+	{ 0x744C, XKPI_GC110, "Navi 31 (Radeon RX 7900 XTX)", &xkpi_regs_dcn32, xkpi_navi31_rules },
+#endif
 	{ 0x1114, XKPI_GC115, "Krackan (Radeon 860M)", &xkpi_regs_dcn35, NULL },
 	{ 0x150E, XKPI_GC115, "Strix Point (Radeon 880M/890M)", &xkpi_regs_dcn35, NULL },	/* Zenbook S16: 1043:1df3 */
 	{ 0x15DD, XKPI_GC9, "Raven (Vega 8/11)", &xkpi_regs_dcn10, xkpi_smu10_rules },	/* and Raven2, by revision */
@@ -84,6 +87,9 @@ extern int (*xkpi_testenv_hook)(const char *name);
 int xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev);
 int xkpi_guard_check(const char *when);
 int xkpi_guard_verify(struct amdgpu_device *adev);
+#ifdef ANATHEMA_C8_DESKTOP
+void xkpi_c8_display_online(struct amdgpu_device *adev);
+#endif
 int xkpi_guard_screens(uint64_t *off, uint64_t *room);
 
 /* For the desktop, once the stage is over (AnathemaRadeon.cpp): bit 0, the panel's hidden screens are set aside and the
@@ -137,7 +143,7 @@ forbid_chip_reset(struct amdgpu_device *adev)
 {
 	static struct amdgpu_asic_funcs f;
 
-	if (xkpi_chip->gc != XKPI_GC9 || adev->asic_funcs == NULL || adev->asic_funcs == &f)
+	if ((xkpi_chip->gc != XKPI_GC9 && xkpi_chip->gc != XKPI_GC110) || adev->asic_funcs == NULL || adev->asic_funcs == &f)
 		return;
 	f = *adev->asic_funcs;
 	f.reset = no_chip_reset;
@@ -186,7 +192,7 @@ xkpi_testenv_gate(const char *name)
 		    active->name);
 		return (1);
 	}
-	if (xkpi_chip->gc == XKPI_GC115 && (active->ip_block_mask & B_MES)) {
+	if (xkpi_chip->gc >= XKPI_GC110 && (active->ip_block_mask & B_MES)) {
 		/* The mask selects by position. If discovery left out VCN or JPEG, MES can move up. */
 		struct amdgpu_device *adev = drm_to_adev(ddev);
 		const struct amdgpu_ip_block *mes = adev->num_ip_blocks > MES_SLOT ? &adev->ip_blocks[MES_SLOT] : NULL;
@@ -321,6 +327,10 @@ xkpi_main(void *dev, const char *mode)
 	if ((s->ip_block_mask & B_VCN) && (i.vendor != 0x1002 || i.device != 0x150e))
 		return (-ENODEV);
 	/* as amdgpu.dc=0 amdgpu.runpm=0 amdgpu.aspm=0 amdgpu.gpu_recovery=0 amdgpu.ppfeaturemask=<no GFXOFF> */
+	/* Keep the physical BAR and total VRAM intact. XNU cannot reserve
+	 * a kernel virtual mapping for the entire 24 GiB at once. */
+	if (xkpi_chip->gc == XKPI_GC110)
+		amdgpu_vis_vram_limit = 512;
 	amdgpu_dc = 0;
 	amdgpu_runtime_pm = 0;
 	amdgpu_aspm = 0;
@@ -351,6 +361,17 @@ xkpi_main(void *dev, const char *mode)
 		xkpi_steps_end();
 		return (r);
 	}
+#ifdef ANATHEMA_C8_DESKTOP
+	/* Keep the firmware's AC/DC notification, default OD setup and other
+	 * late SMU work ahead of the display client's clock votes. Only a
+	 * successful, resident SDMA stage can inherit a real display. */
+	if (!unload && xkpi_chip->gc == XKPI_GC110 && !strcmp(name, "sdma")) {
+		struct pci_dev *pdev = xkpi_pci_attached();
+		struct drm_device *ddev = pdev != NULL ? pci_get_drvdata(pdev) : NULL;
+		if (ddev != NULL)
+			xkpi_c8_display_online(drm_to_adev(ddev));
+	}
+#endif
 	pause("radeon", 3 * hz);	/* amdgpu's delayed init work runs the IB tests after 2 s */
 	xkpi_trace_end();
 	screens_kept = picture_whole = gate_open = 0;
