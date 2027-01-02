@@ -197,7 +197,10 @@ Both drivers can also carry a second chip backend, `../AnathemaWiFi/src/mt76`, f
 | MT7921 (also sold as AMD RZ608) | 7961 0608 | `WIFI_MT7961_patch_mcu_1_2_hdr.bin`, `WIFI_RAM_CODE_MT7961_1.bin` |
 | MT7922 (also sold as AMD RZ616) | 7922 0616 | `WIFI_MT7922_patch_mcu_1_1_hdr.bin`, `WIFI_RAM_CODE_MT7922_1.bin` |
 
-The MT7920 and the MT7925 are not supported. Add `M27_WIFI_MT76=1` to the stick
+The MT7920 is unsupported. The [experimental MT7925 build](../AnathemaWiFi/src/mt76/MT7925.md)
+uses a separate firmware pair and adds PCI IDs 7925 and 0717 only with `MT7925=1`.
+
+For the MT7921 and MT7922, add `M27_WIFI_MT76=1` to the stick
 build. It downloads MediaTek's files from linux-firmware (pinned, hashes checked, `fetch_firmware_mt76.py`), embeds them, and puts
 MediaTek's licence and the notice of two BSD-3-Clause-Clear functions next to the stick. `build.sh` alone takes
 `MT76_FW_DIR=dir` with those files. Without either, the kext has no MediaTek code.
@@ -212,7 +215,7 @@ named in `mt76_air.c`: 2.4 GHz channels 1-11 at 20 dBm; 12, 13 and all of 5 GHz 
 **Tested only in QEMU, on our own model of the two chips, with MediaTek's real firmware files downloaded to it. No real
 card has run this yet.** See the pull request that added it for the list.
 
-An MT7925, the next generation, has run on a real laptop (#397). What that showed about code the MT7921 shares: the
+An MT7925 has run on a real laptop in [an earlier port](https://github.com/summythq/anathema/pull/397). What that showed about code the MT7921 shares: the
 firmware may report lost beacons while they arrive (now ignored unless we hear none either), 24 or 48 networks are not enough in a
 block of flats (now 128, the one longest unseen goes first), and the first question for the transmit power can stay unanswered (now asked
 three times). The model does all three on request.

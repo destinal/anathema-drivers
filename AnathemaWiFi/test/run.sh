@@ -157,7 +157,7 @@ ASAN_OPTIONS=detect_leaks=0 tst "$t/test_sae_drv"
 later iwl env OBJS="$O" INC=$t/rekey JOBS=2 bash test/mutants_sae.sh
 # the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/crypto/ccmp.c src/mt76/{mt76_fw,mt76_air}.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/crypto/ccmp.c src/mt76/{mt76_fw,mt76_air,mt7925_cmd}.c; do
 	clang $CF -O1 -Isrc/crypto -Isrc/mt76 -c $f -o "$t/rekey/mt-$(basename $f).o"; O="$O $t/rekey/mt-$(basename $f).o"; done
 tst clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 tst "$t/test_lost"

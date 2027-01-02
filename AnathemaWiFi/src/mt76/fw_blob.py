@@ -1,15 +1,40 @@
 #!/usr/bin/env python3
-"""Write the MediaTek firmware files of DIR (name.bin or name.bin.zst) as a C table, for embedding in the kext.
+"""Write the MediaTek firmware files of DIR (name.bin, name.bin.zst or name.bin.xz) as a C table, for embedding in the kext.
 
 usage: fw_blob.py DIR OUT.c      prints the names found; exits 3 when DIR has none of them (nothing written)
 The files are MediaTek's (redistributable under LICENCE.mediatek); the output is a build product, never committed.
 """
+import hashlib
+import lzma
 import os
+from pathlib import Path
+import plistlib
 import subprocess
 import sys
 
 NAMES = ["WIFI_MT7961_patch_mcu_1_2_hdr.bin", "WIFI_RAM_CODE_MT7961_1.bin",
          "WIFI_MT7922_patch_mcu_1_1_hdr.bin", "WIFI_RAM_CODE_MT7922_1.bin"]
+
+# The pair used by summythq/anathema#344 and #397, from linux-firmware.
+MT7925 = {
+    "WIFI_MT7925_PATCH_MCU_1_1_hdr.bin": "67ff85f1a39d1a100a51abd8e2a26edd2f198d7052514b6b8981948b231e5016",
+    "WIFI_RAM_CODE_MT7925_1_1.bin": "329c0e27f780550789e4eba47452731b1723f69f9e67f525d0e50bf3cd2978ac",
+}
+
+
+def add_mt7925(folder, output, images):
+    for name, digest in MT7925.items():
+        blob = load(folder, name)
+        if not blob or hashlib.sha256(blob).hexdigest() != digest:
+            sys.exit(f"MT7925: missing or unexpected firmware {name} (expected sha256 {digest})")
+        images.append((name, blob))
+    info = plistlib.loads(Path("Info.plist").read_bytes())
+    matches = [p for p in info["IOKitPersonalities"].values()
+               if "0x061614c3" in p.get("IOPCIMatch", "").split()]
+    if len(matches) != 1:
+        sys.exit("MT7925: expected one MediaTek PCI personality")
+    matches[0]["IOPCIMatch"] += " 0x792514c3 0x071714c3"
+    Path(output).with_name("mt7925.plist").write_bytes(plistlib.dumps(info, sort_keys=False))
 
 
 def load(d, name):
@@ -19,6 +44,9 @@ def load(d, name):
             return f.read()
     if os.path.isfile(path + ".zst"):
         return subprocess.run(["zstd", "-dqc", path + ".zst"], check=True, stdout=subprocess.PIPE).stdout
+    if os.path.isfile(path + ".xz"):
+        with lzma.open(path + ".xz", "rb") as f:
+            return f.read()
     return None
 
 
@@ -26,6 +54,8 @@ def main():
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     found = [(n, b) for n, b in ((n, load(sys.argv[1], n)) for n in NAMES) if b]
+    if os.environ.get("MT7925") == "1":
+        add_mt7925(sys.argv[1], sys.argv[2], found)
     if not found:
         print("no MediaTek firmware in", sys.argv[1], file=sys.stderr)
         sys.exit(3)

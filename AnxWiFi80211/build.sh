@@ -80,4 +80,10 @@ if command -v llvm-nm >/dev/null && command -v llvm-objdump >/dev/null; then
 else echo "llvm-nm/llvm-objdump not found: vtable check skipped" >&2; fi
 clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic $O -o "$B/AnxWiFi80211"
 rm -rf AnxWiFi80211.kext && mkdir -p AnxWiFi80211.kext/Contents/MacOS
-cp Info.plist AnxWiFi80211.kext/Contents/ && cp "$B/AnxWiFi80211" AnxWiFi80211.kext/Contents/MacOS/
+# The additional MediaTek PCI IDs belong only to the bundle with both pinned images.
+plist=Info.plist
+if [ "${MT7925:-0}" = 1 ]; then
+    [ -f "$B/mt7925.plist" ] || { echo "MT7925=1 needs MT76_FW_DIR with the patch and RAM image" >&2; exit 1; }
+    plist="$B/mt7925.plist"
+fi
+cp "$plist" AnxWiFi80211.kext/Contents/Info.plist && cp "$B/AnxWiFi80211" AnxWiFi80211.kext/Contents/MacOS/

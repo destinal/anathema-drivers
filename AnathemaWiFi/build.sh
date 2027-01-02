@@ -62,4 +62,10 @@ cc1 info.c info
 cc1 kmod_glue.c glue
 clang++ -arch x86_64 -mmacosx-version-min=12.0 -nostdlib -Xlinker -kext -Xlinker -export_dynamic $O -o "$B/AnathemaWiFi"
 rm -rf AnathemaWiFi.kext && mkdir -p AnathemaWiFi.kext/Contents/MacOS
-cp Info.plist AnathemaWiFi.kext/Contents/ && cp "$B/AnathemaWiFi" AnathemaWiFi.kext/Contents/MacOS/
+# The additional MediaTek PCI IDs belong only to the bundle with both pinned images.
+plist=Info.plist
+if [ "${MT7925:-0}" = 1 ]; then
+    [ -f "$B/mt7925.plist" ] || { echo "MT7925=1 needs MT76_FW_DIR with the patch and RAM image" >&2; exit 1; }
+    plist="$B/mt7925.plist"
+fi
+cp "$plist" AnathemaWiFi.kext/Contents/Info.plist && cp "$B/AnathemaWiFi" AnathemaWiFi.kext/Contents/MacOS/

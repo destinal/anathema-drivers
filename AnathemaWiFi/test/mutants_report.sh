@@ -22,10 +22,10 @@ PY
 if [ $def = MEDIATEK ]; then
 	try same 'sec == MT_CIPHER_AES_CCMP' 'sec == MT_CIPHER_AES_CCMP'
 	try 'any cipher' 'sec == MT_CIPHER_AES_CCMP' 'sec != 0'
-	try 'no key for it' ' && !(d1 & (MT_RXD1_NORMAL_CLM | MT_RXD1_NORMAL_CM));' ';'
+	try 'no key for it' ' && !(d1 & (MT_RXD1_NORMAL_CLM | MT_RXD1_NORMAL_CM)),' ','
 	for e in FCS_ERR TKIP_MIC_ERR ICV_ERR; do try "$e" "MT_RXD1_NORMAL_$e |" '0 |'; done
-	try 'an Ethernet frame that was not opened' '(fc4 & 0x4000) || ' ''
-	try 'an Ethernet frame, key mismatch' ' || (d1 & MT_RXD1_NORMAL_CM)' ''
+	try 'an Ethernet frame that was not opened' '(fc4 & 0x4000)' 'false'
+	try 'an Ethernet frame, key mismatch' '(d1 & MT_RXD1_NORMAL_CM)' 'false'
 fi
 if [ $def = INTEL ]; then
 	N='cipher != IWL_RX_MPDU_STATUS_SEC_CCM >> 8)'; G='cipher == IWL_RX_MPDU_STATUS_SEC_GCM >> 8 && groupAsGcm() && data && group && keysSet;'

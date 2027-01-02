@@ -12,7 +12,7 @@ WPA2. The log says so (`broadcasts under WPA2: ...`), and `anxwifi_swgroup=1` ma
 
 Built with `QWX_FW_DIR`, it also drives the Qualcomm WCN6855 and QCA6390 (chip backend `src/qwx`).
 With `M27_WIFI_MT76=1` on the stick build (or `MT76_FW_DIR=dir` for `build.sh`) it also drives MediaTek's MT7921 and
-MT7922 (AMD RZ608 and RZ616), with the backend in `src/mt76`; see [MediaTek](../AnxWiFi80211/README.md#mediatek-mt7921-and-mt7922).
+MT7922 (AMD RZ608 and RZ616), with the backend in `src/mt76`. See [MediaTek](../AnxWiFi80211/README.md#mediatek-mt7921-and-mt7922) and the separate opt-in [MT7925 build](src/mt76/MT7925.md).
 With `M27_WIFI_RTW89=1` (or `RTW89_FW_DIR=dir`) it also drives Realtek's RTL8852CE and RTL8852AE, with the backend in `src/rtw89`; see
 [Realtek](../AnxWiFi80211/README.md#realtek-rtl8852ce-and-rtl8852ae). `RTW88_FW_DIR=dir` adds Realtek's Wi-Fi 5 cards (`src/rtw88`), run on simulated cards only;
 see [there](../AnxWiFi80211/README.md#realtek-rtl8821ce-8822be-8822ce-8723de-and-8723be).
