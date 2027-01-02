@@ -23,6 +23,9 @@ struct pm_buffer {
 static struct {
 	struct amdgpu_device device;
 	struct pm_buffer driver, combo, incoming, sentinels;
+	/* Last staging contents expected from the CPU mock, independent
+	 * of both the next input and the destination under test. */
+	u8 staged[PM_BYTES];
 	struct {
 		u8 before[64];
 		PPTable_t table;
@@ -245,12 +248,22 @@ static int pm_suppressed(void)
 	return 0;
 }
 
+static bool pm_staging_matches(void)
+{
+	return !memcmp(pm.driver.data, pm.staged, sizeof(pm.staged)) &&
+	    !memcmp(pm.driver.before, pm.sentinels.before, sizeof(pm.driver.before)) &&
+	    !memcmp(pm.driver.after, pm.sentinels.after, sizeof(pm.driver.after));
+}
+
 static int pm_transfer(u32 previous, u32 reply_code, int expected)
 {
 	struct smu_context *smu = &combo_smu;
 	struct smu_table_context *t = &smu->smu_table;
 	pm.before = pm.after = pm.writes = pm.invalidations = pm.diagnostics = pm.fresh = 0;
 	CHECK(pm_placed());
+	/* Only a successful mock transfer should replace the last payload.
+	 * Take the expected bytes from the input before calling setup. */
+	if (!expected) memcpy(pm.staged, pm.incoming.data, sizeof(pm.staged));
 	pm.reply = reply_code;
 	pm.previous = previous;
 	pm_seed_metadata();
@@ -266,8 +279,7 @@ static int pm_transfer(u32 previous, u32 reply_code, int expected)
 	CHECK(pm.after == (!previous ? 0 : reply_code ? 2 : 20));
 	CHECK(pm.diagnostics == ((!previous || !reply_code) ? 3u : 0u));
 	CHECK(pm.invalidations == !expected && pm.fresh == !expected);
-	CHECK(!memcmp(pm.driver.before, pm.sentinels.before, sizeof(pm.driver.before)));
-	CHECK(!memcmp(pm.driver.after, pm.sentinels.after, sizeof(pm.driver.after)));
+	CHECK(pm_staging_matches());
 	if (expected) {
 		CHECK(!t->power_play_table && !t->power_play_table_size);
 		CHECK(!memcmp(&pm.combo, &pm.sentinels, sizeof(pm.combo)));
@@ -314,6 +326,7 @@ int main(int argc, char **argv)
 	smu->smc_fw_state = SMU_FW_RUNTIME;
 	memset(&pm.sentinels, 0x69, sizeof(pm.sentinels));
 	pm.incoming = pm.driver = pm.combo = pm.sentinels;
+	memcpy(pm.staged, pm.sentinels.data, sizeof(pm.staged));
 	CHECK(!pm_placement_tests());
 	memset(&reply.smc_pptable.SkuTable, 0x37, sizeof(reply.smc_pptable.SkuTable));
 	memset(&reply.smc_pptable.BoardTable, 0x51, sizeof(reply.smc_pptable.BoardTable));
@@ -321,6 +334,8 @@ int main(int argc, char **argv)
 	for (size_t i = sizeof(reply); i < PM_BYTES; ++i) pm.incoming.data[i] = (u8)(i ^ 0x73);
 	CHECK(!pm_transfer(1, 1, 0));
 	CHECK(!pm_suppressed());
+	/* The same bytes are valid again only after a fresh transaction. */
+	CHECK(!pm_transfer(1, 1, 0));
 	pm_make_reply(1);
 	CHECK(memcmp(pm.driver.data, pm.incoming.data, sizeof(reply)));
 	/* Reuse the successful staging buffer. A stale ready word and a
@@ -354,11 +369,13 @@ int main(int argc, char **argv)
 		CHECK(smu->ppt_funcs->setup_pptable(smu) == -EREMOTEIO);
 		CHECK(!pm.before && !pm.after && !pm.writes && !pm.invalidations && !pm.fresh);
 		CHECK(pm_metadata(false) && pm_parsed(false));
+		CHECK(pm_staging_matches());
 		CHECK(!memcmp(&pm.combo, &pm.sentinels, sizeof(pm.combo)));
 	}
 	if (smu->smc_fw_state == SMU_FW_HANG) {
 		CHECK(!pm_place(table_token, false, 2, 1, 1, -EREMOTEIO));
 		CHECK(!location.accepted);
+		CHECK(pm_staging_matches());
 	}
 	mutex_destroy(&smu->message_lock);
 	t->driver_table.mc_address = 0;
