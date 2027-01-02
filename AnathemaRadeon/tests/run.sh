@@ -217,6 +217,8 @@ for t in fuzz work; do start $t CEZ_SEED=1 CEZ_CALLS=2000 "$P" sdma $t; done
 settle
 start waits CEZ_SECS=10 "$P" sdma wait	# measures waiting times: alone
 settle
+start turn "$P" sdma turn; start turnnopause CEZ_NOPAUSE=1 "$P" sdma turn	# a program's next job after its long one; without the pause it must fail: below
+settle
 # a fourth hang without a pause costs the desktop too much: must fail, below. Red in 64 runs of 66 (cez_progs.c, t_wait): one bad run of three is enough
 start fourfree CEZ_NEW=3 CEZ_CASE=1 CEZ_SECS=10 bash -c 'for i in 1 2 3; do "$0" sdma wait || exit 1; done' "$P"
 settle
@@ -254,7 +256,7 @@ for n in nowipeleftover nowipeapart nowipeaparthung1 nowipeaparthung2 nowipeapar
   else echo "$n.log: this run must find the other program's marks" >>"$out/$n.log"; touch "$out/$n.failed"; fi
 done
 for n in "nothird ^newcomers: second pause: the new program waits for a place" "asknoshown ^newcomers: second pause: the new program waits for the pause" \
-    "asknoline FAILED.*== FOR_LINE" "asknotback FAILED.*FRESH, 0) == FOR_PAUSE" "nofirst FAILED.*after_hang.0. <= 1000" "nosecond FAILED.*after_hang.1. <= 1000" "fourfree FAILED.*d.still <=" "nottold FAILED.*fine ? ran" "ownwork FAILED.*r == 0" "wrongname FAILED.*xkpi_cut_for == pb" "heldlate FAILED.*after_hang.HANGS - 1. >= 1500" "neverheld FAILED.*after_hang.HANGS - 1. >= 1500" "notknown FAILED.*hung_for.1. >= 3000" \
+    "asknoline FAILED.*== FOR_LINE" "asknotback FAILED.*FRESH, 0) == FOR_PAUSE" "nofirst FAILED.*after_hang.0. <= 1000" "nosecond FAILED.*after_hang.1. <= 1000" "fourfree FAILED.*d.still <=" "turnnopause FAILED.*after + ran >= 5" "nottold FAILED.*fine ? ran" "ownwork FAILED.*r == 0" "wrongname FAILED.*xkpi_cut_for == pb" "heldlate FAILED.*after_hang.HANGS - 1. >= 1500" "neverheld FAILED.*after_hang.HANGS - 1. >= 1500" "notknown FAILED.*hung_for.1. >= 3000" \
     "nowalkreach FAILED.*vm_faults" "reusealias FAILED.*hit == 0" "deskalways FAILED.*rest == UNITWORDS" "brimkept FAILED.*i < 100" "brimswap FAILED.*round for ever" "biosother Unable to locate a BIOS ROM" \
     "anyprogram FAILED.*FIND(2, VA(2)" "anyconnection FAILED.*FIND(0, VA(8)" "anybody FAILED.*== EPERM" "pastend FAILED.*VA(10), ROOM" "noreference fault at" "nofence FAILED.*n == 0" \
     "remembered FAILED.*tw_wrong(2" "remembereddead FAILED.*again) == ENOENT"; do

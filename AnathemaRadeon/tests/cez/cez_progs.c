@@ -3413,6 +3413,99 @@ t_behind(void)
 }
 #endif
 
+#ifndef __APPLE__
+/* How long a program's small job waits behind its own long one (about 400 ms). Alone, with the pauses off, or handed in before anybody else
+ * waited: no time at all. Handed in after 105 ms, with another program drawing: the pause of xkpi_wipe.c, four times as long as the long job
+ * ran. Who watches his own work with a shorter limit than that, as the Metal layer's test RT-1-41 did with 100 ms, believes that the chip
+ * doesn't answer. CEZ_NOPAUSE=1: the last case without the pause, must fail */
+static volatile int turn_stop;
+static volatile unsigned int turn_pictures;
+static void *
+turn_draws(void *v)
+{
+	struct sh *s = v;
+	uint64_t t;
+
+	while (!turn_stop) {
+		t = ms();
+		CHECK(sh_send(s, GFX, 0) == 0 && wait_for(&s->p, GFX, 0, s->seq[0], 60000) == 0);
+		turn_pictures++, t = ms() - t;
+		if (t < 16)
+			usleep((16 - (unsigned int)t) * 1000);
+	}
+	return (NULL);
+}
+
+static void
+t_turn(void)
+{
+	static struct hog h;
+	static const char *const how[4] = { "alone", "beside drawing, no pauses", "beside drawing, handed in at once", "beside drawing" };
+	pthread_attr_t at;
+	pthread_t th;
+	struct sh desk;
+	uint64_t t0, ran, after;
+	int k, i, r;
+
+	next_system = 1;
+	r = sh_open(&desk);
+	next_system = 0;
+	if (!r)
+		return;
+	cez_prog_memory(flood_stack, sizeof(flood_stack));
+	for (k = 0; k < 4 && !bad; k++) {
+		const struct buf *use[2][2] = { { &h.code, &h.s[0].data }, { &h.code, &h.s[1].data } };
+		volatile uint32_t *d, *e;
+
+		if (k == 3)
+			usleep(11000000);	/* as in hang() */
+		xkpi_wipe_pauses = k != 1 && (k != 3 || getenv("CEZ_NOPAUSE") == NULL);
+		memset(&h, 0, sizeof(h));
+		CHECK(hog_open(&h));
+		turn_stop = 0, turn_pictures = 0;
+		if (k != 0) {
+			CHECK(pthread_attr_init(&at) == 0 && pthread_attr_setstack(&at, flood_stack[0], sizeof(flood_stack[0])) == 0 &&
+			    pthread_create(&th, &at, turn_draws, &desk) == 0);
+			usleep(200000);
+		}
+		d = h.s[0].data.p, e = h.s[1].data.p;
+		CHECK(submit(&h.p, &h.s[0].ib, hog_ib(&h, &h.s[0], GFX), GFX, 0, use[0], 2, &h.s[0].seq) == 0);
+		for (t0 = ms(); d[2046] != 1 && ms() - t0 < 5000;)
+			usleep(500);
+		CHECK(d[2046] == 1);
+		t0 = ms();
+		if (k != 2)
+			usleep(105000);
+		i = (int)hog_ib(&h, &h.s[1], GFX);
+		e[2047] = 1;	/* it ends by itself */
+		CHECK(submit(&h.p, &h.s[1].ib, (uint32_t)i, GFX, 0, use[1], 2, &h.s[1].seq) == 0);
+		usleep(k != 2 ? 280000 : 385000);
+		CHECK(e[2046] == 0);
+		d[2047] = 1;
+		r = wait_for(&h.p, GFX, 0, h.s[0].seq, 5000);
+		ran = ms() - t0;
+		CHECK(r == 0);
+		t0 = ms();
+		r = wait_for(&h.p, GFX, 0, h.s[1].seq, 20000);
+		after = ms() - t0;
+		turn_stop = 1;
+		if (k != 0)
+			pthread_join(th, NULL);
+		printf("turn: %s: the long job ran %llu ms, its program's small one was through %llu ms later with %d; the other drew %u pictures\n",
+		    how[k], (unsigned long long)ran, (unsigned long long)after, r, turn_pictures);
+		CHECK(r == 0 && e[2046] == 1);
+		if (k == 3)	/* the driver looks every 50 ms: it sees the job up to 50 ms late and last up to 50 ms before its end, so 5 x (ran - 100) - ran at least */
+			CHECK(after + ran >= 5 * (ran - 100) && after <= 4 * ran + 100);
+		else
+			CHECK(after <= (k == 0 ? 50 : 100));
+		xkpi_gate_close(h.p.cl);
+	}
+	xkpi_wipe_pauses = 1;
+	cez_prog_memory(NULL, 0);
+	xkpi_gate_close(desk.p.cl);
+}
+#endif
+
 /* the desktop's picture every 16 ms for so many seconds: the longest wait, and the share of the time (%) that went by in waits over 100 ms */
 struct seen { unsigned int pictures, median, worst, still; };
 static struct seen
@@ -4378,6 +4471,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "died", t_died },
 	{ "price", t_price },
 	{ "behind", t_behind },
+	{ "turn", t_turn },
 	{ "holderwake", t_holder_wake },
 	{ "newcomers", t_newcomers },
 	{ "innocent", t_innocent },
