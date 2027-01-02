@@ -3,6 +3,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 name=X870Dock
+case "${X870_ASM4242:-0}" in
+    0|1) ;;
+    *) echo "X870_ASM4242 takes 0 or 1" >&2; exit 2 ;;
+esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 out=${1:?Supply a new output directory outside the driver source}
@@ -26,6 +30,10 @@ for unit in info kmod_glue; do clang "${flags[@]}" -c "src/$unit.c" -o "$work/$u
 "${link[@]}" -o "$work/$name" "$work/dock.o" "$work/info.o" "$work/kmod_glue.o"
 bundle="$out/$name.kext/Contents"
 mkdir -p "$bundle/MacOS"
-cp src/Info.plist "$bundle/"
+if [[ ${X870_ASM4242:-0} == 1 ]]; then
+    python3 -I src/asm4242.py src/Info.plist "$bundle/Info.plist"
+else
+    cp src/Info.plist "$bundle/"
+fi
 cp "$work/$name" "$bundle/MacOS/"
 echo "$bundle/MacOS/$name"

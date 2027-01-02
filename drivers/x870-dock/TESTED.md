@@ -11,3 +11,12 @@
 | Synthetic PCI host and nested hubs | At 73:00.0 with PCI ID 1b21:2426 and subsystem 1b21:2421, initial status-command 0x00100000, MSI=0, MSI-X=0. After the 8153 appeared, status-command 0x00100406, MSI=0, MSI-X=1. The standard driver reported asmedia=1 xhcipci=1. A separate local generic match reported asmedia=0 xhcipci=1. | Simulated registers and drivers. The built-in adapter behind two simulated hubs ran at 12 Mb/s. The 480 Mb/s descriptor replay above ran separately. The optional high-speed selector declined the 12 Mb/s adapter, as expected. |
 | Host ancestry tests | Verified the first PCI ancestor, both class flags, inactive parents, missing links, depth bound, USB4 router mismatch and balanced releases. | The raw values are observations during matching. No post-attach power monitoring or permanent driver override. |
 | Catalog and matching | The shipped metadata names only 0bda:8153. Each passive service has its own category. The selector releases the adapter during willTerminate, before stop. | Tests caught removal of each category, advertising the controller alone, and deferring the close until stop. No change to the binary. |
+
+## 0.1.3 optional controller selection
+
+The Fedora cross-build for the 27.3 kernel linked the profile with the
+generic PCI driver and AppleUSBECM present in a local collection. The
+controller personality was present in the resulting collection. This
+profile has not booted on the physical machine. Outstanding observations
+are the selected host class, a completed command, four root ports, the two
+VIA hubs, Ethernet configuration 2 and a link carrying traffic.

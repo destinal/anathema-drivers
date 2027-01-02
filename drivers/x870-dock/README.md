@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: MIT -->
-# X870Dock 0.1.2
+# X870Dock 0.1.3
 
 This experimental x86_64 driver is an optional USB Ethernet fallback and three read-only probes. The catalog offers it only for 0bda:8153. The hub and controller IDs alone do not identify an affected adapter. Test the native CDC ECM driver first. No failure of native configuration on this physical dock has been established.
 
@@ -23,6 +23,34 @@ The descriptor comparison allows the cached remote wake bit to be clear. The rep
 ## Reusing the descriptor fixture
 
 The measured numeric fields in [tests/usb_fixture.py](tests/usb_fixture.py) and [tests/fixture.h](tests/fixture.h) are available for other simulated adapters under the included MIT license. Use synthetic strings and network addresses. Expose the 18-byte device at 480 Mb/s with both the 39-byte vendor configuration and the 80-byte ECM configuration. The product revision is 0x3100. Two VIA 2109:2822 high-speed hubs precede the device on the reference machine.
+
+## Optional ASM4242 host profile
+
+A physical X870 boot reached the ASMedia driver but stopped at an xHCI
+No Op command after about two seconds. No ports were available. In that
+state selecting an Ethernet configuration cannot bring up a dock.
+
+On 27.3 build the optional profile into the collection before booting.
+
+```sh
+X870_ASM4242=1 bash build.sh /path/to/new-output
+```
+
+This adds one IOKit personality to the output bundle. It offers the
+system's generic `AppleUSBXHCIPCI` at score 2000 for PCI `1b21:2426`,
+subsystem `1b21:2421`, class `0c0330`. The 27.3 ASMedia family match has
+score 1000. The PCI driver owns power transitions, interrupts and command
+completion. The personality cannot displace a driver already running.
+The system USB stack must include the generic class. No controller binary
+is packaged here. The separate `1b21:2425` router is outside this match.
+
+Omit the environment variable to keep the existing Ethernet and observer
+personalities alone. The catalog still selects the adapter only. No boot
+loader changes, USB4 tunnels or DisplayPort modes are provided by this
+bundle. On the physical board the first useful result is which class
+attached to the controller, followed by port publication and hub discovery.
+See [TESTED.md](TESTED.md) for the distinction between driver replay and
+the unconfirmed native boot.
 
 ## Build and test
 
