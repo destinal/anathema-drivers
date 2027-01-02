@@ -27,8 +27,16 @@ static inline bool radeonPanelChip(uint16_t vendor, uint16_t device)
 }
 // What AnathemaRadeon's probe leaves alone even when radeon= names a stage
 static inline bool radeonLeftAlone(uint16_t vendor, uint16_t device) { return radeonBarcelo(vendor, device) && !radeonBarceloAsked(); }
-// The 860M: its screen stays the firmware's, programs get the 3D side with radeon= and radeonapps=
-static inline bool radeonAppsOnlyChip(uint16_t vendor, uint16_t device) { return vendor == 0x1002 && device == 0x1114; }
+// The 860M can offer rendering with the firmware display. Only the C8
+// desktop build can also offer the 7900 XTX. Its probe checks the boot
+// argument and the board before asking whether WindowServer should wait.
+static inline bool radeonAppsOnlyChip(uint16_t vendor, uint16_t device)
+{
+#ifdef ANATHEMA_C8_DESKTOP
+	if (vendor == 0x1002 && device == 0x744c) return true;
+#endif
+	return vendor == 0x1002 && device == 0x1114;
+}
 // An accelerator may come: AnathemaAccel keeps its software Metal off the card until that is decided (metal_policy.h)
 static inline bool radeonDeskAsked(uint16_t vendor, uint16_t device, uint32_t apps) { return (radeonPanelChip(vendor, device) || radeonAppsOnlyChip(vendor, device)) && (apps == 1 || apps == 2); }
 // The chips whose panel is ours without a word on the command line; what turns it off: radeon=off or anfb=0. Both leave

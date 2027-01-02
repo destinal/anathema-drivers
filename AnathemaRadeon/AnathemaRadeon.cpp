@@ -9,6 +9,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/anx_off.h"
 #include "../shared/radeon_desk.h"
+#include "../shared/radeon_c8.h"
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLocks.h>
@@ -225,6 +226,12 @@ AnathemaRadeon::probe(IOService *provider, SInt32 *score)
 	}
 	if (strcmp(mode, "off") == 0 || anxOff("radeon"))
 		return NULL;
+#ifdef ANATHEMA_C8_DESKTOP
+	uint32_t desktop = 0;
+	if (!PE_parse_boot_argn("c8desktop", &desktop, sizeof(desktop)) || desktop != 1 ||
+	    strcmp(mode, "sdma") || !radeonC8Board(pci))
+		return NULL;
+#endif
 	IOService *s = IOService::probe(provider, score);
 	uint32_t apps = xkpi_apps_default = ours;
 	// WindowServer's open waits from here on, or it would find the desktop's screen before the GPU
@@ -245,6 +252,17 @@ AnathemaRadeon::start(IOService *provider)
 		return false;
 	}
 	device.pci = OSDynamicCast(IOPCIDevice, provider);
+#ifdef ANATHEMA_C8_DESKTOP
+	if (!radeonC8Board(device.pci) || (device.pci->configRead16(kIOPCIConfigCommand) & ~2u)) {
+		provider->setProperty(kRadeonDeskWait, false);
+		return false;
+	}
+	device.pci->IOPCIDevice::setMemoryEnable(true);
+	if (device.pci->configRead16(kIOPCIConfigCommand) != 2) {
+		provider->setProperty(kRadeonDeskWait, false);
+		return false;
+	}
+#endif
 	device.workLoop = IOWorkLoop::workLoop();
 	device.maps = OSArray::withCapacity(4);
 	if (device.pci == NULL || device.workLoop == NULL || device.maps == NULL) {

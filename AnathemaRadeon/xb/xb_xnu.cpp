@@ -306,6 +306,21 @@ xb_pages_alloc(size_t size, int contig, uint64_t max_phys, void **handle)
 	return b->getBytesNoCopy();
 }
 
+#ifdef ANATHEMA_SDMA6
+// Cross-check the physical segment of an owned wired guest descriptor
+// against the CPU mapping. No DMA mapping is made by this query.
+extern "C" uint64_t xb_c8_owned_page(void *handle, unsigned index, unsigned pages)
+{
+    auto b=static_cast<IOBufferMemoryDescriptor *>(handle);
+    if (!b || !pages || index>=pages || b->getLength()!=uint64_t(pages)*4096) return 0;
+    const auto base=static_cast<const uint8_t *>(b->getBytesNoCopy());
+    if (!base || (uintptr_t(base)&4095)) return 0;
+    IOByteCount length=0;
+    auto pa=b->getPhysicalSegment(uint64_t(index)*4096,&length,kIOMemoryMapperNone);
+    return length>=4096 && pa && !(pa&4095) && xb_vtophys(base+uint64_t(index)*4096)==pa ? pa : 0;
+}
+#endif
+
 void xb_pages_free(void *handle) { ((IOBufferMemoryDescriptor *)handle)->release(); }
 
 uint64_t

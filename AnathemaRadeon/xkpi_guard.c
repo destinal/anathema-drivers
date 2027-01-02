@@ -341,6 +341,10 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	memcpy(in.pipe, before, sizeof(before));
 	in.bar0_base = pci_resource_start(pdev, 0);
 	in.bar0_size = pci_resource_len(pdev, 0);
+	/* A discrete GPU exposes VRAM through BAR0. Its MMHUB FB offset
+	 * is not a host address and a VGA console at 2 GiB is unrelated. */
+	if (xkpi_chip->gc == XKPI_GC110)
+		in.aper_base = in.bar0_base;
 	printf("AnathemaRadeon: guard: BAR0 %#llx+%#llx\n", (unsigned long long)in.bar0_base,
 	    (unsigned long long)in.bar0_size);
 	printf("AnathemaRadeon: guard: VRAM %llu MiB at MC %#llx, CPU %#llx; boot framebuffer %#llx+%#llx (%ux%u, "

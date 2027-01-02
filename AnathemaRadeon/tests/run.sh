@@ -22,6 +22,7 @@ echo "== desktop display register layouts"
   bash "$T/run_desktop_regs.sh"
   bash "$T/run_xtx_guard.sh"
   bash "$T/run_mes_gate.sh"
+  bash "$T/run_c8_lab.sh"
 )
 
 echo "== SDMA copies against the AMD writers"
@@ -40,6 +41,7 @@ for t in test_edp_aux test_radeon_bl; do
   $CXX -std=gnu++17 -Wall -Werror $SAN -o "$out/$t" $t.cpp
   "$out/$t"
 done
+CXX="$CXX" bash "$T/desktop_board.sh" "$out/board"
 sed -n '/^AnathemaRadeon::probe/,/^}/p' "$R/AnathemaRadeon.cpp" >"$out/probe.inc"
 $CXX -std=gnu++17 -Wall -Werror $SAN -I"$out" -o "$out/probe_test" probe_test.cpp
 "$out/probe_test"
@@ -182,9 +184,13 @@ start() {
   cez "$@" &
   runs+=("$1")
 }
+# This case times a desktop job beside competing shader jobs in its own
+# simulator. Run it before the other simulators compete for the same CPUs.
+runs+=(price)
+cez price "$P" sdma price
 for s in discovery selftest; do start $s "$P" $s; done
 start nofirmware env -u XB_FIRMWARE_DIR "$P" gmc
-for t in prog spaces twinbuf twincopy twinlate compute register stray again reggfx regcomp straygfx straycomp alias closed length endless stubborn stuck double killnext killcomp killboth toldgfx toldcomp toldlong toldfull queue lost exit exitlate exitlive exitpair outlate counts hog vmid reach regread leftover apart seen aparthung1 aparthung2 aparthung3 aparthung4 died price wiped flood maps scatter changes brim crowd mem refused kinds range; do
+for t in prog spaces twinbuf twincopy twinlate compute register stray again reggfx regcomp straygfx straycomp alias closed length endless stubborn stuck double killnext killcomp killboth toldgfx toldcomp toldlong toldfull queue lost exit exitlate exitlive exitpair outlate counts hog vmid reach regread leftover apart seen aparthung1 aparthung2 aparthung3 aparthung4 died wiped flood maps scatter changes brim crowd mem refused kinds range; do
   start $t "$P" sdma $t
 done
 # the PC's sleep: the chip keeps its power, or loses it (off)
@@ -302,6 +308,7 @@ for n in "${runs[@]}"; do
   [ -e "$out/$n.failed" ] || continue
   bad=1
   echo "---- $n"
+  if [ "$n" = price ]; then grep -E '^price:|FAILED' "$out/$n.log" || true; fi
   tail -30 "$out/$n.log"
 done
 [ $bad = 0 ] || exit 1
