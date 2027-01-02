@@ -23,6 +23,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/sysctl.h>
 #include <sys/kauth.h>
+#include <sys/proc.h>
 #include "../NVClean/src/uapi/AnathemaGPU.h"     // MIT
 #include "../shared/user_memory.h"
 #include "../shared/xe_chips.h"

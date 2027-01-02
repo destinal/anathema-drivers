@@ -104,13 +104,30 @@ int main(int argc, char **)
 		if (v) printf("  asleep after %lu ms, then the rest: %lu of 30 dispatches, %s\n", took / MS, r.s.walks, a.s->dead ? "stopped" : "not stopped");
 		CHECK(took < 250 * MS && r.s.walks == 30 && a.data(0) == 0xabc && !a.s->dead);
 	}
+	for (int cut : {0, 1, 2}) for (int which = 0; which < 2; which++) {   // another comes in between two dispatches, and the engine hangs while the job's registers are saved: what its rest counts on is gone, so the job is over (1).
+		// The same with the other's registers, whose job is complete (which = 1): it goes on. Registers that don't load (2) are all there: the next try has them
+		Rig r; r.s.verbose = false; Prog a(r, 501), b(r, 88); const uint64_t resets = r.h->st.resets;
+		b.store(0, 7); b.go(); b.end();                         // none of a: who has had short jobs only gets a whole one onto the ring
+		a.spin(200000); for (int i = 1; i < 6; i++) a.again(); a.store(1, 77); a.go();
+		for (int i = 0; i < 100; i++) r.tick();
+		CHECK(r.h->cur == a.s && a.busy());
+		auto plant = [&] { (cut == 1 ? r.s.saveStuck : r.s.loadStuck) = cut != 0; };
+		if (!which) plant();
+		b.store(0, 8); b.go();
+		if (which) { while (r.h->cur != b.s) r.tick(); plant(); }
+		b.end(); a.end();
+		if (v) printf("  cut %d, which %d: %s, resets %lu, its end %u\n", cut, which, a.s->dead ? "stopped" : "not stopped", r.h->st.resets - resets, a.data(1));
+		CHECK(b.data(0) == 8 && !b.s->dead && !r.s.saveStuck && !r.s.loadStuck && r.h->st.endedFor == (cut == 1 && !which));
+		if (cut == 1 && !which) CHECK(a.s->dead && a.data(1) == 0); else CHECK(!a.s->dead && a.data(1) == 77 && r.s.walks == 6);
+		if (cut) CHECK(r.h->st.resets - resets == 1);
+	}
 	{   // the fourth of its dispatches never ends: the job is stopped, others go on, and its other jobs are gone with it
 		Rig r; Prog a(r, 501), b(r, 88); a.spin(30000); a.again(); a.again(); const uint32_t at = (uint32_t)(a.p - (uint32_t *)a.c.cpu);
 		copyPair((uint32_t *)a.k.cpu, 1, 0x400000, 0x400000); for (uint32_t i = 0; i < sizeof kSpin / 4; i++) ((uint32_t *)a.k.cpu)[i] = kSpin[i];
 		a.put({MEDIA_CURBE_LOAD | 2, 0, 64, 0x800}); a.again(); a.again(); CHECK(at); a.go(); a.store(5, 5); a.go();
 		uint64_t count; const uint64_t worst = desk(r, b, [&] { return a.busy(); }, &count);
 		if (v) printf("  its fourth dispatch never ends: the other waits %lu ms at most, %lu dispatches ran, %lu jobs of the other, %lu hangs, %x\n", worst / MS, r.s.walks, count, r.h->st.hangs, a.data(5));
-		CHECK(worst > 2900 * MS && worst < 3200 * MS && a.s->dead && a.s->good == 0 && a.data(5) == 0 && r.s.walks == 4 && count > 3 && r.h->st.hangs == 1);
+		CHECK(worst > (HGT_JOB_MS - 100) * MS && worst < (HGT_JOB_MS + 200) * MS && a.s->dead && a.s->good == 0 && a.data(5) == 0 && r.s.walks == 4 && count > 3 && r.h->st.hangs == 1);
 	}
 	{   // memory taken back while a long job runs: the wait is for the dispatch that runs, not for the job
 		Rig r; Prog a(r, 501); a.spin(100000); for (int i = 1; i < 20; i++) a.again(); a.go(); for (int i = 0; i < 300; i++) r.tick();

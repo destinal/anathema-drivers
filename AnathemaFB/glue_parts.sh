@@ -25,3 +25,8 @@ sed -n '/^IOReturn AnathemaFB::opShow(/,/^}/p' AnathemaFB.cpp | sed -n '/^	if (f
 sed -n '/^void AnathemaFB::opRelease(/,/^}/p' AnathemaFB.cpp | sed -n '/^	if (fb && fb->shadow) {/,/^	}/p' > "$1/xe_release.inc"
 sed -n '/^	if (name->isEqualTo("AnathemaFBSurfaceTwin")) {/,/^	if (name->isEqualTo("AnathemaFBFlush"))/p' AnathemaFB.cpp | sed '$d' > "$1/xe_calls.inc"
 for f in table show release calls; do [ -s "$1/xe_$f.inc" ] || { echo "glue_parts: no $f of the Xe twins in AnathemaFB.cpp"; exit 1; }; done
+# virtio-gpu's surface twins (virtio_twin_test.cpp): the table, and who looks into it
+grep '^	struct VTwin {\|^	struct {.*} shownSids\[' virtio_gpu.h > "$1/vg_table.inc" || true
+for f in 'int vgTwinLookup(' 'static IOReturn vgTwin('; do sed -n "/^$f/,/^}/p" virtgpu3d.cpp; done > "$1/vg_twin.inc"
+sed -n '/^void virtioServer(/,/^}/p' hw_virtio.cpp >> "$1/vg_twin.inc"
+[ "$(wc -l < "$1/vg_table.inc")" = 2 ] && [ "$(grep -c '^}' "$1/vg_twin.inc")" = 3 ] || { echo "glue_parts: no surface twins in virtgpu3d.cpp"; exit 1; }

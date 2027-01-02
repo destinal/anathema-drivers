@@ -13,7 +13,7 @@ REALTEK = {
     0x3555, 0x3570, 0x3571, 0x3572, 0x3586, 0x3587, 0x3591, 0x3592, 0x3600, 0x3612, 0x3616, 0x3617], 0x2357: [0x0604], 0x2550: [0x8761],
     0x2b89: [0x8761], 0x2c4e: [0x0115], 0x2ff8: [0x3051, 0xb011], 0x6655: [0x8771], 0x7392: [0xa611, 0xc611]}
 ID = 'net.summyt.anathema.btfirmware'
-VERSION = '1.6.11'    # info.c has it too (ids.py check)
+VERSION = '1.6.12'    # info.c has it too (ids.py check)
 
 # usb.ids 2026.12.25 (GPL-2+ or BSD-3-Clause) and FreeBSD's ng_ubt.c (BSD-2-Clause); MediaTek's own vendor number goes by the Bluetooth class
 MEDIATEK = {'0489:e0c8': 'MT7921', '0489:e0cd': 'MT7921 or MT7922', '0489:e0d8': 'MT7922', '0489:e0f1': 'MT7921 or MT7922', '0489:e111': 'MT7925', '04ca:3802': 'MT7921',

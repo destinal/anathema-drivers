@@ -30,7 +30,7 @@ static inline bool radeonLaptopPanel(uint16_t vendor, uint16_t device)
 // guest has an independent virtual display and only uses the GPU for rendering.
 static inline bool radeonC8Display(uint16_t vendor, uint16_t device)
 {
-#if defined(KERNEL) && defined(ANATHEMA_C8_DESKTOP)
+#if defined(ANATHEMA_C8_DESKTOP) && (defined(KERNEL) || defined(ANATHEMA_BOARD_TEST))
 	uint32_t guest = 0, dp = 0;
 	return vendor == 0x1002 && device == 0x744c &&
 	    PE_parse_boot_argn("c8desktop", &guest, sizeof(guest)) && guest == 1 &&

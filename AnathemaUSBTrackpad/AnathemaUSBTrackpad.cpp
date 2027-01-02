@@ -36,11 +36,15 @@ typedef uint64_t IOPMDriverAssertionID; typedef uint64_t IOPMDriverAssertionType
 #define TRACKPAD_CLASS AnathemaUSBTrackpadDevice
 #define TRACKPAD_LOG "AnathemaUSBTrackpad: "
 #include "../AnathemaI2CHID/trackpad_device.h"
+#ifdef KERNEL
+#define TYPING_CLASS AnathemaUSBTrackpadTyping
+#include "../AnathemaI2CHID/typing_watch.h"
+#endif
 #include "pad_format.h"
 #include "../shared/anx_off.h"
 #include "pad_follow.h"
 
-enum { kRequestMs = 500, kEndMs = 200, kMostSteps = 16,
+enum { kRequestMs = 500, kEndMs = 200, kAboutMs = 200, kMostSteps = 16,
        kQuietMs = 100,                  // while something touches it the pad reports all the time: silence is a lift that got lost
        kFirstPauseMs = 100, kLongestPauseMs = 5000, kAfterSleepMs = 300,
        kOddOnes = 16 };                 // so many reports in a row that are none: it is a mouse again
@@ -68,6 +72,7 @@ class AnathemaUSBTrackpad : public IOService {
     volatile bool aborting;             // by us, to begin again: no error
     PadRequest request;                 // ask()'s, not on the stack: the controller reads and writes them
     uint8_t answer[PadRequest::kMost];
+    uint8_t own[128];                   // learn()'s, for the same reason
     uint32_t heardAt;                   // nowTicks() of the last report
     uint16_t saidAt;                    // its own time
     volatile uint32_t tries;            // since the last good report
@@ -108,6 +113,35 @@ class AnathemaUSBTrackpad : public IOService {
             n = !in ? 0 : got < r.length ? got : r.length;
         }
         return false;
+    }
+
+    /* The pad's own word on its size and sensor, asked as Apple's driver asks: how long is report DB, then DB. No answer, or one that makes
+     * no sense (learn() looks): nothing lost, macOS hears the usual values */
+    bool say(uint8_t type, uint8_t what, uint8_t id, uint8_t *b, uint16_t length, uint32_t *got) {
+        if (over || asleep) return false;
+        StandardUSB::DeviceRequest q;
+        q.bmRequestType = type;
+        q.bRequest = what;
+        q.wValue = (uint16_t)(0x300 | id);
+        q.wIndex = about.interface;
+        q.wLength = length;
+        *got = 0;
+        const IOReturn e = usb->deviceRequest(q, b, *got, kAboutMs);
+        if (*got > length) *got = length;
+        return e == kIOReturnSuccess || (e == kIOReturnUnderrun && type & 0x80);
+    }
+    bool learn(AppleTrackpad *mt) {
+        uint8_t *b = own;
+        uint32_t got;
+        bzero(own, sizeof(own));
+        b[0] = 1; b[1] = 0xdb;
+        if (!say(0x21, 9, 1, b, 2, &got)) return false;
+        bzero(own, sizeof(own));
+        if (!say(0xa1, 1, 1, b, 5, &got) || got < 5 || b[0] != 1 || b[1] != 0xdb || b[2]) return false;
+        const unsigned length = (b[3] | b[4] << 8) + 1u;
+        if (length < 3 || length > sizeof(own)) return false;
+        bzero(own, sizeof(own));
+        return say(0xa1, 1, 0xdb, b, (uint16_t)length, &got) && got == length && mt->learn(b, got);
     }
 
     void read() {
@@ -169,7 +203,7 @@ class AnathemaUSBTrackpad : public IOService {
             // them beside a two-finger tap make a double tap of it (Safari zoomed where the menu should open). One that is down
             // stays down whatever the pad calls it: gone for a frame and back would be two taps as well. Nor is a press ever lost
             if (p.near && !f.button && !holds(p.id)) continue;
-            t.finger[t.count++] = {p.id, true, p.palm, inside(p.x, about.minX, about.maxX), inside(p.y, about.minY, about.maxY)};
+            t.finger[t.count++] = {p.id, true, p.palm, inside(p.x, about.minX, about.maxX), inside(p.y, about.minY, about.maxY), p.major, p.minor, p.going};
         }
         device->take(t);
         return device->touched();
@@ -225,6 +259,7 @@ class AnathemaUSBTrackpad : public IOService {
             me->asleep = true;
             me->letUp();
         } else if (type == kIOMessageSystemHasPoweredOn) {
+            typing.woke();
             me->broken = true;                  // the read that was on its way, and the switch: it may have lost its power
             me->tries = 0;
             me->asleep = false;
@@ -318,27 +353,27 @@ class AnathemaUSBTrackpad : public IOService {
         done.parameter = nullptr;
         afresh();       // whoever read here before us (a driver unloaded by hand) may have left the ring where no read of ours is ever found
         fingers = ask(true, kRequestMs);        // refused: it is tried again, and the reports that come count all the same
-        if (over) return false;                 // pulled already: nothing for macOS to see
         AnathemaUSBTrackpadDevice *d = OSTypeAlloc(AnathemaUSBTrackpadDevice);
         if (!d) return false;
         Touchpad &p = d->mt.pad;
         p.minX = about.minX; p.maxX = about.maxX; p.minY = about.minY; p.maxY = about.maxY;
         p.width = about.width; p.height = about.height;
         d->track.pad = p;
+        const bool told = fingers && learn(&d->mt);     // one that didn't answer just now is not waited for again
         d->transport = "USB";
         d->product = about.product;        // anathema-core's kc has Apple's personality for this one, without a motor
         d->alone = true;
         d->fingers = [](IOHIDDevice *) {};     // it gives fingers all the time
         d->location = 0x55540000u | about.product;
         // the interface takes this one too, and 27's IOHIDEventDriver matches it: the plain mouse, where Apple's trackpad driver is missing
-        if (!d->init()) { d->release(); return false; }
+        if (!d->init() || over) { d->release(); return false; }       // over: pulled already, nothing for macOS to see
         d->setProperty("HIDDefaultBehavior", "");
         if (!d->attach(this)) { d->release(); return false; }
         if (!d->start(this)) { d->detach(this); d->release(); return false; }
         device = d;                             // from here on the other threads may use it
         power = registerPrioritySleepWakeInterest(sleeps, this);
         if (!power) IOLog("AnathemaUSBTrackpad: no word about sleep, a trackpad that slept may stay a mouse\n");
-        IOLog("AnathemaUSBTrackpad: %04x:%04x: a trackpad of %u x %u mm\n", about.vendor, about.product, about.width / 100, about.height / 100);
+        IOLog("AnathemaUSBTrackpad: %04x:%04x: a trackpad of %u x %u mm%s\n", about.vendor, about.product, about.width / 100, about.height / 100, told ? ", as it says itself" : "");
         device->registerService();
         registerService();
         read();

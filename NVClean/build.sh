@@ -34,7 +34,10 @@ if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
 else
 	{ [ -f "$W/fw/gsp_tu10x.bin" ] && [ -f "$W/fw/ucodes_ga10x.bin" ]; } || "$HERE/tools/fetch_firmware.sh" "$W/fw"
 fi
+# no object of another version, compiler or switch gets into this build
+bash "$HERE/tools/fresh.sh" "$W"
 # (one command a line: set -e does not see a failure before &&)
+bash "$HERE/tools/freshcheck.sh" "$W"
 # host checks: the family and register tables, and the page-table decoding, on this machine before anything is built
 cc -O1 -Wall -o "$W/hostcheck" "$HERE/tools/hostcheck.c"
 "$W/hostcheck"
@@ -58,6 +61,8 @@ c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/bootpiccheck" "$HERE/tools/bootpicchec
 c++ -std=gnu++17 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -o "$W/keepcheck" "$HERE/tools/keepcheck.cpp"
 "$W/keepcheck"
 bash "$HERE/tools/faultcheck/run.sh" "$W"
+bash "$HERE/tools/listencheck/run.sh" "$W"
+bash "$HERE/tools/panicwait/run.sh" "$W"
 bash "$HERE/tools/queuecheck/run.sh" "$W"
 bash "$HERE/tools/histcheck/run.sh" "$W"
 c++ -std=gnu++17 -O1 -Wall -Wextra -o "$W/cutaddrcheck" "$HERE/tools/cutaddrcheck.cpp"
@@ -72,6 +77,11 @@ cc -std=gnu11 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recov
 "$W/pmcheck"
 cc -std=gnu11 -O1 -Wall -Wextra -o "$W/modescheck" "$HERE/tools/modescheck.c"
 "$W/modescheck"
+make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/pagescheck"
+"$W/out/nvos/pagescheck"
+make -s -f "$HERE/build/nvrm.mk" NV="$W/ogkm" OUT="$W/out/rm" "$W/out/rm/mailboxcheck"
+"$W/out/rm/mailboxcheck"
+"$W/out/rm/mailboxcheck-test"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/timercheck"
 "$W/out/nvos/timercheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/plugsim"
@@ -116,7 +126,7 @@ cmp -s "$HERE/../AnathemaAccel/AnaScanout.h" "$HERE/../AnathemaFB/AnaScanout.h" 
 	{ echo "AnathemaFB/AnaScanout.h differs from AnathemaAccel/AnaScanout.h: copy it over" >&2; exit 1; }
 # the build's identity in the record: unfinished starts are counted per build (a hash of the sources)
 BID=$(cd "$HERE" && find src build build.sh ../AnathemaAccel/AnaScanout.h -type f | LC_ALL=C sort | xargs cat | sha256sum | cut -c1-12)
-F+=("-DNVC_BUILD_ID=\"$BID\"")
+F+=("-DNVC_BUILD_ID=\"$BID\"" -DACCEL_RETRY)          # accelkeep.h
 # the kernel stack is 16 KiB and RM's calls nest deeply under the GPU user client's
 for f in mk keep persist accelkeep panic bootpic gpu fb gpusync gpulimit surffence scanpipe cardcopy gpuclient; do
 	case $f in gpusync | gpulimit | surffence | gpuclient) FL=384 ;; *) FL=1024 ;; esac
@@ -144,6 +154,10 @@ cp "$O/NVClean" "$B/Contents/MacOS/"
 # ---- checks ----------------------------------------------------------------------------------------------------------
 # no build paths, user or host names in the binary
 "$HERE/tools/leakcheck.sh" "$O/NVClean" "$HERE/src" "$W/ogkm" "$HOME" "$W" || exit 1
+# the failure made on purpose (src/nvos/mailbox.c) is in test builds only
+if [ "${NVC_TEST_MAILBOX:-0}" = 1 ]; then want=1; else want=0; fi
+if grep -qaE 'nvc_testmailbox|TEST BUILD: the mailbox' "$B/Contents/MacOS/NVClean"; then found=1; else found=0; fi
+if [ $found != $want ]; then echo "the mailbox's failure on purpose: in the kext $found, expected $want" >&2; exit 1; fi
 if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
 	# nothing of NVIDIA's firmware may be in it: no embedded image (the names in the table are only the pins')
 	if grep -q incbin "$O/fw/firmware.s"; then

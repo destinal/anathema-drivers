@@ -16,6 +16,11 @@ using UInt32 = uint32_t;
 #define OSDynamicCast(t,x) static_cast<t *>(x)
 static const char *boot;
 static void PE_parse_boot_argn(const char *, char *out, size_t n) { snprintf(out,n,"%s",boot); }
+// Only the firmware-ready and size words may precede display admission.
+static unsigned extraReads;
+static void noteRead(uint32_t reg) {
+    if (reg!=RP_mmRCC_CONFIG_MEMSIZE && reg!=RP_mmMP0_SMN_C2PMSG_33) ++extraReads;
+}
 static unsigned sleeps, allocs, frees, fail, mapped, released;
 struct PE_Video { uint64_t v_baseAddr, v_rowBytes, v_height, v_length, v_offset, v_width, v_depth; };
 static PE_Video console{0x90000001,7680,1080,0,0,1920,32};
@@ -148,8 +153,14 @@ struct IOService {
         return nullptr;
     }
     void setProperty(const char *key,const char *value) {
-        if (!strcmp(key,"DisplayClocks")) snprintf(clocks,sizeof clocks,"%s",value);
-        if (!strcmp(key,"BlankingSnapshot")) snprintf(snapshot,sizeof snapshot,"%s",value);
+        if (!strcmp(key,"DisplayClocks")) {
+            assert(*value && !clocks[0]);
+            snprintf(clocks,sizeof clocks,"%s",value);
+        }
+        if (!strcmp(key,"BlankingSnapshot")) {
+            assert(*value && !snapshot[0]);
+            snprintf(snapshot,sizeof snapshot,"%s",value);
+        }
         if (!strcmp(key,"OffscreenGuard")) snprintf(guard,sizeof guard,"%s",value);
         if (!strcmp(key,"ProfileIssue")) snprintf(issue,sizeof issue,"%s",value);
         if (!strcmp(key,"HarvestTable")) snprintf(harvestTable,sizeof harvestTable,"%s",value);
@@ -170,7 +181,10 @@ struct IOService {
         if (!strcmp(key,"VRAMMiB")) sawSize=true;
         if (!strcmp(key,"DiscoveryBlocks")) { assert(bits==32); blocks=value; }
     }
-    unsigned getDeviceMemoryCount() { ++enumerations; return count; }
+    unsigned changeCountAt=0;
+    unsigned getDeviceMemoryCount() {
+        return ++enumerations==changeCountAt ? count+1 : count;
+    }
     IODeviceMemory *getDeviceMemoryWithIndex(unsigned i) { return bars[i]; }
     void registerService() { published=true; }
 };
@@ -305,7 +319,7 @@ int main() {
     unsigned hubpMask=0, dppMask=0;
     const char *guard="";
     auto start=[&](AnathemaRadeonP0 &p,const char *want,const char *arg) {
-        pci.enumerations=0; ++checks; boot=arg;
+        pci.enumerations=extraReads=0; ++checks; boot=arg;
         allocs=frees=mapped=released=sleeps=zero.calls=five.calls=zero.dbCalls=0;
         bool ok=p.start(&pci);
         assert(mapped==released && frees+(fail && fail<=allocs)==allocs);
@@ -473,11 +487,22 @@ int main() {
     for(unsigned n=0;n<4;++n) regs[xtxDcn+XTX_HUBP_CNTL+n*XTX_HUBP_STRIDE]=0xf000b;
     // Same display and valid segment bases. Only the separate v3
     // harvest table distinguishes the two discovery results.
-    dark("missing-harvest"); assert(!sleeps && !zero.dbCalls);
+    dark("missing-harvest"); assert(!extraReads && !sleeps && !zero.dbCalls);
     displayFixture(true);
     pci.revision++; check("xtx-bar-stale","xtx-dark"); assert(!five.calls); pci.revision--;
     pci.subsystem++; check("xtx-bar-stale","xtx-dark"); assert(!five.calls); pci.subsystem--;
     pci.command=0; check("xtx-bar-stale","xtx-dark"); assert(!five.calls && !zero.calls); pci.command=2;
+    // No additional non-null BAR and no descriptor change. A different
+    // count alone invalidates the enumeration, even during the recheck.
+    for (unsigned at:{2u,4u}) {
+        pci.changeCountAt=at;
+        check(at==2 ? "board-changed" : "xtx-bar-stale","xtx-dark");
+        assert(pci.enumerations==at && !five.calls && !zero.calls);
+    }
+    pci.changeCountAt=0;
+    // A valid status half must not rescue a missing command word.
+    pci.command=0xffff; check("xtx-bar-stale","xtx-dark");
+    assert(!five.calls && !zero.calls); pci.command=2;
     pci.hi++; check("xtx-bar-stale","xtx-dark"); assert(!five.calls); pci.hi--;
     pci.bar5+=4096; check("xtx-bar-stale","xtx-dark"); assert(!five.calls); pci.bar5-=4096;
     // Mapping can drop the original PCI observation. No caller may request
@@ -595,11 +620,26 @@ int main() {
     zero.map.onMap={}; pci.command=2;
     flip=&pci.hi; dark("board-changed"); flip=nullptr; pci.hi=0xf0;
     flip=&desktop.hi; dark("apu-bar-stale"); flip=nullptr; desktop.hi=0;
-    dark("idle-samples-only"); assert(sleeps==20);
+    dark("idle-samples-only"); assert(sleeps==20 && extraReads);
+    // Both old and new APU ranges contain the same picture, with matching
+    // PCI values each time. Only the range comparison can see the change.
+    for (bool base:{false,true}) {
+        consoleAt=2;
+        afterConsole=[&] {
+            if (base) { igpu.address-=0x1000000; desktop.lo-=0x1000000; }
+            else igpu.size/=2;
+        };
+        dark("console-changed");
+        assert(!consoleAt && !sleeps && extraReads);
+        afterConsole={};
+        igpu.address=0x90000000; desktop.lo=0x9000000c; igpu.size=256ULL<<20;
+    }
     apus=0; dark("apu-absent"); apus=2; dark("apu-ambiguous"); apus=1;
     validRegistry=false; dark("registry-changed"); validRegistry=true;
     igpu.size=7680*1080-1; dark("picture-outside-apu"); igpu.size=256ULL<<20;
     desktop.props[1].v=0x744c; dark("apu-absent"); desktop.props[1].v=0x13c0;
+    desktop.command=0xffff; dark("apu-bar-stale");
+    desktop.command=0xffff0002; dark("idle-samples-only"); desktop.command=2;
     flip=&regs[xtxDcn+XTX_OTG_CONTROL]; dark("display-active");
     *flip=~0u; flip=nullptr; dark("display-unreadable");
     regs[xtxDcn+XTX_OTG_CONTROL]=0;
@@ -613,6 +653,14 @@ int main() {
         guard=expected;
         check(!strcmp(expected,"idle-samples-only")?"offscreen-observed-only":"offscreen-refused","xtx-vga");
         guard="";
+    };
+    // To reach sample two, request blanking on every pipe and clear
+    // the first request during the simulated delay.
+    auto prepare=[&](unsigned pass) {
+        if (pass==2) {
+            for (unsigned i=0;i<4;++i) regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE] |= 1;
+            flip=&regs[xtxDcn+XTX_HUBP_CNTL];
+        }
     };
     auto runtimeDBTests=[&]() {
         // Only the WideLab blank-status-only case gets this synthetic MP0 and DB.
@@ -655,18 +703,32 @@ int main() {
             start(p,result,"xtx-vga-db");
             guard="";
             assert(zero.dbCalls==attempts && p.sawScpm==success);
-            if (!strcmp(expected,"missing-harvest")) assert(!strcmp(p.runtimeDB,"guard-not-matched"));
+            if (!strcmp(expected,"missing-harvest") || !strcmp(expected,"status-changed"))
+                assert(!strcmp(p.runtimeDB,"guard-not-matched"));
             if (success) assert(!strcmp(p.runtimeDB,"scpm=40000000 boot=absent issue=unknown"));
             if (!strcmp(result,"profile-mismatch")) assert(p.failedId==255);
         };
         check("profile-match-only");
-        vga("missing-harvest"); assert(!sleeps && !zero.dbCalls);
-        db(0,false,"missing-harvest");
+        vga("missing-harvest"); assert(!extraReads && !sleeps && !zero.dbCalls);
+        db(0,false,"missing-harvest"); assert(!extraReads);
         exclusions(0,0);
         withTable=true;
         // Even with the complete fixture, only the exact opt-in may map the DB.
         check(nullptr,"xtx-vga-db-x");
         check("profile-match-only"); dark("apu-absent"); vga("blank-status-only");
+        // The runtime owner capture adds one console read ahead of the samples.
+        for (unsigned pass:{1u,2u}) {
+            for (auto word:{&msg,&mb}) for (unsigned capture:{2u,3u}) {
+                auto saved=*word;
+                prepare(pass);
+                consoleAt=2*(pass-1)+capture;
+                afterConsole=[&] { *word ^= word==&msg ? 1u : 16u; };
+                db(0,false,"status-changed");
+                assert(!consoleAt && sleeps==20*(pass-1));
+                afterConsole={}; flip=nullptr; *word=saved;
+            }
+        }
+        for (unsigned i=0;i<4;++i) regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE] &= ~1u;
         failCapture=true; db(0); assert(!failCapture);
         moveAfterCapture=true; db(0); assert(!moveAfterCapture); console.v_baseAddr-=4;
         db(2,true);
@@ -733,7 +795,7 @@ int main() {
                 AnathemaRadeonP0 p;
                 start(p,"profile-mismatch",arg);
                 assert(!strcmp(p.harvestTable,"parsed") && !strcmp(p.issue,"harvested"));
-                assert(p.failedId==id && !p.runtimeDB[0] && !p.sawScpm && !zero.dbCalls && !sleeps);
+                assert(!extraReads && p.failedId==id && !p.runtimeDB[0] && !p.sawScpm && !zero.dbCalls && !sleeps);
             }
             exclude(id,1); // A different instance must not hide instance zero.
             db(2,true);
@@ -756,6 +818,18 @@ int main() {
     console.v_baseAddr=0x80000001;
     dark("apu-absent");
     vga("idle-samples-only"); assert(sleeps==20);
+    // Change the second sample without starting timing or clearing blank.
+    auto drift=[&](uint32_t &word,uint32_t mask) {
+        consoleAt=3;
+        afterConsole=[&] { word ^= mask; };
+        vga("changed");
+        assert(!consoleAt && sleeps==20 && !zero.dbCalls);
+        afterConsole={}; word ^= mask;
+    };
+    for (unsigned n=0;n<XTX_PIPES;++n) {
+        drift(regs[xtxDcn+XTX_HUBP_CNTL+n*XTX_HUBP_STRIDE],XTX_HUBP_TTU_DISABLE);
+        drift(regs[xtxDcn+XTX_OTG_CONTROL+n*XTX_OTG_STRIDE],0x300);
+    }
     regs[xtxDcn+XTX_OTG_CONTROL]=1; vga("display-active");
     regs[xtxDcn+XTX_OTG_CONTROL]=0;
     regs[xtxDcn+XTX_HUBP_CNTL]=0; vga("display-active");
@@ -787,19 +861,25 @@ int main() {
     // sample, or the provider during the second, after the display reads.
     // The harness also checks that neither optional property appeared.
     for (unsigned pass=1;pass<=2;++pass) {
-        auto prepare=[&] {
-            if (pass==2) {
-                for (unsigned i=0;i<4;++i) regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE] |= 1;
-                flip=&regs[xtxDcn+XTX_HUBP_CNTL];
-            }
-        };
         auto stale=[&](unsigned capture, const char *reason) {
-            prepare();
+            prepare(pass);
             consoleAt=2*(pass-1)+capture;
             vga(reason);
             assert(!consoleAt && !zero.dbCalls && sleeps==20*(pass-1));
             afterConsole={}; flip=nullptr;
         };
+        // A PCI match can survive a change in either discovery status
+        // word. Exercise both ends of the sample that refused blanking.
+        for (auto word:{&msg,&mb}) for (unsigned capture:{1u,2u}) {
+            auto saved=*word;
+            afterConsole=[&] { *word ^= word==&msg ? 1u : 16u; };
+            stale(capture,"status-changed"); *word=saved;
+        }
+        // Reject the stale status before consulting the display profile.
+        auto &request=regs[xtxDcn+XTX_IP_REQUEST];
+        auto saved=request;
+        afterConsole=[&] { msg ^= 1; request=0; };
+        stale(1,"status-changed"); msg ^= 1; request=saved;
         for (auto word:{&console.v_baseAddr,&console.v_rowBytes,&console.v_height,
                        &console.v_width,&console.v_length,&console.v_depth,&console.v_offset}) {
             auto saved=*word;
@@ -866,10 +946,15 @@ int main() {
         t=0;
     }
     vga("idle-samples-only");
+    desktop.command=0xffff; vga("vga-bar-stale");
+    desktop.command=0xffff0002; vga("idle-samples-only"); desktop.command=2;
     apus=2; vga("vga-ambiguous"); apus=1;
     desktop.registry=0; vga("vga-bar-stale"); desktop.registry=2;
     desktop.command=0; vga("vga-bar-stale"); desktop.command=2;
     desktop.lo|=4; vga("vga-bar-stale"); desktop.lo=0x80000008;
+    // The picture still fits and the PCI value agrees with the descriptor.
+    igpu.address-=0x800000; desktop.lo-=0x800000; vga("vga-bar-stale");
+    igpu.address+=0x800000; desktop.lo+=0x800000;
     igpu.size*=2; vga("vga-bar-stale"); igpu.size/=2;
     flip=&desktop.lo; vga("vga-bar-stale"); flip=nullptr; desktop.lo=0x80000008;
     console.v_baseAddr=0x80fff001; vga("picture-outside-vga");

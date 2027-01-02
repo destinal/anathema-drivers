@@ -156,3 +156,49 @@ stage. Compare the WindowServer PID, `AnathemaRadeonPrograms` and
 Original contributions are MIT licensed. The build retains the upstream
 notices and uses separately provided firmware. No firmware or OS binaries
 are included.
+
+## Review changes after the guest measurements
+
+The C8 desktop now rechecks the XFX board and all three BAR resources
+at start, before memory enable. A refused PCI handoff clears the wait
+flag. The host test compiles the probe and PCI portion of start from
+AnathemaRadeon.cpp and changes the slot, PCI IDs, resources, and PCI
+command readback. It touches no card.
+
+The MP1 13.0.0 list in xkpi_smu_rules.h uses the public message IDs in
+AMD's MIT-licensed smu_v13_0_0_ppsmc.h at drm-kmod a6dd136. It permits
+version, feature, clock and power queries, driver table readback and
+keeping graphics awake. The amdgpu mailbox filter acknowledges other
+requests without sending them, including table uploads, clock limits,
+feature mask changes and reset. The separate display mailbox is outside
+this list. A host test checks every 8-bit command and rejects high-bit
+aliases. These changes still need a cold guest run. The measurements
+above predate the filter and cannot establish that startup still works.
+
+### Display follow-up from the saved guest and host logs
+
+The early display clock experiment (d4) reached the requested clock
+readback. The next power source notification (MP1 0x35) stalled during
+late SMU initialization, and attachment failed with -60. A host request
+to sample the guest framebuffer after the failure also stalled. The
+Fedora lock screen appeared on the motherboard output. Its authentication
+worker had already reported trouble before launch. KWin subsequently lost
+outputs and reported a 1,764 ms delayed display update. No GPU reset,
+IOMMU fault or out-of-memory kill was recorded in that interval. These
+observations do not establish what froze the host. Later runs moved the
+clock request after attachment and used guest counters for observation.
+The new MP1 list also withholds 0x35. This change has not run on a board.
+
+The shutdown failures were different. Twice, after an orderly shutdown,
+the downstream port at 02:00.0 lost link during VFIO reset. The port
+attempted retraining at 2.5 GT/s and reported failure. The GPU and audio
+functions were inaccessible from the host, including failed transitions
+from D3cold to D0. A subsequent launch reported an invalid interrupt pin
+of 255. A cold power cycle recovered the card. No warm reset remedy has
+been demonstrated.
+
+The host suite exercises the actual framebuffer probe gate, the DCN 3.2
+idle and all-ones rules on all four pipes, OTG selection, format and
+scanout address, and refusal of the older CRC route. The synthetic DAL
+mailbox checks each of 17 messages, including a refusal and a timeout at
+each position. Physical confirmation of this exact revision is pending.

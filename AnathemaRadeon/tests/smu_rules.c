@@ -71,6 +71,19 @@ main(void)
 	T(!xkpi_smu_allowed(xkpi_smu12_rules, 0x3d) && xkpi_smu_allowed(xkpi_smu10_rules, 0x3d));
 	T(!xkpi_smu_allowed(xkpi_smu12_rules, 0x10031));	/* only the whole value counts */
 	T(!xkpi_smu_allowed(xkpi_smu12_rules, 0));
+	/* Check the whole command space, including upload, tuning and reset. */
+	static const unsigned char navi[] = {1,2,3,12,13,14,15,18,29,30,31,39,41,51};
+	box = (struct xkpi_smu_box){ MSG, RESP };
+	rules = xkpi_navi31_rules;
+	for (i = 0; i < 256; i++) {
+		unsigned n, allowed = 0;
+		for (n = 0; n < sizeof(navi); ++n)
+			allowed |= navi[n] == i;
+		got[i] = 0;
+		T(send(i) == 0 && got[i] == allowed);
+		T(!xkpi_smu_allowed(rules, i | 0x10000));
+	}
+	T(send(2) == 0 && got[2] == 2);
 	printf("smu rules: %s\n", bad ? "FAILED" : "ok");
 	return (bad != 0);
 }

@@ -84,6 +84,14 @@ result describe different checks. A queue read marked unknown remains
 inconclusive even if all four words are zero. The presence of P0 alone
 does not establish a render service, a blank request or a working ring.
 
+The inventory also recognizes optional fields from an experimental XTX
+diagnostic build. `EarlyResult`, `EarlyGuard`, `DelayedResult` and
+`VGAWaitMs` describe two observations around the wait for the VGA service.
+`QueueRead` and `QueueControls` describe the queue sample. `EarlyMP0`
+and `MP0Observation` describe processor status. The standard probe in
+this branch does not publish these eight fields. An absent field gives
+no information about its value.
+
 Run the synthetic inventory tests with
 `python3 -IB AnathemaRadeon/tests/test_xtx_inventory.py`. They use
 invented registry and sysfs trees, including two identical cards.

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 #include "../src/kext/accelstate.h"
 #include "../src/kext/cardlost.h"
+#include <initializer_list>
 #include <stdio.h>
 #include <stdlib.h>
 static int fails;
@@ -171,12 +172,39 @@ int main()
     CHECK(accelDrawnPlain(a, b, 576));
     for (int i = 0; i < 576; i++) { a[i] = 0xd1d1d1; b[i] = 0; }     // a grey boot screen that was cleared
     CHECK(!accelDrawnPlain(a, b, 576));
-    uint32_t lives = 0;
-    CHECK(!accelServerGone(lives, 5000000000ULL) && accelServerGone(lives, 5000000000ULL));
-    lives = 0;
-    CHECK(!accelServerGone(lives, 5000000000ULL) && !accelServerGone(lives, 600000000000ULL) && !accelServerGone(lives, 5000000000ULL));
-    // the wait for the first picture: twice the time to WindowServer's first open, 45 s at least, never without an end
+    // WindowServers that end again and again: the third one gets a plain display when two crashed within 90 s, and never for log outs
     const uint64_t second = 1000000000ULL;
+    struct End { uint64_t lived; bool left, piped, drew; };
+    const End crash = {5, false, true, true}, black = {5, false, true, false}, gaveUp = {5, true, true, false}, out = {5, true, true, true}, plain = {5, true, false, false};
+    auto taken = [&](std::initializer_list<End> ends) {             // after which of them, 0: never
+        uint32_t lives = 0, n = 0;
+        for (const End &e : ends) { n++; if (accelServerGone(lives, e.lived * second, accelLoggedOut(e.left, e.piped, e.drew))) return n; }
+        return 0u;
+    };
+    CHECK(taken({crash, crash}) == 2 && taken({black, black}) == 2 && taken({gaveUp, gaveUp}) == 2 && taken({black, crash}) == 2);
+    CHECK(taken({crash, {600, false, true, true}, crash}) == 0);
+    CHECK(taken({crash, out, crash}) == 3);                         // a log out in between hides nothing
+    for (const End &e : {out, plain}) for (uint64_t first : {1, 5, 30, 60, 89, 90, 600}) for (uint64_t then : {1, 5, 30, 60, 89, 90, 600}) {
+        uint32_t lives = 0;
+        for (int i = 0; i < 20; i++) CHECK(!accelServerGone(lives, (i & 1 ? then : first) * second, accelLoggedOut(e.left, e.piped, e.drew)));
+        CHECK(!lives);
+    }
+    CHECK(taken({crash, {600, true, true, true}, crash}) == 0);      // a long one in between that was logged out ends the row as one that crashed does
+    // every history of up to eight ends: never off where the rule that didn't ask for log outs (it took each short life for a crash) left the
+    // card on, and always off at the second crash with no long life since the first
+    for (int len = 1; len <= 8; len++) for (int h = 0; h < 1 << 2 * len; h++) {
+        uint32_t lives = 0, before = 0, crashes = 0;
+        bool wasOff = false;
+        for (int i = 0; i < len; i++) {
+            const bool brief = h >> 2 * i & 1, left = h >> 2 * i & 2;
+            before = brief ? before + 1 : 0, wasOff |= before >= 2;
+            crashes = !brief ? 0 : left ? crashes : crashes + 1;
+            const bool off = accelServerGone(lives, (brief ? 5 : 600) * second, accelLoggedOut(left, true, true));
+            if (off != (crashes >= 2) || (off && !wasOff)) { CHECK(!"a history of ends"); len = 9; h = 1 << 30; break; }
+            if (off) break;
+        }
+    }
+    // the wait for the first picture: twice the time to WindowServer's first open, 45 s at least, never without an end
     CHECK(accelPictureLimitNs(0) == 45 * second && accelPictureLimitNs(20 * second) == 45 * second && accelPictureLimitNs(22 * second) == 45 * second);
     CHECK(accelPictureLimitNs(91 * second) == 182 * second && accelPictureLimitNs(149 * second) == 298 * second && accelPictureLimitNs(150 * second) == 300 * second);
     CHECK(accelPictureLimitNs(20 * second, 180 * second) == 180 * second && accelPictureLimitNs(91 * second, 180 * second) == 182 * second);

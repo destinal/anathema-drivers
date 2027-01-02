@@ -29,6 +29,7 @@ static int oids;
 static void sysctl_register_oid(sysctl_oid *o) { CHECK(!o->there, "a sysctl twice"); o->there = true; oids++; }
 static void sysctl_unregister_oid(sysctl_oid *o) { CHECK(o->there, "a sysctl that is not there"); o->there = false; oids--; }
 static int kauth_cred_get() { return 0; } static unsigned uid; static unsigned kauth_cred_getuid(int) { return uid; }
+static int proc_selfpid() { return 321; } static void proc_selfname(char *to, int n) { snprintf(to, n, "a program"); }
 static task_t caller = programTask; static task_t current_task() { return caller; }
 static std::map<std::string, uint32_t> args;
 static bool bootArg(const char *n, void *v, int size) { if (!args.count(n)) return false; memcpy(v, &args[n], size); return true; }
@@ -457,6 +458,30 @@ int main(int argc, char **argv) {
             for (unsigned i = 2; i < 512; i++) failed += p.bind(h, A + i * 4096ull, 4096) != 0; CHECK(!failed && asked == before + 510 * one, "%d requests for memory for 510 binds, one needs %d", asked - before, one);
         }
         uid = 0; unload(d); IOService::screens.clear();
+    }
+    SECTION("what a program's calls did is in the registry: waits that ended too late, naps, spinning, polls, the lock");
+    {
+        Fresh f; auto *d = load();
+        {
+            Program p(d); p.vm(); p.bind(p.bo(4096), 0x10000, 4096); const uint32_t s = p.sync(); const int c = p.channel(true);
+            auto get = [&](const char *key, bool second = false) {
+                clockNs += 1100000000; p.wait(s, 0, 0);                  // the next call shows it; this one counts as a poll
+                auto *line = (OSString *)p.u->getProperty("AnathemaXeCalls"); if (!line) return -1ll;
+                const std::string t = line->s; CHECK(t.rfind("321 a program: ", 0) == 0, "whose line is it: %s", t.c_str());
+                size_t at = t.find(std::string(" ") + key + "="); if (at == std::string::npos) return -2ll; if (second) at = t.find('/', at); else at = t.find('=', at);
+                return (long long)atoll(t.c_str() + at + 1); };
+            CHECK(get("bind") == 1 && get("mem") == 1 && !get("exec") && !get("late") && !get("naps"), "the start");
+            const long long waits = get("wait"), us = get("wait", true), polls = get("poll"), nap = get("nap_us"), spin = get("spin_us");
+            CHECK(p.wait(s, 99, 30000000) == kIOReturnTimeout, "a wait for nothing");            // 0.4 ms spinning, then naps
+            CHECK(get("late") == 1 && get("wait", true) - us >= 30000, "a wait that ended too late is not there: %lld late, %lld us", get("late"), get("wait", true) - us);
+            CHECK(get("nap_us") - nap >= 29000 && get("naps") >= 20, "its naps: %lld us, %lld", get("nap_us") - nap, get("naps"));
+            CHECK(get("spin_us") - spin >= 400 && get("spin_us") - spin < 1500, "its spinning: %lld us", get("spin_us") - spin);
+            CHECK(get("wait") > waits && get("poll") > polls && !get("brief"), "polls"); p.wait(s, 98, 500000); CHECK(get("brief") == 1 && get("late") == 2, "a brief wait");
+            f.c.took = 3000000; const long long spun = get("spin_us"), napped = get("nap_us"); const int c2 = p.channel(true);   // the other channel's job is on the engine
+            CHECK(!p.exec(c, s, 1) && !p.exec(c2, s, 2), "jobs"); CHECK(get("exec") == 2 && get("exec", true) >= 2900, "jobs: %lld, %lld us", get("exec"), get("exec", true));
+            CHECK(get("spin_us") - spun + get("nap_us") - napped >= 2900, "the wait for another job: %lld us", get("spin_us") - spun + get("nap_us") - napped);
+        }
+        unload(d);
     }
     CHECK(pages.empty(), "%zu pages left", pages.size());
     printf(bad ? "AnathemaXe: %d FAILED\n" : "AnathemaXe: ok\n", bad); return bad != 0;

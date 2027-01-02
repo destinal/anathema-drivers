@@ -46,6 +46,9 @@ struct Sim {
 		wilds++;
 		return wildKind == 0 ? (uint32_t)(wildSeed >> 20) : wildKind == 1 ? 0 : wildKind == 2 ? ~0u : wildKind == 4 ? v : before;
 	}
+	// An engine with an empty ring that still isn't as the books have it (a MacBookAir7,2, 2027-01-01): so many stops of the ring without the idle bit; so many writes of 0 to the head that don't stick
+	int noIdle = 0, headStays = 0; bool idleMissed = false;
+	unsigned acted = 0;                             // how often the driver met these
 	uint32_t bb = 0;
 	bool bbGG = false;                              // the batch comes from the GGTT
 	// the execution units: what the last job left in the registers of each thread and in both halves of local memory, and whose it is
@@ -103,6 +106,7 @@ struct Sim {
 		audit("directory loaded");
 	}
 	bool idle() { return dead || t < tailUntil ? false : (!(reg[RING_CTL] & 1) || (!inBatch && reg[RING_HEAD] == reg[RING_TAIL])); }
+	int saveStuck = 0, loadStuck = 0;               // so many times it hangs while a client's registers are saved (half of the image is written) or loaded
 	void image(uint32_t page, bool save)
 	{
 		uint32_t *d = gg(page << 12);
@@ -211,8 +215,10 @@ struct Sim {
 		case OP_SET_CONTEXT:
 			a = next();
 			if (user) { privileged++; break; }
+			if (saveStuck && ctx && a & MI_RESTORE_INHIBIT && ctx != a >> 12) { saveStuck--; acted++; image(ctx, true); gg(ctx << 12)[0] = 0; gg(ctx << 12)[10] = 0xdeadbeef; dead = true; break; }
 			if (ctx) image(ctx, true);
 			ctx = a >> 12;
+			if (loadStuck && !(a & MI_RESTORE_INHIBIT)) { loadStuck--; acted++; dead = true; break; }
 			if (!(a & MI_RESTORE_INHIBIT)) image(ctx, false); else { surfBase = dynBase = insBase = desc = curbe = 0xbad00000; vfe = media = false; }       // nobody may count on what was there
 			break;
 		default: printf("  unknown command %08x\n", c); dead = true;
@@ -223,7 +229,11 @@ struct Sim {
 		if (r >= GSM) return gtt[(r - GSM) / 4];
 		if (!duped && r < GT_DOMAIN_END && r != GDRST && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine read");
 		step();
-		if (r == RING_MI_MODE) return (reg[r] & 0xffff & ~MODE_IDLE) | (idle() || (reg[r] & STOP_RING && !dead) ? MODE_IDLE : 0);
+		if (r == RING_MI_MODE) {
+			bool is = idle() || (reg[r] & STOP_RING && !dead);
+			if (is && noIdle) { is = false; idleMissed = true; acted++; }
+			return (reg[r] & 0xffff & ~MODE_IDLE) | (is ? MODE_IDLE : 0);
+		}
 		if (r == RING_INSTDONE) return ~1u & ~(spawner ? (uint32_t)INSTDONE_SPAWNER : 0);
 		if (r == RING_ACTHD) return inBatch ? bb : reg[RING_HEAD];
 		return reg[r];
@@ -254,6 +264,8 @@ struct Sim {
 		if (r == RING_INSTPM && v & SYNC_FLUSH) { if (!idle() && !(reg[RING_MI_MODE] & STOP_RING)) bad("sync flush on a busy ring"); tlb.clear(); v &= ~(SYNC_FLUSH | TLB_INVALIDATE); }
 		if (r == PP_DIR_BASE) { if (reg[RING_CTL] & 1) bad("directory loaded with the ring on"); if (ctx && ctx != (BORDER + 1024)) bad("directory loaded while a client's registers are live"); loadDir(v); return; }
 		if (r == RING_START && reg[RING_CTL] & 1) bad("ring moved while on");
+		if (r == RING_CTL && !(v & 1) && idleMissed) { idleMissed = false; noIdle--; }
+		if (r == RING_HEAD && !v && reg[r] && headStays) { headStays--; acted++; return; }
 		if (r == RING_CTL && v & 1 && !(reg[r] & 1)) for (uint32_t k = BORDER + HGT_GUARD; k < HGT_GGTT_END; k++) if (!(gtt[k] & 1)) { gone("in the global table when the ring starts", k); break; }
 		reg[r] = v;
 	}

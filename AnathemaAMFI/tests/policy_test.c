@@ -16,7 +16,11 @@ struct cs_blob { const uint8_t *sb, *cd; size_t len; unsigned int flags, categor
 int anx_screen_check_open_service(void *c, void *s, unsigned int t) { (void)c; (void)s; (void)t; return 0; }      /* screen.cpp: screen_test.c has its rules */
 int anx_screen_check_open(void *c, void *s, unsigned int t) { (void)c; (void)s; (void)t; return 0; }
 static uint8_t no_hash[20], listed_hash[20] = {1};
-const uint8_t *csblob_get_cdhash(struct cs_blob *b) { return b->len == 1 ? listed_hash : no_hash; } /* length 1: the made-up listed program */
+static struct cs_blob *bound_blob;
+static uint8_t bound_hash[20];
+const uint8_t *csblob_get_cdhash(struct cs_blob *b) {
+    return b == bound_blob ? bound_hash : b->len == 1 ? listed_hash : no_hash; /* length 1: the made-up listed program */
+}
 int csblob_get_platform_binary(struct cs_blob *b) { return !!(b->flags & 0x04000000u); }
 static struct cs_blob *self_blob, *file_blob;
 static uint64_t file_at;
@@ -82,7 +86,14 @@ int csproc_hardened_runtime(struct proc *p) { (void)p; return 0; }
 int csproc_get_platform_binary(struct proc *p) { (void)p; return 0; }
 int proc_pid(struct proc *p) { (void)p; return 0; }
 void proc_name(int pid, char *b, int n) { (void)pid; if (n) b[0] = 0; }
-boolean_t PE_parse_boot_argn(const char *a, void *p, int n) { (void)a, (void)p, (void)n; return 0; }
+/* with_arg: the kernel was started with anx_tc_bound=0 */
+static int asked_bound, with_arg;
+boolean_t PE_parse_boot_argn(const char *a, void *p, int n) {
+    if (strcmp(a, "anx_tc_bound") || n != sizeof(int)) return 0;
+    asked_bound++;
+    if (with_arg) *(int *)p = 0;
+    return with_arg;
+}
 int mac_policy_register(struct anx_policy_conf *c, unsigned int *h, void *x) { (void)c, (void)h, (void)x; return policy_error; }
 kern_return_t kernel_thread_start(void (*f)(void *, int), void *a, thread_t *o) { (void)o; if (!thread_error) f(a, 0); return thread_error; }
 void thread_deallocate(thread_t t) { (void)t; }
@@ -141,6 +152,105 @@ static void screen_hears(const char *what, int thread, int policy, int want) {
     screen_told = told_first = expected_first = 0, screen_error = -1, thread_error = thread, policy_error = policy;
     anx_amfi_register();
     CHECK(expected_first && screen_told == 1 && screen_error == want && told_first == !thread, "%s: told %d times, error %d", what, screen_told, screen_error);
+}
+
+/* A program of the trust list with its entitlements in both forms, made here: the CodeDirectory (and so the cdhash that is
+ * listed) has the hashes of `xml` and `der`; the signature then carries `xml2` and `der2`, as a changed copy would. */
+static uint32_t put32(uint8_t *p, uint32_t v) { p[0] = v >> 24, p[1] = v >> 16, p[2] = v >> 8, p[3] = v; return v; }
+static size_t put_xml(uint8_t *b, const char *key, const char *value) {
+    int n = sprintf((char *)b + 8, "<plist version=\"1.0\"><dict><key>%s</key><%s/></dict></plist>", key, value);
+    put32(b, 0xfade7171);
+    return put32(b + 4, 8 + (uint32_t)n);
+}
+static size_t put_der(uint8_t *b, const char *key, int value) {
+    size_t k = strlen(key), n = 8;
+    put32(b, 0xfade7172);
+    b[n++] = 0x70, b[n++] = (uint8_t)(k + 12);          /* [APPLICATION 16] { 1, dict } */
+    b[n++] = 2, b[n++] = 1, b[n++] = 1;
+    b[n++] = 0xb0, b[n++] = (uint8_t)(k + 7);
+    b[n++] = 0x30, b[n++] = (uint8_t)(k + 5);
+    b[n++] = 0x0c, b[n++] = (uint8_t)k;
+    memcpy(b + n, key, k), n += k;
+    b[n++] = 1, b[n++] = 1, b[n++] = value ? 0xff : 0;
+    return put32(b + 4, (uint32_t)n);
+}
+enum { LISTED = 1, TWICE = 2, NO_SLOTS = 4, OTHER_CD = 8, PLATFORM = 16,
+       SX = 32, SD = 64,   /* the CodeDirectory has the hash of an XML, of a DER copy */
+       HX = 128, HD = 256, /* the signature carries one */
+       BOTH = SX | SD | HX | HD, EMPTY = 512, CUT = 1024 };
+static void bound(const char *what, int how, const char *key, const char *xv, int dv, const char *xv2, int dv2, int want) {
+    static uint8_t sb[4096], entry[ANX_TC_ENTRY];
+    const struct anx_tc was = anx_tc;
+    uint8_t x[512], d[512], x2[512], d2[512], full[32], *cd = sb + 12 + 4 * 8;
+    size_t xn = put_xml(x, key, xv), dn = put_der(d, key, dv), x2n = put_xml(x2, key, xv2), d2n = put_der(d2, key, dv2), at;
+    struct cs_blob b = {sb, cd, 0, 0x2, 0};
+    unsigned int flags = 2, signer = 0, count = 0;
+    int unbound = anx_tc_unbound, e;
+    char *desc = 0;
+    size_t desc_len = 0, cd_n = 44 + 7 * 32;
+    if (how & EMPTY) { /* a blob with nothing in it: 8 bytes of header */
+        xn = x2n = put32(x + 4, 8), put32(x2 + 4, 8);
+    }
+    memset(sb, 0, sizeof sb), memset(entry, 0, sizeof entry);
+    put32(cd, 0xfade0c02), put32(cd + 4, (uint32_t)cd_n), put32(cd + 8, 0x20001), put32(cd + 16, (uint32_t)cd_n);
+    put32(cd + 24, how & NO_SLOTS ? 2 : 7), cd[36] = 32, cd[37] = 2;
+    if (how & SX) anx_sha256(x, xn, cd + cd_n - 5 * 32);
+    if (how & SD) anx_sha256(d, dn, cd + cd_n - 7 * 32);
+    at = 12 + 4 * 8 + cd_n;
+#define SLOT(type, off) (put32(sb + 12 + count * 8, type), put32(sb + 16 + count * 8, (uint32_t)(off)), count++)
+    SLOT(0, cd - sb);
+    if (how & HX) memcpy(sb + at, x2, x2n), SLOT(5, at), at += x2n;
+    if (how & HD) memcpy(sb + at, d2, d2n), SLOT(7, at), at += d2n;
+    if (how & TWICE) memcpy(sb + at, x, xn), SLOT(5, at), at += xn;
+    put32(sb, 0xfade0cc0), put32(sb + 4, (uint32_t)at), put32(sb + 8, count), b.len = at;
+    anx_sha256(cd, cd_n, full), memcpy(bound_hash, full, 20), bound_blob = &b;
+    if (how & CUT) put32(sb + at - d2n + 4, (uint32_t)d2n + 64); /* the last copy says it is longer than the signature */
+    if (how & OTHER_CD) bound_hash[3] ^= 1;
+    memcpy(entry, bound_hash, 20), entry[21] = ANX_TC_FLAG_M27AOT;
+    if (how & LISTED) anx_tc.entries = entry, anx_tc.count = 1;
+    e = anx_vnode_check_signature(0, 0, ANX_CPU_TYPE_X86_64, &b, &flags, &signer, 0, 0, &desc, &desc_len);
+    CHECK(!!(flags & 0x04000000u) == want, "%s: flags %x, error %d", what, flags, e);
+    CHECK(!want || !e, "%s: error %d", what, e);
+    CHECK(anx_tc_unbound - unbound == (!want && (how & LISTED)), "%s: counted %d", what, anx_tc_unbound - unbound);
+    if (how & PLATFORM) CHECK(e == (want ? 0 : EPERM), "%s: claims a platform key, error %d", what, e);
+    free(desc), desc = 0, data = 0;
+    bound_blob = 0, anx_tc = was;
+}
+static void bound_all(void) {
+    static const char K[] = "com.apple.private.tcc.allow", O[] = "com.apple.security.app-sandbox";
+    const int was = anx_rules_platform_mark;
+    anx_rules_platform_mark = 1;
+    bound("listed, both copies as signed", LISTED | BOTH, K, "true", 1, "true", 1, 1);
+    bound("not in the list", BOTH | PLATFORM, K, "true", 1, "true", 1, 0);
+    bound("listed, no entitlements at all", LISTED, K, "true", 1, "true", 1, 1);
+    bound("listed, no entitlements, no slots for them", LISTED | NO_SLOTS, K, "true", 1, "true", 1, 1);
+    bound("listed, XML only, as signed", LISTED | SX | HX, K, "true", 1, "true", 1, 1);
+    bound("listed, DER only, as signed", LISTED | SD | HD, K, "true", 1, "true", 1, 1);
+    bound("listed, an empty XML copy as signed", LISTED | BOTH | EMPTY, K, "true", 1, "true", 1, 1);
+    bound("listed, an empty XML copy nobody signed", LISTED | HX | SD | HD | EMPTY, O, "true", 1, "true", 1, 0);
+    bound("XML altered", LISTED | BOTH | PLATFORM, K, "false", 0, "true", 0, 0);
+    bound("DER altered", LISTED | BOTH, O, "true", 1, "true", 0, 0);
+    bound("both altered", LISTED | BOTH | PLATFORM, K, "false", 0, "true", 1, 0);
+    bound("XML put in", LISTED | HX | SD | HD | PLATFORM, K, "true", 1, "true", 1, 0);
+    bound("DER put in", LISTED | SX | HX | HD, O, "true", 1, "true", 1, 0);
+    bound("XML put in, no slot for it", LISTED | HX | NO_SLOTS, O, "true", 1, "true", 1, 0);
+    bound("XML taken out", LISTED | SX | SD | HD, O, "true", 1, "true", 1, 0);
+    bound("DER taken out", LISTED | SX | HX | SD, O, "true", 1, "true", 1, 0);
+    bound("XML twice", LISTED | BOTH | TWICE, O, "true", 1, "true", 1, 0);
+    bound("DER longer than the signature", LISTED | BOTH | CUT, O, "true", 1, "true", 1, 0);
+    bound("listed hash isn't this CodeDirectory's", LISTED | BOTH | OTHER_CD, O, "true", 1, "true", 1, 0);
+    /* the boot argument that turns the check off: heard by the build made for comparing, unknown to the one users get */
+    with_arg = 1, anx_amfi_register(), with_arg = 0;
+    anx_rules_platform_mark = 1;
+#ifdef ANX_TEST_TC_BOUND
+    CHECK(asked_bound, "the test build did not ask for anx_tc_bound");
+    bound("anx_tc_bound=0, test build: an altered copy keeps the mark", LISTED | HX | SD | HD, O, "true", 1, "true", 1, 1);
+    anx_tc_bound = 1;
+#else
+    CHECK(!asked_bound, "the build for users asks for anx_tc_bound");
+    bound("anx_tc_bound=0, build for users: an altered copy loses the mark", LISTED | HX | SD | HD, O, "true", 1, "true", 1, 0);
+#endif
+    anx_rules_platform_mark = was;
 }
 
 int main(int argc, char **argv) {
@@ -284,6 +394,7 @@ int main(int argc, char **argv) {
         CHECK(!anx_proc_check_get_task(0, 0, 0) && anx_taskport_seen == 20 && tp_rele == 21, "a process that is gone");
         anx_taskport_log = 0, self_blob = 0, me = 0;
     }
+    bound_all();
     printf("policy: exec hook, %d failures\n", fails);
     return fails != 0;
 }

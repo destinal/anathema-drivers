@@ -655,7 +655,7 @@ static bool pciArgsOk(IOPCIDevice *d, uint32_t off, int width, const char *what)
     return false;
 }
 
-uint32_t mk_pci_read(mk_pci *p, uint32_t off, int width)
+static uint32_t pciRead(mk_pci *p, uint32_t off, int width, bool untold)
 {
     IOPCIDevice *d = (IOPCIDevice *)p;
     if (!pciArgsOk(d, off, width, "read")) return ~0u;
@@ -666,11 +666,14 @@ uint32_t mk_pci_read(mk_pci *p, uint32_t off, int width)
     default: v = d->configRead32((IOByteCount)off); break;
     }
     // 0xbc and 0xc0 are the mailbox through which RM reads the card's UUID (src/nvos/gpu.c): the record goes into reports, that must not
-    const bool uuid = off >= 0xbc && off < 0xc4;
+    const bool uuid = untold || (off >= 0xbc && off < 0xc4);
     mk_trace("pci rd%d %02x:%02x.%x +0x%03x = 0x%x%s", width * 8, d->getBusNumber(), d->getDeviceNumber(),
              d->getFunctionNumber(), off, uuid ? 0 : v, uuid ? " (value left out)" : "");
     return v;
 }
+
+uint32_t mk_pci_read(mk_pci *p, uint32_t off, int width) { return pciRead(p, off, width, false); }
+uint32_t mk_pci_read_untold(mk_pci *p, uint32_t off) { return pciRead(p, off, 4, true); }
 
 void mk_pci_write(mk_pci *p, uint32_t off, uint32_t val, int width)
 {

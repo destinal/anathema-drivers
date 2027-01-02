@@ -513,6 +513,32 @@ static int anx_other_code_attach(struct vnode *vp, struct cs_blob *blob, unsigne
     return anx_ents_refusal(vp, blob, "claims the restricted entitlement ", key, EPERM, fatal_desc, fatal_desc_len);
 }
 
+/* A program of the trust list is trusted by the hash of its CodeDirectory. Are the entitlements beside it the ones that
+ * CodeDirectory names? If not it is a changed copy, and is judged like any program the list does not have.
+ * Nothing turns this off. A build made for comparing, -DANX_TEST_TC_BOUND, has the boot argument anx_tc_bound=0 for it;
+ * build.sh never defines that. */
+#ifdef ANX_TEST_TC_BOUND
+static int anx_tc_bound = 1;
+SYSCTL_INT(_kern, OID_AUTO, anx_tc_bound, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_bound, 0, "TEST BUILD: 0 = trust list programs keep the platform mark with any entitlements");
+#else
+#define anx_tc_bound 1
+#endif
+static int anx_tc_unbound;
+SYSCTL_INT(_kern, OID_AUTO, anx_tc_unbound, CTLFLAG_RD | CTLFLAG_LOCKED, &anx_tc_unbound, 0, "signatures of the trust list whose entitlements are not the signed ones");
+static int anx_tc_ents_bound(struct cs_blob *blob, const uint8_t *h) {
+    static const char *const why[] = {"", "signature has an odd shape", "XML entitlements are not the signed ones", "DER entitlements are not the signed ones"};
+    static int said;
+    int v = anx_tc_bound ? anx_ents_bound(csblob_get_addr(blob), csblob_get_size(blob), csblob_get_code_directory(blob), h) : ANX_EB_OK;
+    if (v == ANX_EB_OK) return 1;
+    __atomic_fetch_add(&anx_tc_unbound, 1, __ATOMIC_RELAXED);
+    if (said < 64) {
+        const char *id = csblob_get_identity(blob);
+        said++;
+        printf("AnathemaAMFI: %s is in the trust list, but its %s: treated as unlisted\n", id ? id : "(no identifier)", why[v]);
+    }
+    return 0;
+}
+
 static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct cs_blob *blob, unsigned int *cs_flags,
                                      unsigned int *signer_type, int flags, unsigned int platform, char **fatal_desc,
                                      size_t *fatal_desc_len) {
@@ -533,7 +559,7 @@ static int anx_vnode_check_signature(void *vp, void *label, int cpu_type, struct
     }
     h = csblob_get_cdhash(blob);
     f = *cs_flags;
-    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f)) {
+    if (!anx_tc_platform_mark(&anx_tc, cpu_type, h, &f) || !anx_tc_ents_bound(blob, h)) {
         return anx_other_code_attach((struct vnode *)vp, blob, cs_flags, signer_type, fatal_desc, fatal_desc_len);
     }
     *cs_flags = f;
@@ -668,6 +694,11 @@ int anx_amfi_register(void) {
      * mark; with no list loaded nothing is marked, so they keep every signature as it is, as with the mark off */
     anx_rules_platform_mark = anx_tc_platform && anx_tc.count > 0;
     PE_parse_boot_argn("anx_ents", &anx_rules_ents_object, sizeof anx_rules_ents_object);
+#ifdef ANX_TEST_TC_BOUND
+    PE_parse_boot_argn("anx_tc_bound", &anx_tc_bound, sizeof anx_tc_bound);
+    sysctl_register_oid(&sysctl__kern_anx_tc_bound);
+    printf("AnathemaAMFI: TEST BUILD, not for users: anx_tc_bound=%d\n", anx_tc_bound);
+#endif
     anx_amfi_take_over();
     {
         int v = 1;
@@ -723,6 +754,7 @@ int anx_amfi_register(void) {
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_calls);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_marked);
     sysctl_register_oid(&sysctl__kern_anx_tc_sig_odd);
+    sysctl_register_oid(&sysctl__kern_anx_tc_unbound);
     anx_screen_expect_policy();
     kern_return_t kr = kernel_thread_start(anx_register_thread, 0, &t);
     if (kr == KERN_SUCCESS) thread_deallocate(t);

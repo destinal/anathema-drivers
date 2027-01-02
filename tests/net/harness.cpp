@@ -417,6 +417,8 @@ int main(int argc, char **argv) {
 		check(!drv->probe(nub, &s) || !drv->start(nub), "anx_off=%s: the driver refuses", bootArg); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", bootArg, touched);
 		check(logged - lines == 1, "anx_off=%s: one line in the log (%u)", bootArg, unsigned(logged - lines)); bootArg = "x" DRIVER "," DRIVER "x";   // the start below must not mind these
 		check(drv->probe(nub, &s), "anx_off=%s: another driver's name", bootArg);
+		auto full = std::string(255 - strlen("," DRIVER), 'x') + "," DRIVER; bootArg = full.c_str(); lines = logged;   // last in the longest list the loader makes
+		check((!drv->probe(nub, &s) || !drv->start(nub)) && !touched && logged - lines == 1, "anx_off= with 255 characters: its last name counts");
 		drv->release(); drv = NULL; bootArg = NULL; }
 	if (getenv("REFUSE")) {   // an id this driver must leave alone although it matches; "late": it has to ask the chip first
 		regHits = cfgWrites = 0; drv = fakeDriver(); drv->init(); SInt32 s = 0; check(!(drv->probe(nub, &s) && drv->start(nub)), "start() refuses this card"); check(((!regHits && !cfgWrites) || !strcmp(getenv("REFUSE"), "late")) && !nub->isopen, "the card is left alone, only its configuration read (%u register accesses, %u configuration writes)", regHits, cfgWrites);

@@ -1,6 +1,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOTimerEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
 typedef uint64_t IOPMDriverAssertionID;         // RootDomain.h in this SDK uses these without declaring them
 typedef uint64_t IOPMDriverAssertionType;
@@ -11,6 +12,11 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "panel_light.h"
 #include "../AnathemaPlatform/panel_call.h"
 
+// xnu's IOPlatformActions: a service with this property is called while the kernel panics, on a PC once its log is written (panic_text.cpp)
+#define kPanicAction "IOPlatformPanicAction"
+
+static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
+
 class AnathemaPanelPWM : public IOService {
 	OSDeclareDefaultStructors(AnathemaPanelPWM)
 public:
@@ -19,11 +25,26 @@ public:
 	bool open;               // the registers may be touched
 	bool taken;              // AnathemaPlatform uses it
 	bool lit;
+	LightHold hold;
+	IOTimerEventSource *look;
+	PanelIO panicIO;         // the registers without our spin lock, which a stopped processor may hold
 
 	void free() override
 	{
 		if (lock) IOLockFree(lock);
 		IOService::free();
+	}
+	// One processor is left and interrupts are off: no lock, no log
+	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) override
+	{
+		if (!name || strcmp(name->getCStringNoCopy(), kPanicAction)) return IOService::callPlatformFunction(name, wait, a, b, c, d);
+		if (!open || !taken || (lit && !hold.held)) return kIOReturnSuccess;
+		PanelPWM p = pwm;
+		p.io = panicIO;
+		p.show(true);
+		lit = true;
+		hold.end();
+		return kIOReturnSuccess;
 	}
 	IOReturn callPlatformFunction(const char *name, bool wait, void *a, void *b, void *c, void *d) override
 	{
@@ -41,7 +62,9 @@ public:
 		case kPanelLightSet:
 			if (!taken) break;
 			lit = level != kPanelLightOff;
+			if (!lit) hold.dark();
 			if (lit) pwm.level = level > PanelPWM::LEVELS ? (uint32_t)PanelPWM::LEVELS : level;
+			if (lit && hold.ask(nowNS())) { look->setTimeoutMS(1); r = kIOReturnSuccess; break; }
 			r = pwm.show(lit) ? kIOReturnSuccess : kIOReturnNotResponding;
 			break;
 		case kPanelLightGet: {
@@ -58,23 +81,53 @@ public:
 		return r;
 	}
 	// macOS turns it off again itself if it wants it off: better lit for a moment than dark for good
-	void again()
+	void show() { if (open && taken) { lit = true; if (!pwm.show(true)) IOLog("AnathemaFB: panel light: the registers don't answer\n"); } }
+	void displayOff()
 	{
 		IOLockLock(lock);
-		if (open && taken) { lit = true; if (!pwm.show(true)) IOLog("AnathemaFB: panel light: the registers don't answer\n"); }
+		if (open && taken && look) hold.off();
 		IOLockUnlock(lock);
+	}
+	bool displayOn(uint64_t now, uint64_t frames)
+	{
+		IOLockLock(lock);
+		const bool waits = hold.display(now, frames);
+		if (waits) { lit = true; look->setTimeoutMS(1); }
+		else show();
+		IOLockUnlock(lock);
+		return waits;
+	}
+	LightHold::Look lookNow(uint64_t now, uint64_t frames)
+	{
+		IOLockLock(lock);
+		const LightHold::Look l = hold.look(now, frames);
+		if (l > LightHold::waits && lit) show();             // not if macOS has put it out again meanwhile
+		IOLockUnlock(lock);
+		return l;
+	}
+	bool letGo()
+	{
+		IOLockLock(lock);
+		const bool was = hold.held;
+		const bool asked = hold.askedNS != 0;
+		hold.end();
+		if (was && asked && lit) show();                     // a display that is asleep stays so
+		IOLockUnlock(lock);
+		return was && asked;
 	}
 	void close()
 	{
 		IOLockLock(lock);
 		if (open) pwm.giveBack();       // writes only if show() has
 		open = false;
+		hold.end();
+		look = nullptr;
 		IOLockUnlock(lock);
 	}
 };
 OSDefineMetaClassAndStructors(AnathemaPanelPWM, IOService)
 
-AnathemaPanelPWM *panelLightStart(IOService *on, FBHW *h, const PanelIO &io)
+AnathemaPanelPWM *panelLightStart(IOService *on, FBHW *h, const PanelIO &io, const PanelIO &panic)
 {
 	uint32_t wanted = 1;
 	PE_parse_boot_argn("anlight", &wanted, sizeof(wanted));
@@ -92,7 +145,9 @@ AnathemaPanelPWM *panelLightStart(IOService *on, FBHW *h, const PanelIO &io)
 		return nullptr;
 	}
 	IOLog("AnathemaFB: panel light: duty %u of %u, chipset %08x\n", l->pwm.firmware, l->pwm.period, pch);
+	l->panicIO = panic;
 	l->open = true;
+	l->setProperty(kPanicAction, 1000, 32);
 	l->setProperty("AnathemaPanelAdapter", (uint64_t)h->pci->getDeviceNumber() << 16 | h->pci->getFunctionNumber(), 32);
 	if (!l->attach(on)) { l->release(); return nullptr; }
 	// synchronous: the service "backlight" must have its name before anybody opens the framebuffer
@@ -100,7 +155,18 @@ AnathemaPanelPWM *panelLightStart(IOService *on, FBHW *h, const PanelIO &io)
 	return l;
 }
 
-void panelLightAgain(AnathemaPanelPWM *l) { if (l) l->again(); }
+void panelLightTimer(AnathemaPanelPWM *l, IOTimerEventSource *look)
+{
+	if (!l) return;
+	if (!look) l->letGo();
+	IOLockLock(l->lock);
+	l->look = look;
+	IOLockUnlock(l->lock);
+}
+void panelLightHold(AnathemaPanelPWM *l) { if (l) l->displayOff(); }
+bool panelLightOn(AnathemaPanelPWM *l, uint64_t now, uint64_t frames) { return l && l->displayOn(now, frames); }
+LightHold::Look panelLightLook(AnathemaPanelPWM *l, uint64_t now, uint64_t frames) { return l ? l->lookNow(now, frames) : LightHold::nothing; }
+bool panelLightRelease(AnathemaPanelPWM *l) { return l && l->letGo(); }
 
 void panelLightStop(AnathemaPanelPWM *&l)
 {

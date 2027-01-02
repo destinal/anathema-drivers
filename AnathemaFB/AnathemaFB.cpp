@@ -43,6 +43,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "../AnathemaPlatform/laptop_glue.h"      // edid_external
 #include "irq_client.h"
 #include "panel_light.h"
+#include "panic_show.h"
+#include "panic_text.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
@@ -54,6 +56,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "../shared/radeon_sleep.h"
 #include "../shared/xe_driver.h"
 #include "../shared/xe_twin.h"
+#include "../shared/twin_room.h"
 #include <sys/proc.h>
 
 // callers may be in an interrupt: no lock, each line takes its place with one atomic step. The last byte stays 0
@@ -237,6 +240,8 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
+	AnathemaPanicText *panicText;  // the kernel's panic log on this screen
+	static bool panicScreen(void *fb, PanicScreen *s);
 	AnathemaPanelPWM *light;       // Intel: a laptop panel's PWM, where ACPI has none
 	IOWorkLoop *wakeLoop;          // the one wakeLook is on, not retained
 	IOTimerEventSource *wakeLook;  // Intel, Radeon: looks at the chip all through a dark wake, in which no output may be lit
@@ -252,8 +257,15 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
 	static void flipTick(OSObject *owner, IOTimerEventSource *t);
+	IOTimerEventSource *lightTimer;                            // looks for the first new picture while the panel's light is held
+	static void lightTick(OSObject *owner, IOTimerEventSource *t);
+	bool flipsIn;                  // WindowServer's pictures come as frames here (the last thing it said before it went to sleep)
+	void lightOff();
+	void lightOn();
+	void noPicture(const char *why);
 	uint32_t irqBack;
 	uint32_t drySeen, drySaid;
+	uint32_t nobodySeen, nobodySaid;
 	uint64_t vblanks, vblankAt;    // counted in the interrupt
 	bool displayOn;                // the power state has been 2 (on) once: state 1 before that is the start, not sleep
 	void startInterrupts();
@@ -337,6 +349,7 @@ public:
 	void deskWait();
 	volatile uint64_t deskAt;      // when WindowServer opened this screen, 0: it doesn't have it (Intel)
 	int deskPid;
+	uint32_t deskLeft;             // kIntelDeskLeft
 	task_t deskTask;               // compared only
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
 	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
@@ -387,7 +400,7 @@ static IOLock *gMarksLock;              // for gMarks and gIntelTwins, below: In
 // is stale: the Metal layer sees that at its next frame, writes the pages again and clears the twin. All guarded by gMarksLock.
 struct IntelTwin { uint32_t sid, stride; uint64_t off, need; IOMemoryDescriptor *md; bool stale; };
 struct IntelShown { uint32_t sid; uint64_t at; };
-static IntelTwin gIntelTwins[4];
+static IntelTwin gIntelTwins[kTwinPlaces];
 static IntelShown gIntelShown[8];       // the last surfaces shown in the screen's size: only these get a twin
 static uint32_t gIntelShownNext, gIntelTwinFailed;
 static bool gIntelTwinsOff;             // the display engine does not take them: none on this boot
@@ -602,11 +615,14 @@ bool AnathemaFB::start(IOService *provider)
 		snprintf(place, sizeof place, "%x", (unsigned)hw.head);
 		setLocation(place);
 	}
-	if (hw.intel) light = panelLightStart(this, &hw, intelPanelIO(&hw));       // before the family asks for "backlight"
+	if (hw.kind == kFBIntelHSW) setProperty(kIntelDeskLeft, 0ull, 32);         // WindowServer hasn't the screen yet: AnathemaHSW finds the word or none
+	if (hw.intel) light = panelLightStart(this, &hw, intelPanelIO(&hw), intelPanelIO(&hw, true));       // before the family asks for "backlight"
+	if (!hw.head) panicText = panicTextStart(this, this, panicScreen);
 	hw.powerGoes = radeonMaySleep() && radeonSleepsOff();
 	hw.powerStays = radeonMaySleep() && !hw.powerGoes;
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
+		panicTextStop(panicText);
 		panelLightStop(light);
 		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
 		if (hw.intel) intelStop(&hw);
@@ -644,6 +660,10 @@ bool AnathemaFB::start(IOService *provider)
 	if ((hw.kind == kFBIntelHSW || hasVblank()) && (flipLoop = IOWorkLoop::workLoop())) {
 		flipTimer = IOTimerEventSource::timerEventSource(this, flipTick);
 		if (flipTimer && flipLoop->addEventSource(flipTimer) == kIOReturnSuccess) flipTimer->setTimeoutMS(1000);
+		if (light && (lightTimer = IOTimerEventSource::timerEventSource(this, lightTick))) {
+			if (flipLoop->addEventSource(lightTimer) == kIOReturnSuccess) panelLightTimer(light, lightTimer);
+			else OSSafeReleaseNULL(lightTimer);
+		}
 	}
 	if (hw.kind == kFBSvga) startTools();
 	sleepWake = registerPrioritySleepWakeInterest(systemPower, this);
@@ -727,8 +747,15 @@ void AnathemaFB::virtioPlugged()
 
 void AnathemaFB::stop(IOService *provider)
 {
+	panicTextStop(panicText);
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	if (colours) colours->stop();        // before the chip lets go of the memory it shows
+	panelLightTimer(light, nullptr);
+	if (lightTimer) {                    // it uses the light
+		lightTimer->cancelTimeout();
+		flipLoop->removeEventSource(lightTimer);
+		OSSafeReleaseNULL(lightTimer);
+	}
 	panelLightStop(light);
 	stopInterrupts();
 	if (wakeLook) {
@@ -785,6 +812,11 @@ void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 	if (fb->gtStorms != fb->gtStormsSaid) {
 		fb->gtStormsSaid = fb->gtStorms;
 		if (fb->gtStormsSaid <= 8) FB_LOG("intel: the 3D interrupt didn't stop: off for a while (%u)", fb->gtStormsSaid);
+	}
+	uint32_t bits = 0, all = 0;
+	if (const uint32_t n = intelNobody(&fb->hw, &bits, &all); n != fb->nobodySeen) {
+		fb->nobodySeen = n;
+		if (fb->nobodySaid++ < 8) FB_LOG("intel: an interrupt nobody handles was switched off (%08x, %u times, %u interrupts in all)", bits, n, all);
 	}
 	if (const uint32_t dry = intelDry(&fb->hw); dry != fb->drySeen) {
 		if (fb->drySaid++ < 8) FB_LOG("intel: FIFO UNDERRUN in %u frames (%u in all)", dry - fb->drySeen, dry);
@@ -1054,7 +1086,9 @@ IOReturn AnathemaFB::unregisterInterrupt(void *interruptRef)
 {
 	for (IrqClient &c : irqClient)
 		if (interruptRef == &c) {
-			if (!c.drop(IODelay)) FB_LOG("an interrupt client was let go while its call still ran");
+			// IOFramebuffer::stop, with its two gates held: what it registered only wakes a work loop or sets a timer, needs neither
+			auto wait = [](uint32_t n) { if (n < 100) IODelay(10); else IOSleep(1); return n < 10000; };
+			if (!c.drop(wait, [](OSObject *o) { o->retain(); })) FB_LOG("an interrupt client's call doesn't end: it stays in memory");
 			return kIOReturnSuccess;
 		}
 	return IOFramebuffer::unregisterInterrupt(interruptRef);
@@ -1458,11 +1492,13 @@ void AnathemaFB::hardwareSleep()
 	if (poweredOff) return;
 	darkWakeOver("asleep again");
 	dropPicture("system sleep");       // IOFramebuffer has saved it by now
+	lightOff();
 	if (colours) colours->setAwake(false);
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
 	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	bool dark = true;
+	hw.textOnly = !managed;
 	if (hw.powerStays) dark = amdRest(&hw);
 	else if (hw.kind == kFBAmd) dark = amdSleep(&hw, hw.powerGoes) || !hw.powerGoes;
 	if (hw.intel) intelIrqEnable(&hw, false);
@@ -1482,18 +1518,66 @@ void AnathemaFB::hardwareWake(bool lit)
 	          intelFenceBack(&hw) && false;                                    // the firmware's picture, should it come back by itself
 	if (hw.intel && (ok || intelSetsModes(&hw))) intelIrqEnable(&hw, true);       // the firmware's output: only with its power there
 	poweredOff = false;
+	// The memory is black since the sleep. What is drawn in a wake in the dark is old once the display comes on; after a lit wake nothing is
+	oldPicture = !lit;
 	darkWake = !lit;
 	darkWakeAt = uptimeMS();
 	darkLooks = darkLit = 0;
-	if (lit) panelLightAgain(light);
+	if (lit) lightOn();
 	if (lit && plugTimer) plugTimer->setTimeoutMS(2000);       // pulled during the sleep: no interrupt told
+	if (lit && hw.kind == kFBAmd && refreshTimer) refreshTimer->setTimeoutMS(1);
 	if (colours) colours->setAwake(true);
 	if (colours && !lit) colours->setLit(false);
-	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH,
-	       !ok ? "NOT restored" : lit || (!hw.intel && hw.kind != kFBAmd) ? "set again" : "ready, the display stays asleep");
+	FB_LOG("wake: output %u, %ux%u %s%s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH,
+	       !ok ? "NOT restored" : lit || (!hw.intel && hw.kind != kFBAmd) ? "set again" : "ready, the display stays asleep", lit ? "" : ", a wake in the dark");
 	if (!lit && wakeLook) wakeLook->setTimeoutMS(1);
 	if (!lit && darkTimer) darkTimer->cancelTimeout();
 	if (lit && !ok && darkTimer && intelDark(&hw)) darkTimer->setTimeoutMS(2000);      // without a WindowServer nobody else asks for it again
+}
+
+// The panel's light is held back only for a WindowServer whose pictures can be counted. Drawing with the processor can't be
+// Panic context (panic_show.h). Not for virtio-gpu and VMware's card: there the host shows a picture only when it is asked through a queue
+bool AnathemaFB::panicScreen(void *p, PanicScreen *s)
+{
+	AnathemaFB *fb = (AnathemaFB *)p;
+	FBHW *h = &fb->hw;
+	if (fb->poweredOff || fb->darkAt || !fb->fFrameBuffer) return false;
+	switch (h->kind) {
+	case kFBBochs: break;                                    // has one screen
+	case kFBIntelHSW: if (!intelPanicHome(h)) return false; break;
+	case kFBIntelGen12: if (!gen12PanicHome(h)) return false; break;
+	case kFBAmd: if (!amdPanicHome(h)) return false; break;
+	default: return false;
+	}
+	volatile uint8_t *at = h->picture ? h->picture : (volatile uint8_t *)fb->fFrameBuffer;
+	if (fb->shadow) at = (volatile uint8_t *)fb->hw.apertureMap->getVirtualAddress();    // Gen12: fFrameBuffer is only copied to the screen by a timer
+	*s = PanicScreen{at, h->stride, h->modes[h->curMode].srcW, h->modes[h->curMode].srcH, h->picture != nullptr};
+	return (uint64_t)s->stride * s->h <= h->surfMax;
+}
+
+void AnathemaFB::lightOff() { if (flipsIn) panelLightHold(light); }
+
+void AnathemaFB::lightOn()
+{
+	if (panelLightOn(light, uptimeNS(), intelFlipFrames(&hw))) FB_LOG("output %u: the panel stays dark until there is a new picture", hw.head);
+}
+
+void AnathemaFB::lightTick(OSObject *owner, IOTimerEventSource *t)
+{
+	AnathemaFB *fb = (AnathemaFB *)owner;
+	switch (panelLightLook(fb->light, uptimeNS(), intelFlipFrames(&fb->hw))) {
+	case LightHold::nothing: break;
+	case LightHold::waits: t->setTimeoutMS(4); break;
+	case LightHold::picture: FB_LOG("output %u: a new picture, the panel is lit", fb->hw.head); break;
+	case LightHold::limit: FB_LOG("output %u: no new picture since the display was asked for: lit without", fb->hw.head); break;
+	}
+}
+
+// Software draws from now on, or nobody does: text may come at any moment
+void AnathemaFB::noPicture(const char *why)
+{
+	flipsIn = false;
+	if (panelLightRelease(light)) FB_LOG("output %u: %s, the panel is lit", hw.head, why);
 }
 
 // What macOS drew stays in the memory while the display is off, and the wake shows it until WindowServer has drawn again. It
@@ -1502,6 +1586,7 @@ void AnathemaFB::hardwareWake(bool lit)
 void AnathemaFB::dropPicture(const char *when)
 {
 	if (!fFrameBuffer || poweredOff || !cardAnswers()) return;
+	if (hw.kind == kFBAmd) return;     // hw_amd.cpp blackens it in steps and keeps the lamp off: at once it takes up to 2 s here
 	const uint64_t bytes = (uint64_t)hw.stride * hw.modes[hw.curMode].srcH, t0 = uptimeNS();
 	const uint64_t done = paintBlack(hw.picture ? hw.picture : (volatile uint8_t *)fFrameBuffer, bytes, uptimeNS);
 	// others write this memory uncached: no line may stay behind in a cache and come out later, over what they have drawn since
@@ -1511,6 +1596,7 @@ void AnathemaFB::dropPicture(const char *when)
 	// a screen flipped to is not that memory: this one is shown again. Intel at the firmware's mode has no intelPower to do it
 	if (hw.kind == kFBVirtio) virtioPipeRelease(&hw);
 	if (hw.kind == kFBIntelHSW) intelFlipHome(&hw, true);
+	if (hw.kind == kFBIntelGen12) gen12FlipRestore(&hw);      // its output stays on: a flipped screen would be seen all through the sleep
 }
 
 // The display alone goes to sleep or wakes, the machine is awake: power state 1 or 2 of the family, or the end of a dark wake
@@ -1536,12 +1622,14 @@ void AnathemaFB::displayPower(bool on)
 		}
 	}
 	if (first && plugTimer) plugTimer->setTimeoutMS(2000);     // pulled during the sleep: no interrupt told
-	if (on && darkAt) panelLightAgain(light);
+	if (!on) lightOff();
+	else if (darkAt) lightOn();
 	darkAt = on ? 0 : darkAt ? darkAt : uptimeMS();
 	if (colours) colours->setLit(on);
 	if (hw.kind == kFBAmd) {
 		if (on) displayOn = true;
-		if (displayOn && amdPower(&hw, on)) FB_LOG("radeon: display %s", on ? "on" : "asleep");
+		if (displayOn && amdPower(&hw, on)) FB_LOG("radeon: display %s", on ? "on, lit with the first new picture" : "asleep");
+		if (on && refreshTimer) refreshTimer->setTimeoutMS(1);     // looks for it
 	}
 }
 
@@ -1574,6 +1662,7 @@ void AnathemaFB::close()
 {
 	deskAt = 0;
 	deskTask = nullptr;
+	noPicture("WindowServer is gone");
 	// The family may paint the screen black here. As at the wake (setAttribute): nothing is written to a card that is not
 	// there, a restart waited 15 s for that (VMware's card in QEMU).
 	volatile unsigned char *const picture = fFrameBuffer;
@@ -1593,7 +1682,7 @@ IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOU
 	if (desk || (type == kIOFBServerConnectType && hw.kind == kFBAmd)) deskWait();
 	const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
 	if (desk && rc == kIOReturnSuccess) { deskPid = proc_selfpid(); deskTask = task; intelMarksReset(&hw); intelFlipAsked(&hw, true); deskAt = uptimeNS(); }
-	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
+	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task, proc_selfpid());
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBSvga) svgaServer(&hw, task);
 	return rc;
 }
@@ -1622,11 +1711,21 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 		uint32_t v = (uint32_t)value, st = v & kIOWSAA_StateMask;
 		bool take = metalOn() && st <= kIOWSAA_Sleep;
 		// also when Metal went off meanwhile: software draws into its own screen, which has to be the one shown
-		if (hw.kind == kFBIntelHSW && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) intelFlipHome(&hw, true);
+		// What that screen holds is from before the first frame, the boot's text with -v: black first
+		if (hw.kind == kFBIntelHSW && st != kIOWSAA_Accelerated && st != kIOWSAA_To_Accelerated) {
+			if (intelFlipped(&hw)) dropPicture("WindowServer's frames stop");
+			intelFlipHome(&hw, true);
+			if (st != kIOWSAA_Sleep) noPicture("WindowServer draws in software");
+		} else if (hw.kind == kFBIntelHSW) flipsIn = metalOn();
 		if (hw.kind == kFBAmd) amdFlipServer(&hw, st == kIOWSAA_Accelerated || st == kIOWSAA_To_Accelerated);
 		FB_LOG("output %u: WindowServer %s%s (wsrv 0x%x, was 0x%x): %s", hw.head, st <= 5 ? names[st] : "?",
 		       (v & kIOWSAA_Transactional) ? ", transactional" : "", v, wsaa,
 		       take ? "accepted" : "left to IOFramebuffer (Metal off)");
+		if (hw.kind == kFBIntelHSW) {
+			static_assert(kIOWSAA_Accelerated == 1 && kIOWSAA_From_Accelerated == 2 && kIOWSAA_To_Accelerated == 3, "intelDeskLeft's numbers");
+			const uint32_t left = intelDeskLeft(deskLeft, st, deskPid);
+			if (left != deskLeft) setProperty(kIntelDeskLeft, (unsigned long long)(deskLeft = left), 32);
+		}
 		if (colours) colours->setFrames(take && (st == kIOWSAA_Accelerated || st == kIOWSAA_To_Accelerated));      // without Metal it says accelerated too
 		if (!take) return IOFramebuffer::setAttribute(attribute, value);
 		wsaa = v;
@@ -2090,7 +2189,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		uint64_t age = ~0ull;
 		for (auto &q : gIntelShown)
 			if (q.sid == req->sid) { absolutetime_to_nanoseconds(now - q.at, &age); break; }
-		const bool shown = age < 10000000000ull;
+		const bool room = twinRoom(gIntelTwins, gIntelShown, req->sid, now), shown = age < 10000000000ull;
 		IntelTwin *slot = nullptr, *empty = nullptr;
 		for (auto &q : gIntelTwins) {
 			if (q.sid == req->sid) slot = &q;
@@ -2101,7 +2200,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 			slot = nullptr;
 		} else if (op == 1 && usable) {
 			if (!shown) rc = kIOReturnNotReady;
-			else if (!slot && !(slot = empty)) rc = kIOReturnNoResources;
+			else if (!room || (!slot && !(slot = empty))) rc = kIOReturnNoResources;
 			else {
 				oldMd = slot->md;
 				req->md->retain();
@@ -2111,16 +2210,17 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 			rc = kIOReturnBadArgument;
 		}
 		if (!rc && usable)
-			req->state = (shown ? 1u : 0u) | (slot && !slot->stale && slot->md ? 2u : 0u);
+			req->state = (shown && room ? 1u : 0u) |     // without room: as if not shown, or every frame would be copied twice and asked for
+			              (slot && !slot->stale && slot->md ? 2u : 0u);
 		IOLockUnlock(gMarksLock);
 		if (oldMd) oldMd->release();
 		return rc;
 	}
 	if (name->isEqualTo("AnathemaFBSurfaceTwinDrop")) {
 		if (!shadow || !gMarksLock) return kIOReturnUnsupported;
-		IOMemoryDescriptor *drop[4] = {};
+		IOMemoryDescriptor *drop[kTwinPlaces] = {};
 		IOLockLock(gMarksLock);
-		for (int i = 0; i < 4; i++) {
+		for (uint32_t i = 0; i < kTwinPlaces; i++) {
 			if (!gIntelTwins[i].sid || (p1 && gIntelTwins[i].md != p1)) continue;
 			drop[i] = gIntelTwins[i].md;
 			gIntelTwins[i].md = nullptr;

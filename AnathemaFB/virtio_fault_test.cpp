@@ -7,6 +7,8 @@
 #include "../shared/tests/edid_build.h"
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/time.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 #include <functional>
@@ -850,10 +852,35 @@ static void hostGone(bool b, bool away)
 	bothDown(h, h2);
 }
 
+// How long a case may take. An endless loop is found by what it computed: on the clock alone a loaded machine ended good cases (lostawake was cut at 60 s after 17 s of computing; it needs 22).
+// The clock is for a case that waits and computes nothing.
+static int mayCompute = 60, mayLast = 300;
+static const char *running = "";
+static double onClock;
+static double clockNow(clockid_t c) { timespec t; clock_gettime(c, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static double computedBefore;
+static void tooLong(int sig)
+{
+	char b[200];
+	const double c = clockNow(CLOCK_PROCESS_CPUTIME_ID) - computedBefore, w = clockNow(CLOCK_MONOTONIC) - onClock;
+	int n = sig == SIGPROF ? snprintf(b, sizeof b, "%s: FAILED, computed %d s: an endless loop? (computed %.1f s, %.1f s on the clock)\n", running, mayCompute, c, w)
+	                       : snprintf(b, sizeof b, "%s: FAILED, %d s on the clock, blocked or starved (computed %.1f s, %.1f s on the clock)\n", running, mayLast, c, w);
+	if (write(1, b, n) != n) _exit(3);
+	_exit(2);
+}
+static void limits()
+{
+	signal(SIGPROF, tooLong); signal(SIGALRM, tooLong);
+	computedBefore = clockNow(CLOCK_PROCESS_CPUTIME_ID); onClock = clockNow(CLOCK_MONOTONIC);
+	itimerval t = {{0, 0}, {mayCompute, 0}};
+	setitimer(ITIMER_PROF, &t, nullptr);
+	alarm(mayLast);
+}
+
 static void late()
 {
 	for (int apart = 0; apart < 2; apart++) for (int times = 1; times <= 3; times++) for (int both = 0; both < 2; both++) {
-		alarm(60);                          // (each round its own time: all twelve together nearly filled main's on a loaded machine)
+		limits();                           // (each round its own time)
 		for (uint32_t step : {RES_CREATE_2D, RES_ATTACH, SET_SCANOUT}) { lateMode(TWO_D, step, times, both, apart); lateMode(FALLBACK, step, times, both, apart); }
 		lateMode(BLOB, SET_SCANOUT_BLOB, times, both, apart);
 	}
@@ -1261,10 +1288,15 @@ int main(int argc, char **argv)
 		{"refused", [] { refusedMode(false); refusedMode(true); }}, {"cleared", [] { cleared(false); cleared(true); }}, {"late", late}, {"lateflip", [] { lateFlip(false); lateFlip(true); }}, {"latefull", [] { lateFull(false); lateFull(true); }},
 		{"hostgone", [] { for (int b = 0; b < 2; b++) { hostGone(b, false); hostGone(b, true); } }}, {"rates", rates}, {"monitors", monitors}, {"oddmonitors", oddMonitors}, {"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"lostawake", [] { lostAwake(1, true); lostAwake(5, false); lostAwake(40, false); lostAwake(5, false, 0); }}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
+	// what the limits are there for (test.sh wants both to fail, each for its own reason)
+	running = only;
+	if (!strcmp(only, "endless")) { mayCompute = 1; limits(); for (volatile unsigned i = 0;; i = i + 1) {} }
+	if (!strcmp(only, "blocked")) { mayLast = 2; limits(); for (;;) pause(); }
 	for (auto &x : t) {
 		if (*only && strcmp(only, x.n)) continue;
 		int b = kit::bad;
-		alarm(60);                          // (an endless loop: the clock above does not stop it)
+		running = x.n;
+		limits();
 		x.f();
 		printf("%s: %s\n", x.n, kit::bad == b ? "ok" : "FAILED");
 	}

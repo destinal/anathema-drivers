@@ -23,9 +23,48 @@ struct Buf {
 };
 static HgtSpace *open(Rig &r) { int e; HgtSpace *s = hgtOpen(r.h.get(), &e); if (!s) { printf("open: %d\n", e); exit(1); } return s; }
 
-int main(int argc, char **)
+static const uint32_t LATE = HGT_JOB_MS * 1000 - 100000;       // us: a job just under the limit
+int main(int argc, char **argv)
 {
 	bool v = argc > 1;
+	// The engine doesn't come to rest as the books have it, though its ring is empty: nobody did anything wrong, so nobody loses anything, however often it happens. A client that hangs is found all the same
+	for (int what = 0; what < 2; what++) for (int times : {1, 3, 1 << 30}) for (int way = 0; way < 3; way++) for (uint32_t clients = 2; clients <= 3; clients++) {
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *c[3] = {};
+		{ std::unique_ptr<Buf> b[3]; for (uint32_t i = 0; i < clients; i++) { c[i] = open(r); b[i].reset(new Buf(r, c[i], 0x10000, 1)); b[i]->store(0x10800, 1); b[i]->go(&q); r.run(); r.s.gpr[2] = 100 + i; }
+		  const HgtStats was = h->st; int &plant = what ? r.s.headStays : r.s.noIdle; plant = times; const unsigned met = r.s.acted;
+		  int right = 0; for (uint32_t n = 2; n < 10; n++) for (uint32_t i = 0; i < clients; i++) {
+			b[i]->at = 0; b[i]->store(0x10800, n); b[i]->put({MI(OP_SRM, 1), 0x2608, 0x10804}); b[i]->go(&q); r.run(); right += b[i]->p()[512] == n && b[i]->p()[513] == 100 + i;
+			if (way == 1) for (const uint64_t end = r.s.t + 50000000; r.s.t < end;) { r.s.t += hgtNextLook(h, r.s.t, h->irq) * 1000ull; hgtPump(h); }
+			if (way == 2 && n % 4 == 1) { hgtSleep(h); if (hgtWake(h) != HGT_OK) right = -1000; } }
+		  const uint64_t quirks = what ? h->st.headAgain + h->st.headStuck : h->st.noIdle - was.noIdle;
+		  if (v) printf("  %s, %d times, way %d, %u clients: met %u times, seen %lu, resets %lu, right %d\n", what ? "the head doesn't go to 0" : "no idle bit", times, way, clients, r.s.acted - met, quirks, h->st.resets - was.resets, right);
+		  CHECK(right == 8 * (int)clients && r.s.acted > met && quirks && (times > 3 || (quirks <= (uint32_t)times && !h->st.headStuck)) && !h->st.hangs && !h->st.endedFor && !h->lost);
+		  for (uint32_t i = 0; i < clients; i++) CHECK(!c[i]->dead && !c[i]->hangs);
+		  if (way == 0) { b[0]->at = 0; b[0]->put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); b[0]->go(&q); b[1]->at = 0; b[1]->store(0x10800, 77); b[1]->go(&q); r.run(); CHECK(c[0]->dead && !c[1]->dead && h->st.hangs == 1 && b[1]->p()[512] == 77); }
+		  plant = 0; }
+		for (uint32_t i = 0; i < clients; i++) hgtClose(h, c[i]);
+		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+	}
+	// It hangs while a client's registers are saved (half of the image is written then) or loaded. Nobody has an unfinished job: everybody keeps its device and comes back with registers of its own
+	for (int load = 0; load < 2; load++) for (int times : {1, load ? 2 : 3, 1 << 30}) for (int sleeps = 0; sleeps < 2; sleeps++) for (int n = 2; n <= 3; n++) {
+		Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *c[3] = {}; const int was = fails; const bool all = load && times > 3;
+		for (int i = 0; i < n; i++) c[i] = open(r);
+		{ std::unique_ptr<Buf> b[3]; for (int i = 0; i < n; i++) b[i].reset(new Buf(r, c[i], 0x10000, 1));
+		  for (int k = 0; k < 2; k++) for (int i = 0; i < n; i++) { b[i]->store(0x10800, 1); b[i]->go(&q); r.run(); if (!k) r.s.gpr[2] = 0x100 + i; }
+		  const HgtStats st = h->st; const uint64_t from = r.s.t; int &left = load ? r.s.loadStuck : r.s.saveStuck; left = times;
+		  for (uint32_t k = 0; k < 4; k++) { for (int i = 0; i < n; i++) { b[i]->store(0x10800, 10 * k + i); b[i]->put({MI(OP_SRM, 1), 0x2608, 0x10804}); b[i]->go(&q); r.run(); if (!all) CHECK(b[i]->p()[512] == 10 * k + i && b[i]->p()[513] == 0x100u + i); }
+		    if (sleeps && k % 2) { hgtSleep(h); CHECK(hgtWake(h) == HGT_OK); } }
+		  const unsigned met = times - left, asleep = sleeps ? 2 : 0; left = 0;
+		  CHECK(met && (times > 3 || met == (unsigned)times));
+		  if (load) CHECK(h->st.loadAgain - st.loadAgain == met);
+		  else CHECK(h->st.outKept - st.outKept <= met && h->st.outKept - st.outKept + asleep >= met && h->st.putBack - st.putBack <= met && h->st.putBack - st.putBack + n >= met);
+		  for (int i = 0; i < n; i++) CHECK(all ? c[i]->dead || h->lost : !c[i]->dead && !c[i]->hangs);
+		  if (!all) CHECK(!h->st.hangs && !h->st.endedFor && !h->lost); else CHECK(r.s.t - from < 6000000000); }
+		for (int i = 0; i < n; i++) hgtClose(h, c[i]);
+		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
+		if (fails != was) printf("  ^ %s hangs %d times, %s, %d clients\n", load ? "the loading" : "the saving", times, sleeps ? "asleep between" : "awake", n);
+	}
+	if (argc > 1 && !strcmp(argv[1], "stops")) { puts(fails ? "FAIL" : "stops ok"); return fails != 0; }
 	{   // bring-up, the ring's own store, and nothing left behind
 		Rig r(v);
 		CHECK(!r.rc);
@@ -240,7 +279,7 @@ int main(int argc, char **)
 		if (ms) { r.s.wildKind = kind; r.s.wildAll = true; r.s.wildIn = 1; r.s.wildFrom = t0 + 1000000000ull; r.s.wildUntil = r.s.wildFrom + ms * 1000000ull; }
 		r.run(); const uint64_t took = (r.s.t - t0) / 1000000;
 		if (v) printf("  endless, silent for %u ms: over after %lu ms, dead %d %d\n", ms, took, a->dead, b->dead);
-		CHECK(a->dead && !b->dead && cb.p()[512] == 2 && r.h->st.hangs == 1 && took >= 2900 + ms && took < 3500 + ms && !r.h->lost && !r.s.violations);
+		CHECK(a->dead && !b->dead && cb.p()[512] == 2 && r.h->st.hangs == 1 && took >= r.h->jobMs - 100 + ms && took < r.h->jobMs + 500 + ms && !r.h->lost && !r.s.violations);
 	}
 	const uint32_t only = getenv("SEED") ? atoi(getenv("SEED")) : 0, rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 30;
 	for (uint32_t first : {58u, 6u}) {       // silences of 0 to 4 s at any moment between two programs that take turns, one more program opened in the middle of some. These two seeds soon notice when a part of it is missing; others: SEED, ROUNDS
@@ -329,8 +368,8 @@ int main(int argc, char **)
 	}
 	{   // how long a job may keep the engine: by time, and by whether somebody else waits
 		struct { uint32_t turns, groups; bool other; uint32_t from, to; bool stopped; } t[] = {
-			{0, 140, true, 3000, 3030, true}, {0, 140, false, 10000, 10050, true}, {0, 1000, true, 3000, 3030, true}, {0, 1000, false, 10000, 10050, true},
-			{400000, 140, true, 400, 420, false}, {1900000, 140, false, 1900, 1920, false}, {2900000, 1000, true, 2900, 2930, false}, {9000000, 1000, false, 9000, 9030, false},
+			{0, 140, true, HGT_JOB_MS, HGT_JOB_MS + 30, true}, {0, 140, false, 10000, 10050, true}, {0, 1000, true, HGT_JOB_MS, HGT_JOB_MS + 30, true}, {0, 1000, false, 10000, 10050, true},
+			{400000, 140, true, 400, 420, false}, {1900000, 140, false, 1900, 1920, false}, {LATE, 1000, true, LATE / 1000, LATE / 1000 + 30, false}, {9000000, 1000, false, 9000, 9030, false},
 		};
 		for (auto &x : t) {
 			Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
@@ -345,7 +384,7 @@ int main(int argc, char **)
 	}
 	{   // a program that exits or is killed with one long dispatch on the engine: a dispatch can't be interrupted, so it gets the time that a living program's job has. No reset for it, and nobody else loses anything
 		struct { uint32_t turns; bool other; uint32_t ran, from, to; bool stopped; } t[] = {      // ran: ms before it leaves; from, to: ms from there
-			{2000000, false, 10, 1980, 2010, false}, {2000000, true, 10, 1980, 2010, false}, {6000000, false, 4000, 1990, 2020, false}, {0, false, 10, 3000, 3030, true}, {0, true, 10, 2980, 3010, true}, {0, true, 2500, 490, 520, true}, {0, false, 9000, 990, 1010, true},
+			{2000000, false, 10, 1980, 2010, false}, {2000000, true, 10, 1980, 2010, false}, {6000000, false, 4000, 1990, 2020, false}, {0, false, 10, 3000, 3030, true}, {0, true, 10, HGT_JOB_MS - 20, HGT_JOB_MS + 10, true}, {0, true, HGT_JOB_MS - 500, 490, 520, true}, {0, false, 9000, 990, 1010, true},
 		};
 		for (auto &x : t) {
 			Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
@@ -395,23 +434,23 @@ int main(int argc, char **)
 		  CHECK(worst < 16000000); r.run(); CHECK(a->good == 60); }
 		hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
-	{   // a user's account: two jobs stopped after 3 s while others wait, then its programs get 100 ms, or twice what their long jobs took. Nobody is refused, no other user notices, and it wears off
+	{   // a program's account: two jobs stopped at the limit while others wait and what else was unexpected, then it gets 100 ms, or twice what its long jobs took. Nobody is refused, nobody else notices, and it wears off
 		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; h->unchecked = false; uint32_t pid = 100;
 		HgtSpace *ws = hgtOpen(h, &e, {88, 88, {88}}), *user2 = hgtOpen(h, &e, {5, 502, {1}}), *calm = hgtOpen(h, &e, {6, 501, {2}}), *known = hgtOpen(h, &e, {7, 501, {3}});
 		auto job = [&](HgtSpace *a, uint32_t us, HgtSpace *waits) { const uint64_t t0 = r.s.t; bool sent = false; { Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, waits, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); CHECK(!c.go(&q));
 			for (int i = 0; i < 200000 && !hgtIdle(h); i++) { hgtPump(h); if (!sent && h->cur == a && h->issued != h->done) { w.store(0x30800, 1); sent = !w.go(&q); } r.s.t += 500000; } } return (r.s.t - t0) / 1000000; };
-		auto fresh = [&](uint32_t uid, uint32_t us, bool *stopped) { HgtSpace *a = hgtOpen(h, &e, {++pid, uid, {(uint8_t)pid}}); CHECK(a); const uint64_t ms = job(a, us, ws); *stopped = a->dead; hgtClose(h, a); return ms; };
+		const uint64_t most = h->jobMs; auto fresh = [&](uint32_t uid, uint32_t us, bool *stopped, uint8_t code = 9) { HgtSpace *a = hgtOpen(h, &e, {++pid, uid, {code}}); CHECK(a); const uint64_t ms = job(a, us, ws); *stopped = a->dead; hgtClose(h, a); return ms; };
 		bool stop; uint64_t ms;     // known has a long job first, so that one of 700 ms is nothing new
-		job(known, 2500000, ws); CHECK(!known->dead);
-		for (int i = 0; i < 2; i++) { ms = fresh(501, 0, &stop); CHECK(stop && ms > 2990 && ms < 3600); }
+		job(known, 2000000, ws); CHECK(!known->dead);
+		for (int i = 0; i < 3; i++) { ms = fresh(501, 0, &stop); CHECK(stop && ms > most - 10 && ms < most + 600 && !h->st.reined); }
 		ms = fresh(501, 0, &stop); CHECK(stop && ms < 650 && h->st.reined == 1);     // at most half a second until it starts, and 100 ms
-		fresh(501, 90000, &stop); CHECK(!stop); fresh(501, 200000, &stop); CHECK(stop);
+		fresh(501, 90000, &stop); CHECK(!stop); fresh(501, 200000, &stop); CHECK(stop); fresh(501, 1000000, &stop, 10); CHECK(!stop);     // another program of the same user
 		job(known, 700000, ws); CHECK(!known->dead); job(calm, 5000, ws); CHECK(!calm->dead);        // twice what it had; a short job
-		fresh(502, 1000000, &stop); CHECK(!stop); job(user2, 5000, ws); job(ws, 2500000, calm); CHECK(!user2->dead && !ws->dead);
-		// WindowServer has no account: stopped at 3 s, but never sooner, and it may come back at once
-		for (int i = 0; i < 6; i++) { HgtSpace *w = hgtOpen(h, &e, {89, 88, {88}}); CHECK(w); ms = job(w, 0, calm); CHECK(w->dead && ms > 2990 && ms < 3100); hgtClose(h, w); }
-		for (int i = 0; i < 30; i++) fresh(501, 0, &stop);      // however many: it's over after a minute and a half
-		r.s.t += 95ull * 1000000000; ms = fresh(501, 1000000, &stop); CHECK(!stop);
+		fresh(502, 1000000, &stop); CHECK(!stop); job(user2, 5000, ws); job(ws, 2000000, calm); CHECK(!user2->dead && !ws->dead);
+		// WindowServer has no account: stopped at the limit, but never sooner, and it may come back at once
+		for (int i = 0; i < 6; i++) { HgtSpace *w = hgtOpen(h, &e, {89, 88, {88}}); CHECK(w); ms = job(w, 0, calm); CHECK(w->dead && ms > most - 10 && ms < most + 100); hgtClose(h, w); }
+		for (int i = 0; i < 30; i++) fresh(501, 0, &stop);      // however many: it's over after three quarters of a minute
+		r.s.t += 46ull * 1000000000; ms = fresh(501, 1000000, &stop); CHECK(!stop);
 		// a browser whose helper is killed ten times in the middle of a frame of 30 ms, or of an endless one: nobody is held to anything for it
 		auto killed = [&](uint32_t us) { HgtSpace *a = hgtOpen(h, &e, {++pid, 501, {77}}); CHECK(a); { Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, ws, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.go(&q); w.store(0x30800, 1); w.go(&q);
 			for (int i = 0; i < 40; i++) { hgtPump(h); r.s.t += 500000; } hgtLeave(h, a); const uint64_t t0 = r.s.t; r.run(); CHECK(r.s.t - t0 < (us ? 60000000 : 3002000000)); /* 3 s, and what the last look at it takes */ } hgtClose(h, a); };
@@ -423,7 +462,7 @@ int main(int argc, char **)
 	{   // a program that takes memory back while its own long job runs waits for itself: nobody else loses time, so nothing is counted and nothing stopped. The whole machine waits 3 s for a job before it sleeps
 		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}});
 		{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1); auto go = [&](uint32_t us) { spinPage(ka.p(), us); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); CHECK(!ca.go(&q)); };
-		  go(5000000); while (!hgtTryQuiesce(h, a)) { hgtPump(h); r.s.t += 1000000; } CHECK(!a->dead && a->good == 1 && !a->prog->user->lost);
+		  go(5000000); while (!hgtTryQuiesce(h, a)) { hgtPump(h); r.s.t += 1000000; } CHECK(!a->dead && a->good == 1 && !a->prog->account->lost && !a->prog->user->lost);
 		  go(5000000); const uint64_t t0 = r.s.t; hgtSleep(h); CHECK(r.s.t - t0 < 3200000000ull && a->dead); CHECK(!hgtWake(h)); }
 		hgtClose(h, a); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
@@ -439,7 +478,7 @@ int main(int argc, char **)
 		hgtClose(h, a); hgtClose(h, b); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // what is on the ring can't be taken back: after forty tiny jobs as many long ones as it takes, while nobody waits. Whoever comes then waits 3 s, not that long for each of them; jobs of 700 ms aren't stopped
-		for (uint32_t us : {700000u, 2900000u}) for (uint32_t uid : {88u, 502u}) {
+		for (uint32_t us : {700000u, LATE}) for (uint32_t uid : {88u, 502u}) {
 			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a = hgtOpen(h, &e, {10, 501, {1}}), *b = hgtOpen(h, &e, {11, uid, {2}}); r.s.verbose = false;
 			{ Buf ca(r, a, 0x10000, 1), ka(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); auto go = [&](uint32_t n) { spinPage(ka.p(), n); ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); return ca.go(&q); };
 			  for (int i = 0; i < 40; i++) { go(1); for (int k = 0; k < 1000 && !hgtIdle(h); k++) { hgtPump(h); r.s.t += 20000; } }
@@ -451,7 +490,7 @@ int main(int argc, char **)
 		}
 	}
 	{   // several programs with long jobs that all end in time, and a desktop with a frame of 5 ms every 16 ms: they get half of the time together, not half of it each; none is stopped
-		for (int n : {1, 4, 12}) for (uint32_t us : {400000u, 2900000u}) {        // of those with 2.9 s only the first two that nobody knows yet go through at once: 12 s of waiting is more than the account allows
+		for (int n : {1, 4, 12}) for (uint32_t us : {400000u, LATE}) {        // of the late ones only the first two that nobody knows yet go through at once: 12 s of waiting is more than the account allows
 			Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; r.s.verbose = false; std::vector<HgtSpace *> a; std::vector<std::unique_ptr<Buf>> b; HgtSpace *d = hgtOpen(h, &e, {88, 88, {88}});
 			auto send = [&](HgtSpace *s, uint32_t t) { b.emplace_back(new Buf(r, s, 0x10000, 1)); b.emplace_back(new Buf(r, s, 0x20000, 1)); spinPage(b.back()->p(), t); Buf &c = *b[b.size() - 2]; c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.put({MI(OP_BATCH_END, 0), 0}); };
 			auto go = [&](HgtSpace *s, size_t i) { HgtBatch x{0x10000, b[i * 2]->at * 4}; CHECK(!hgtSubmit(h, s, &x, 1, &q)); };
@@ -470,12 +509,12 @@ int main(int argc, char **)
 		struct P { HgtSpace *s; HgtMem c, k; uint64_t sent; }; auto make = [&](uint32_t uid) { P p{}; p.s = hgtOpen(h, &e, {++pid, uid, {(uint8_t)pid, (uint8_t)(pid >> 8)}}); r.o.alloc(r.o.ctx, 2, &p.c); r.o.alloc(r.o.ctx, 1, &p.k); hgtMap(h, p.s, 0x10000, p.c.bus, 2); hgtMap(h, p.s, 0x20000, p.k.bus, 1); return p; };
 		auto go = [&](P &p, uint32_t us) { spinPage((uint32_t *)p.k.cpu, us); uint32_t *x = copyGroups((uint32_t *)p.c.cpu, 0x20000, 0, 140); *x++ = MI(OP_BATCH_END, 0); *x++ = 0; HgtBatch b{0x10000, (uint32_t)((char *)x - (char *)p.c.cpu)}; CHECK(!hgtSubmit(h, p.s, &b, 1, &q)); p.sent = r.s.t; };
 		auto idle = [](P &p) { return p.s->submitted == p.s->completed; }; auto end = [&](P &p) { hgtClose(h, p.s); r.o.free(r.o.ctx, &p.c); r.o.free(r.o.ctx, &p.k); };
-		P desk = make(88), bad = make(501), hog = make(501), fresh = make(501), calm = make(501); uint64_t worst = 0; uint32_t hogs = 0, stops = 0; go(hog, 2500000); go(bad, 0); go(fresh, 5000);
+		P desk = make(88), bad = make(501), hog = make(501), fresh = make(501), calm = make(501); uint64_t worst = 0; uint32_t hogs = 0, stops = 0; go(hog, LATE - 400000); go(bad, 0); go(fresh, 5000);
 		while (r.s.t < 120000000000ull) {
 			if (idle(desk) && r.s.t - desk.sent > 16000000) go(desk, 5000);
 			if (idle(calm) && r.s.t - calm.sent > 30000000) go(calm, 100);      // has used the least of all: nobody new starts from there
 			if (bad.s->dead) { end(bad); bad = make(501); go(bad, 0); stops++; }
-			if (idle(hog)) { hogs++; CHECK(!hog.s->dead); go(hog, 2500000); }
+			if (idle(hog)) { hogs++; CHECK(!hog.s->dead); go(hog, LATE - 400000); }
 			if (idle(fresh)) { worst = std::max(worst, r.s.t - fresh.sent); end(fresh); r.s.t += 50000000; fresh = make(501); go(fresh, 5000); }
 			hgtPump(h); r.s.t += 500000;
 		}
@@ -590,7 +629,7 @@ int main(int argc, char **)
 		  Buf c(r, all[0], 0x10000, 1), k(r, all[0], 0x20000, 1), w(r, desk, 0x10000, 1); r.s.t += 60000000000ull; spinPage(k.p(), 9000000); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 200) - c.p()); CHECK(!c.go(&q));
 		  for (int i = 0; i < 1000 && h->cur != all[0]; i++) { hgtPump(h); r.s.t += 1000000; } memset(h->copyUsed, 1, sizeof h->copyUsed); uint64_t t0 = r.s.t; uint32_t n = 0; w.store(0x10800, 3); uint32_t at = w.at;
 		  while ((w.at = at, e = w.go(&q)) == HGT_EFULL && n++ < 20000) { hgtPump(h); r.s.t += 1000000; if (all[0]->dead) memset(h->copyUsed, 0, sizeof h->copyUsed); }
-		  CHECK(!e && all[0]->dead && r.s.t - t0 < 3100000000ull); r.run(); }
+		  CHECK(!e && all[0]->dead && r.s.t - t0 < (HGT_JOB_MS + 100) * 1000000ull); r.run(); }
 		memset(h->copyUsed, 0, sizeof h->copyUsed);
 		for (HgtSpace *s : all) hgtClose(h, s);
 		hgtClose(h, desk); CHECK(!hgtLeftovers(h)); for (HgtProgram &p : h->program) CHECK(!p.refs && !p.jobs && !p.copy && !p.checks);
@@ -598,14 +637,14 @@ int main(int argc, char **)
 	}
 	{   // jobs just under the limit, from two programs: the one with short jobs gets half of the time, not one turn between two long jobs
 		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a[2] = {hgtOpen(h, &e, {10, 501, {1}}), hgtOpen(h, &e, {11, 501, {2}})}, *b = hgtOpen(h, &e, {12, 88, {3}});
-		{ Buf c0(r, a[0], 0x10000, 1), c1(r, a[1], 0x10000, 1), k0(r, a[0], 0x20000, 1), k1(r, a[1], 0x20000, 1), cb(r, b, 0x10000, 1); Buf *c[2] = {&c0, &c1}; spinPage(k0.p(), 2900000); spinPage(k1.p(), 2900000);
+		{ Buf c0(r, a[0], 0x10000, 1), c1(r, a[1], 0x10000, 1), k0(r, a[0], 0x20000, 1), k1(r, a[1], 0x20000, 1), cb(r, b, 0x10000, 1); Buf *c[2] = {&c0, &c1}; spinPage(k0.p(), LATE); spinPage(k1.p(), LATE);
 		  uint64_t t0 = r.s.t, frames = 0, worst = 0, sent = 0, hog = 0;
 		  while (r.s.t - t0 < 60000000000ull) {
 			for (int i = 0; i < 2; i++) if (a[i]->submitted - a[i]->completed < 2) { c[i]->at = (uint32_t)(copyGroups(c[i]->p(), 0x20000, 0, 200) - c[i]->p()); if (c[i]->go(&q)) break; hog++; }
 			if (b->submitted == b->completed) { if (sent) { frames++; if (r.s.t - sent > worst) worst = r.s.t - sent; } sent = r.s.t; cb.store(0x10800, 1); cb.go(&q); }
 			hgtPump(h); r.s.t += 1000000;
 		  }
-		  if (v) printf("  beside two programs with jobs of 2.9 s: %lu short jobs in 60 s, the slowest after %lu ms; %lu long ones\n", frames, worst / 1000000, hog);
+		  if (v) printf("  beside two programs with jobs just under the limit: %lu short jobs in 60 s, the slowest after %lu ms; %lu long ones\n", frames, worst / 1000000, hog);
 		  CHECK(frames > 5000 && worst < 6000000000ull && hog > 8 && !a[0]->dead && !a[1]->dead); r.run(); }
 		for (HgtSpace *s : {a[0], a[1], b}) hgtClose(h, s);
 		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
@@ -647,16 +686,16 @@ int main(int argc, char **)
 			hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
-	{   // the other side of it: a desktop that draws 60 times a second, 3 ms each, keeps half of the time beside two programs with jobs of 2.9 s, though the engine stands idle between its pictures
+	{   // the other side of it: a desktop that draws 60 times a second, 3 ms each, keeps half of the time beside two programs with jobs just under the limit, though the engine stands idle between its pictures
 		Rig r(v); Hgt *h = r.h.get(); int e; uint64_t q; HgtSpace *a[2] = {hgtOpen(h, &e, {10, 501, {1}}), hgtOpen(h, &e, {11, 501, {2}})}, *b = hgtOpen(h, &e, {12, 88, {3}});
-		{ Buf c0(r, a[0], 0x10000, 1), c1(r, a[1], 0x10000, 1), k0(r, a[0], 0x20000, 1), k1(r, a[1], 0x20000, 1), cb(r, b, 0x10000, 1), kb(r, b, 0x20000, 1); Buf *c[2] = {&c0, &c1}; spinPage(k0.p(), 2900000); spinPage(k1.p(), 2900000); spinPage(kb.p(), 3000);
+		{ Buf c0(r, a[0], 0x10000, 1), c1(r, a[1], 0x10000, 1), k0(r, a[0], 0x20000, 1), k1(r, a[1], 0x20000, 1), cb(r, b, 0x10000, 1), kb(r, b, 0x20000, 1); Buf *c[2] = {&c0, &c1}; spinPage(k0.p(), LATE); spinPage(k1.p(), LATE); spinPage(kb.p(), 3000);
 		  const uint64_t t0 = r.s.t; uint64_t next = t0, frames = 0, hog = 0;
 		  while (r.s.t - t0 < 60000000000ull) {
 			for (int i = 0; i < 2; i++) if (a[i]->submitted - a[i]->completed < 2) { c[i]->at = (uint32_t)(copyGroups(c[i]->p(), 0x20000, 0, 200) - c[i]->p()); if (c[i]->go(&q)) break; hog++; }
 			if (r.s.t >= next && b->submitted == b->completed) { next = r.s.t + 16600000; frames++; cb.at = (uint32_t)(copyGroups(cb.p(), 0x20000, 0, 200) - cb.p()); cb.go(&q); }
 			hgtPump(h); r.s.t += 500000;
 		  }
-		  if (v) printf("  a desktop of 60 pictures a second beside two programs with jobs of 2.9 s: %lu pictures in 60 s, %lu long jobs\n", frames, hog);
+		  if (v) printf("  a desktop of 60 pictures a second beside two programs with jobs just under the limit: %lu pictures in 60 s, %lu long jobs\n", frames, hog);
 		  CHECK(frames > 1400 && hog > 8); r.run(); }
 		for (HgtSpace *s : {a[0], a[1], b}) hgtClose(h, s);
 		hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
@@ -744,7 +783,7 @@ int main(int argc, char **)
 				one(501, 1, (uint8_t)(step % 4), 1000, ws, &in); refused += !in; one(88, 88, 1, 1000, ws, &in); desk += !in; step++; r.s.t += 1000000000;
 			}
 			if (v) printf("  %s: %u jobs stopped, %.1f %% of the time lost, the longest wait of WindowServer %lu ms; the user's other programs refused %u of %lu times, WindowServer's %u\n", name[kind], n, 100.0 * (double)lost / (double)(r.s.t - start), worst / 1000000, refused, step, desk);
-			CHECK(!refused && !desk && worst < 3300000000ull && lost * 8 < r.s.t - start && !ws->dead);
+			CHECK(!refused && !desk && worst < (HGT_JOB_MS + 300) * 1000000ull && lost * 8 < r.s.t - start && !ws->dead);
 			hgtClose(h, ws); CHECK(!hgtLeftovers(h)); hgtStop(h); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
@@ -772,6 +811,18 @@ int main(int argc, char **)
 		h->ops.rd = [](void *c, uint32_t reg) { uint32_t x = ((Sim *)c)->rd(reg); return reg == RING_INSTPM ? x | SYNC_FLUSH : x; };
 		{ Buf ca(r, h->cur == a ? b : a, 0x10000, 1); ca.store(0x10800, 5); ca.go(&q); for (int i = 0; i < 1000 && !hgtIdle(h); i++) hgtPump(h); CHECK(ca.p()[512] == 0 && h->lost); }
 		h->ops.rd = r.o.rd; hgtClose(h, a); hgtClose(h, b); hgtStop(h);
+	}
+	{   // a look at a register that takes 58 us (seen on a real chip by another driver of ours) makes no wait longer than it is meant to be, and none shorter: the ring's head never reads 0 after a reset
+		for (uint32_t us : {0u, 58u}) {
+			Rig r(v); Hgt *h = r.h.get(); uint64_t q; r.s.verbose = false; HgtSpace *a = open(r); static uint64_t from, last, longest; static uint32_t cost; static bool hit; from = last = longest = 0; cost = us * 1000; hit = false;
+			{ Buf ca(r, a, 0x10000, 1); ca.store(0x10800, 1); ca.go(&q); r.run(); CHECK(ca.p()[512] == 1);
+			  h->ops.rd = [](void *c, uint32_t reg) { Sim *s = (Sim *)c; s->t += cost; const uint32_t x = s->rd(reg); return reg == RING_HEAD && hit && !(s->reg[RING_CTL] & 1) ? x | 4 : x; };
+			  h->ops.wr = [](void *c, uint32_t reg, uint32_t x) { Sim *s = (Sim *)c; if (reg == GDRST) hit = true; if (reg != RING_HEAD) from = 0; else if (!from) from = s->t; last = s->t; if (from && last - from > longest) longest = last - from; s->wr(reg, x); };
+			  ca.at = 0; ca.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE, 0x10000}); ca.go(&q); for (int i = 0; i < 2000000 && !h->lost && longest < 5000000; i++) { hgtPump(h); r.s.t += 50000; }
+			  if (v) printf("  the ring's head stays: waited %.1f ms when a look takes %u us\n", longest / 1e6, us);
+			  CHECK(hit && longest >= 10000000 && longest < 12000000); }
+			h->ops = r.o; hgtClose(h, a); hgtStop(h); CHECK(!r.s.allocs);
+		}
 	}
 	{   // tiled memory isn't swizzled, whatever the driver before us left, also after a reset
 		Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()}; s.reg[ARB_MODE] = ARB_MODE_SWIZZLE | 1; s.reg[TILECTL] = 0xf01;

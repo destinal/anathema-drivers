@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.1.8</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>0.1.8</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>MacBookAir7,2 (05ac:0291)</key>
@@ -36,6 +36,17 @@
 			<integer>1</integer>
 			<key>bInterfaceNumber</key>
 			<integer>2</integer>
+		</dict>
+		<key>When a key was last pressed (touches while typing)</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>net.summyt.anathema.usbtrackpad</string>
+			<key>IOClass</key>
+			<string>AnathemaUSBTrackpadTyping</string>
+			<key>IOMatchCategory</key>
+			<string>AnathemaUSBTrackpadTyping</string>
+			<key>IOProviderClass</key>
+			<string>IOHIDEventService</string>
 		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>

@@ -8,6 +8,7 @@
 #include "anacpi.h"
 #include "sleep_guard.h"
 #include "wake_light.h"
+#include "lid_opened.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <pexpert/pexpert.h>
@@ -185,6 +186,33 @@ static void restoreLinks() {
     }
 }
 
+// ---- the lids, asked once more before S3 (lid_opened.h) ----
+
+static ACPI_HANDLE gLids[4];
+static unsigned gLidCount;
+static ACPI_STATUS addLid(ACPI_HANDLE device, UINT32, void *, void **) {
+    if (gLidCount < sizeof(gLids) / sizeof(gLids[0])) gLids[gLidCount++] = device;
+    return AE_OK;
+}
+struct Lids {
+    IOPMrootDomain *root;
+    bool byLid() {
+        OSObject *why = root->copyProperty(kRootDomainSleepReasonKey);
+        OSString *reason = OSDynamicCast(OSString, why);
+        bool lid = reason && reason->isEqualTo(kIOPMClamshellSleepKey);
+        OSSafeReleaseNULL(why);
+        return lid;
+    }
+    unsigned lids() { return gLidCount; }
+    int open(unsigned i) {
+        ACPI_OBJECT value;
+        ACPI_BUFFER out = { sizeof(value), &value };
+        if (ACPI_FAILURE(AcpiEvaluateObjectTyped(gLids[i], (char *)"_LID", NULL, &out, ACPI_TYPE_INTEGER))) return -1;
+        return value.Integer.Value != 0;
+    }
+};
+static LidOpened gLidOpened;
+
 // ---- the sleep itself ----
 
 static bool gCanSleep;
@@ -256,6 +284,7 @@ void AnathemaPlatform::startSleep(void) {
     PE_parse_boot_argn("anwakelight", &wakeLight, sizeof(wakeLight));
     if (wakeLight && (!(gLook = thread_call_allocate(look, NULL)) || !registerPrioritySleepWakeInterest(capabilityChanged, this)))
         IOLog("AnathemaACPI: can't see to the display after a wake\n");
+    AcpiGetDevices((char *)"PNP0C0D", addLid, NULL, NULL);
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
     for (unsigned i = 0; i < gWakeCount; i++)
         IOLog("AnathemaACPI: %s can wake the machine (GPE 0x%x)%s\n", gWake[i].name, (unsigned)gWake[i].gpe, gWake[i].enabled ? ", enabled" : "");
@@ -294,8 +323,11 @@ void AnathemaPlatform::sleepMachine(void) {
     saveLinks();
     uint64_t vector = gCanSleep ? anacpiWakeVector() : 0;
     ACPI_STATUS s = vector ? AcpiEnterSleepStatePrep(ACPI_STATE_S3) : AE_NOT_FOUND;     // _PTS
-    if (ACPI_FAILURE(s)) {
-        kprintf("AnathemaACPI: cannot sleep: %s\n", AcpiFormatException(s));
+    Lids lids = { root };
+    bool opened = ACPI_SUCCESS(s) && gLidOpened.stay(lids);
+    if (opened || ACPI_FAILURE(s)) {
+        if (opened) kprintf("AnathemaACPI: sleep %u not entered, the lid is open again\n", cycle);
+        else kprintf("AnathemaACPI: cannot sleep: %s\n", AcpiFormatException(s));
         // The kernel has halted the other CPUs, and only its own way out of a sleep gets them ready to start again: without
         // it the PC restarted as they came back.
         boolean_t interrupts = ml_set_interrupts_enabled(FALSE);
@@ -305,7 +337,10 @@ void AnathemaPlatform::sleepMachine(void) {
         ml_set_interrupts_enabled(interrupts);
         if (vector) { AcpiLeaveSleepStatePrep(ACPI_STATE_S3); AcpiLeaveSleepState(ACPI_STATE_S3); }     // _WAK undoes half a _PTS
         restoreLinks(); armDevices(false);
-        tried(false);
+        if (opened) {               // no failure. The user did it: the display comes on
+            root->setProperty("Wake Type", "User");
+            root->setProperty("Wake Reason", "LID");
+        } else tried(false);
         return;
     }
     int alarm = armAlarm(this);
@@ -342,6 +377,7 @@ void AnathemaPlatform::sleepMachine(void) {
     bool slept = !gStillAwake && !anacpiNeverSlept();
     if (!slept) kprintf("AnathemaACPI: sleep %u, this PC did not enter S3\n", cycle);
     tried(slept);
+    if (slept) gLidOpened.slept();
 
     // The root domain reads these next. Without a type it takes the wake for one of its own and leaves the display off
     // (a dark wake), so everything that is not a timer counts as the user.

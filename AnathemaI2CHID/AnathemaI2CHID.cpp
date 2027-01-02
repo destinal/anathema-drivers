@@ -10,7 +10,8 @@
 // report when it has none does not move the pointer with it (input_watch.h, for both). One that does not answer is
 // tried again after pauses that grow (pause_read in i2chid.h), its interrupt switched off meanwhile.
 //   AnathemaTrackpad   beside a precision touchpad, what Apple's multitouch drivers take for a trackpad (apple_trackpad.h).
-// Only with boot-arg anpadgesture=1: no real laptop has had its gestures yet, without it the pad is the mouse it was before.
+// Only with boot-arg anpadgesture=2, or 1 to try a pad that doesn't say how large it is, too (touchpad_sure): no real laptop has
+// had its gestures yet, without it the pad is the mouse it was before.
 // The pad starts as a mouse. When Apple's driver switches multitouch on it is asked for fingers, and they go there; without
 // that driver in the kext collection it stays a mouse. A controller without
 // a PNP0C50 device below it in ACPI is left alone: desktops have
@@ -90,6 +91,10 @@ static bool readRegister(Controller *c, uint8_t address, uint16_t reg, uint8_t *
 #define TRACKPAD_CLASS AnathemaTrackpad
 #define TRACKPAD_LOG "AnathemaI2CHID: trackpad: "
 #include "trackpad_device.h"
+#ifdef KERNEL
+#define TYPING_CLASS AnathemaI2CHIDTyping
+#include "typing_watch.h"
+#endif
 
 // ---------------------------------------------------------------- one HID device
 
@@ -216,7 +221,7 @@ public:
     }
     /* beside the pad's own device, a trackpad for Apple's drivers, if it is a precision touchpad */
     void addTrackpad() {
-        uint32_t want = 0;
+        uint32_t want = PADGESTURE_DEFAULT;
         PE_parse_boot_argn("anpadgesture", &want, sizeof(want));
         const size_t n = hid.report_desc_length;
         uint8_t *d = want ? (uint8_t *)IOMallocData(n) : nullptr;
@@ -224,6 +229,11 @@ public:
         Touchpad pad;
         const bool is = readRegister(controller, address, hid.report_desc_register, d, n) && touchpad_parse(d, n, &pad);
         IOFreeData(d, n);
+        if (is && want == 2 && !touchpad_sure(&pad)) {
+            IOLog("AnathemaI2CHID: %04x:%04x: %u x %u mm%s, a mouse without anpadgesture=1\n", hid.vendor, hid.product,
+                  pad.width / 100, pad.height / 100, pad.sized ? "" : " is a guess");
+            return;
+        }
         if (is && !mode) mode = IOLockAlloc();
         AnathemaTrackpad *t = is && mode ? OSTypeAlloc(AnathemaTrackpad) : nullptr;
         if (!t) return;
@@ -934,6 +944,7 @@ public:
             AnathemaI2CHID *self = (AnathemaI2CHID *)me;
             if (self->over || !self->asleep) return kIOReturnSuccess;
             self->asleep = false;
+            typing.woke();
             self->waking = true;            // not here: a bus that hangs would hold up the whole wake
             self->timer->setTimeoutMS(1);
             return kIOReturnSuccess;

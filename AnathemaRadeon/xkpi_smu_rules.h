@@ -31,6 +31,27 @@ static const struct xkpi_smu_rule xkpi_smu12_rules[] = { XKPI_SMU_COMMON, { 0, 0
 /* 0x3d is PowerGateAtHub on SMU 12 */
 static const struct xkpi_smu_rule xkpi_smu10_rules[] = { XKPI_SMU_COMMON, { 0x3d, "GetGfxBusy: reads" }, { 0, 0 } };
 
+/* MP1 13.0.0. IDs from AMD's MIT-licensed smu_v13_0_0_ppsmc.h at
+ * drm-kmod a6dd136. The C8 desktop has no fan, power, tuning, feature
+ * mask, reset or table upload policy. The display mailbox is separate. */
+static const struct xkpi_smu_rule xkpi_navi31_rules[] = {
+	{ 0x01, "TestMessage: start-up handshake" },
+	{ 0x02, "GetSmuVersion: identify the running firmware" },
+	{ 0x03, "GetDriverIfVersion: check the driver interface" },
+	{ 0x0c, "GetRunningSmuFeaturesLow: read active features" },
+	{ 0x0d, "GetRunningSmuFeaturesHigh: read active features" },
+	{ 0x0e, "SetDriverDramAddrHigh: driver-owned table readback buffer" },
+	{ 0x0f, "SetDriverDramAddrLow: same buffer" },
+	{ 0x12, "TransferTableSmu2Dram: read back firmware data" },
+	{ 0x1d, "GetMinDpmFreq: read the clock range" },
+	{ 0x1e, "GetMaxDpmFreq: read the clock range" },
+	{ 0x1f, "GetDpmFreqByIndex: enumerate the available levels" },
+	{ 0x27, "GetDcModeMaxDpmFreq: read the DC range" },
+	{ 0x29, "DisallowGfxOff: keep graphics powered while the queues run" },
+	{ 0x33, "GetPptLimit: read the power limit" },
+	{ 0, 0 }
+};
+
 static inline int
 xkpi_smu_allowed(const struct xkpi_smu_rule *r, unsigned int msg)
 {

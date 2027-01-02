@@ -100,7 +100,17 @@ struct Chip {
 	uint32_t behind = 0, messages = 0;
 	bool told = false;
 	uint32_t pi(uint32_t reg) const { return 0x44400 + 0x10 * (uint32_t)p + reg; }
-	uint32_t waits() { return (at(pi(8)) & at(pi(12)) ? 1u << (16 + p) : 0) | (hi[0xC4008] & hi[0xC400C] ? 1u << 23 : 0) | (at(0x44308) & at(0x4430C) ? 1 : 0); }
+	// the causes nobody may have a handler for: bit in the master, IIR (IER is 4 behind). never: writing to IIR doesn't clear it
+	struct Cause { uint32_t bit, iir; };
+	static const std::vector<Cause> &causes()
+	{
+		static const std::vector<Cause> c = {{0, 0x44308}, {2, 0x44318}, {4, 0x44328}, {6, 0x44338}, {17, 0x44418}, {18, 0x44428}, {20, 0x44448}, {22, 0x44468}, {24, 0x44488}, {30, 0x444E8}};
+		return c;
+	}
+	bool never = false, rare = false;
+	uint32_t rareOnes() { uint32_t m = 0; if (!rare) return 0; for (const Cause &c : causes()) if (c.iir != 0x44308 && c.iir != pi(8) && at(c.iir) & at(c.iir + 4)) m |= 1u << c.bit; return m; }
+	void raise(uint32_t iir) { rare = true; at(iir) |= 1; at(iir + 4) |= 1; line(); }
+	uint32_t waits() { return rareOnes() | (at(pi(8)) & at(pi(12)) ? 1u << (16 + p) : 0) | (hi[0xC4008] & hi[0xC400C] ? 1u << 23 : 0) | (at(0x44308) & at(0x4430C) ? 1 : 0); }
 	void job() { at(0x44308) |= 1; line(); }                          // the render engine has finished one
 	void line() { const bool now = at(0x44200) & kOn && waits(); if (now && !told) messages++; told = now; }
 	void vblank()
@@ -121,7 +131,14 @@ struct Chip {
 	}
 	bool irqWr(uint32_t a, uint32_t v, uint32_t was)
 	{
-		if (a == pi(8)) { at(a) = (was & ~v) | (behind & v); behind &= ~v; }
+		if (a >= 0x44300 && a < 0x44500) for (const Cause &c : causes()) {
+			if (c.iir == pi(8) || (a != c.iir && a != c.iir + 4)) continue;
+			if (a == c.iir) at(a) = never ? was : was & ~v;
+			line();
+			return true;
+		}
+		if (a == pi(8) && never) at(a) = was;
+		else if (a == pi(8)) { at(a) = (was & ~v) | (behind & v); behind &= ~v; }
 		else if (a == 0xC4008) hi[a] = was & ~v;
 		else if (a == 0xC4030) hi[a] = (v & ~0x030303u) | (was & 0x030303 & ~v);
 		else if (a == 0xC4004) hi[a] = v & 0x03E20000;               // the other bits aren't there: a real HD 530 read 03020000 after ff1fffff
@@ -1348,6 +1365,85 @@ static void interrupts()
 	}
 }
 
+// An interrupt nobody handles must end by itself: whoever this CPU was running gets on only when no message follows the last one
+static uint32_t messagesUntilQuiet(Chip &c, IDisp &d, uint64_t ms, uint32_t each = 0, uint32_t most = 1000)
+{
+	uint32_t n = 0, seen = 0;
+	for (; n < most && c.messages != seen; n++, ms += each) { seen = c.messages; idIrq(&d, ms); }
+	return n;
+}
+static void fakeDone(void *);
+static uint32_t doneCalls;
+static Chip *doneChip;
+static void fakeDone(void *) { doneCalls++; doneChip->wr(0x44308, 1); }
+static void nobodysInterrupt()
+{
+	FBMode list[16];
+	CHECK(idEdidModes(kEdid, 128, list, 16) > 3, "modes");
+	// every cause behind the master, one that can be cleared and one that never goes down
+	for (const Chip::Cause &k : Chip::causes()) for (int never = 0; never < 2; never++) {
+		Chip c = nothing(kReset, 2, false);
+		IDisp d = driver(c);
+		CHECK(idColdStart(&d) && mode(&d, list[0]), "start");
+		if (k.iir == c.pi(8)) continue;
+		idIrqEnable(&d, true, true);
+		c.messages = 0; c.never = never;
+		c.raise(k.iir);
+		const uint32_t n = messagesUntilQuiet(c, d, 1000);
+		CHECK(n && n <= 2 && !c.at(k.iir + 4) && !d.irqOff, "cause %u, never clears %d: %u interrupts", k.bit, never, n);
+		CHECK(d.nobody == 1 && d.nobodyBits == 1u << k.bit, "cause %u: told of %u times, %08x", k.bit, d.nobody, d.nobodyBits);
+		c.never = false; c.at(k.iir) = 0; c.messages = 0;
+		c.vblank();
+		CHECK(c.messages == 1 && idIrq(&d, 1001) == kIDEvVblank, "cause %u: the frames go on", k.bit);
+		c.plug(2, false); c.plug(2, true);
+		CHECK(idIrq(&d, 1002) == kIDEvHotplug && !idIrqCheck(&d), "cause %u: the sockets go on", k.bit);
+	}
+	Chip c = nothing(kReset, 2, false);
+	IDisp d = driver(c);
+	CHECK(idColdStart(&d) && mode(&d, list[0]), "start");
+	doneChip = &c; doneCalls = 0;
+	// left on by the firmware, with one standing
+	c.at(0x44308) = 1; c.at(0x4430C) = 0x101; c.at(0x4432C) = 0x10; c.messages = 0;
+	idIrqEnable(&d, true, true);
+	CHECK(!c.messages && !c.at(0x4430C) && !c.at(0x4432C), "the firmware's: %u interrupts, %08x", c.messages, c.at(0x4430C));
+	// a 3D driver that switches its interrupt on too early: the one in between is lost, no later one
+	c.raise(0x44308);
+	CHECK(messagesUntilQuiet(c, d, 2000) <= 2, "too early");
+	idIrqGT(&d, fakeDone, nullptr);
+	c.wr(0x4430C, 1);
+	c.messages = 0;
+	c.job();
+	CHECK(c.messages == 1 && messagesUntilQuiet(c, d, 2001) == 1 && doneCalls == 1, "after that: %u interrupts, %u calls", c.messages, doneCalls);
+	// one that comes between the handler and the enable
+	idIrqGT(&d, nullptr, nullptr);
+	doneCalls = c.messages = 0;
+	idIrqGT(&d, fakeDone, nullptr);
+	c.job();
+	CHECK(!c.messages, "not on yet");
+	c.wr(0x4430C, 1);
+	CHECK(messagesUntilQuiet(c, d, 2002) == 1 && doneCalls == 1, "between handler and enable: %u calls", doneCalls);
+	// the 3D driver goes, with one standing and its enable still on
+	c.at(0x44200) = 0; c.job(); c.at(0x4431C) = 1;
+	const uint32_t was = d.nobody;
+	c.messages = 0;
+	idIrqGT(&d, nullptr, nullptr);
+	CHECK(!c.at(0x4430C) && !c.at(0x4431C) && !c.messages && c.at(0x44200) == kOn, "after it: %08x, %u interrupts", c.at(0x4430C), c.messages);
+	c.job();
+	CHECK(!c.messages && d.nobody == was && doneCalls == 1, "after it a job");
+	// interrupts that take so long that there are never many in a second: a handler that doesn't clear, a pipe that doesn't
+	idIrqGT(&d, [](void *) {}, nullptr);
+	c.messages = 0;
+	c.raise(0x44308);
+	uint32_t n = messagesUntilQuiet(c, d, 10000, 1, 5000);
+	CHECK(n >= 200 && n <= 210 && !c.at(0x4430C) && d.gtOff && !d.irqOff, "a slow 3D storm: %u", n);
+	c.at(0x44308) = 0;
+	for (uint64_t ms = 20000; ms < 30000; ms += 4) { c.vblank(); CHECK(idIrq(&d, ms) == kIDEvVblank && !d.irqOff, "honest frames"); }
+	c.never = true; c.messages = 0;
+	c.vblank();
+	n = messagesUntilQuiet(c, d, 40000, 1, 5000);
+	CHECK(n >= 200 && n <= 210 && d.irqOff, "a slow pipe's storm: %u", n);
+}
+
 // the 3D driver's share of the one interrupt
 static Chip *gtChip;
 static uint32_t gtCalls;
@@ -1361,8 +1457,8 @@ static void engineShare()
 	CHECK(idEdidModes(kEdid, 128, list, 16) > 3 && idColdStart(&d) && mode(&d, list[0]), "start");
 	gtChip = &c; gtCalls = 0; gtServes = true; gtMasterOn = false;
 	idIrqEnable(&d, true, true);
-	c.at(0x4430C) = 1;
 	idIrqGT(&d, gtDone, nullptr);
+	c.at(0x4430C) = 1;
 	c.messages = 0;
 	c.job();
 	CHECK(c.messages == 1 && idIrq(&d, 1) == 0 && gtCalls == 1 && !gtMasterOn && c.at(0x44200) == kOn, "a job: %u messages, %u calls", c.messages, gtCalls);
@@ -1432,6 +1528,7 @@ static void engineShare()
 int main()
 {
 	engineShare();
+	nobodysInterrupt();
 	good();
 	real();
 	cold();

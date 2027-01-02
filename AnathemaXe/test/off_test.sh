@@ -11,7 +11,7 @@ cut_out() {      # FILE FIRST-LINE LAST-LINE
 }
 grep '^enum FBKind {.*};$' "$S/AnathemaFB/hw.h" > "$O/kinds.inc"
 cut_out AnathemaFB/hw_intel.cpp '^FBKind intelKind' '^}' > "$O/fb.inc"
-for f in metalArg xeScreenArg; do cut_out AnathemaFB/AnathemaFB.cpp "^static uint32_t $f()" '^}' maybe >> "$O/fb.inc"; done
+for f in metalArg xeScreenArg broadwellArg; do cut_out AnathemaFB/AnathemaFB.cpp "^static uint32_t $f(" '^}' maybe >> "$O/fb.inc"; done
 cut_out AnathemaFB/AnathemaFB.cpp '^IOService \*AnathemaFB::probe(' '^}' >> "$O/fb.inc"
 cut_out AnathemaAccel/AnathemaAccel.cpp '^bool AnathemaAGDC::start(' '^}' > "$O/agdc.inc"
 { echo 'static uintptr_t startOn(void *self, uintptr_t provider)'; echo '{'; echo '	AnathemaGA *ga = (AnathemaGA *)self; GAState &st = ga->st;'

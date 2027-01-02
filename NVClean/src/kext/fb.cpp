@@ -31,6 +31,7 @@
 #include "cardlost.h"
 #include "cardsleep.h"
 #include "displaysleep.h"
+#include "listener.h"
 #include "../../../AnathemaFB/paint_limit.h"
 #include "../../../shared/pci_back.h"
 #include "colour.h"
@@ -103,6 +104,8 @@ class NVCleanFB : public IOFramebuffer {
         uint64_t serverAt;
         volatile uint64_t serverHere;   // the same time while it has the display, 0 when it is gone (accelWatch)
         uint32_t shortLives, pipesAtOpen;
+        uint64_t shownAtOpen;
+        volatile int leftPid;           // the WindowServer that took its picture off the display pipes itself (accelLoggedOut)
         uint32_t serversLost;           // WindowServers whose work on the card RM ended, and the last one ended for it
         int serverEnded;
         volatile UInt32 restarting;     // cardLost
@@ -152,14 +155,12 @@ class NVCleanFB : public IOFramebuffer {
     // The monitor before this one had it: macOS asks until it has read the new list, and WindowServer ends itself when it gets no answer
     const nvc_listed *past(IODisplayModeID id) const { return s->cur == kBootMode || id == s->cur ? nullptr : modes_past(s->list, id); }
     bool toldMode(IODisplayModeID id) const { return validMode(id) || past(id); }
-    struct Shown { uint32_t w, h, mhz, monitor; bool on; };     // monitor: its EDID's sum
-    Shown shownNow() const { return { s->native.w, s->native.h, s->now.shown.mhz, crc32(0, s->edid, s->edidLen), s->cur != kBootMode }; }
+    struct Shown { uint32_t w, h, mhz, monitor; bool on, sharp; };     // monitor: its EDID's sum
+    Shown shownNow() const { return { s->native.w, s->native.h, s->now.shown.mhz, crc32(0, s->edid, s->edidLen), s->cur != kBootMode, sharp(s->cur) }; }
+    bool sharp(IODisplayModeID id) const { const nvc_listed *l = listed(id); return l && l->sharp; }
     void modeAgain(const Shown &was);
     // IOFramebuffer's connection-change handler, which it hands us through registerForInterruptType
-    IOFBInterruptProc connectProc;
-    OSObject *connectTarget;
-    void *connectRef;
-    bool connectOn;
+    Listener connect;
     static void gpuUp(void *ctx, bool up);
     bool several() const { return card->heads > 1; }
     // The graphics family's gate, or null before the first open (enableController sets the bit): until then the framebuffer has no
@@ -182,6 +183,7 @@ class NVCleanFB : public IOFramebuffer {
     void nameAccelerator();
     static bool recordRead(void *ctx, bool mayStart);
     void accelOff(const char *why, bool failed, bool slow = false);
+    static void restWatch(void *);
     void cardLost(const char *why);
     uint32_t pipeOpens();
     void serverOpens();
@@ -403,6 +405,7 @@ static void sleepBegin(void);
 
 bool NVCleanFB::start(IOService *provider)
 {
+    if (!connect.init()) return false;
     if (card) return startHead(provider);
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
@@ -434,6 +437,7 @@ bool NVCleanFB::start(IOService *provider)
                    card->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
     mk_log("desktop on the card: %s", card->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
     card->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1 || nvc_pm_on(), card->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0), nvc_pm_on() != 0});
+    if (card->sleeps && !nvc_pm_on()) nvc_pages_hold(1);      // before the card's start; nvc_sleep=2 starts no card anew
     if (card->sleeps) {        // for a card that is already gone at the first sleep
         card->sleepBoot0 = nvc_card_look(&card->desc);
         anaPCIBack(&card->back, card->pci, kIOPCIConfigBaseAddress0, card->sleepBoot0 != 0xffffffff);
@@ -519,6 +523,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
     const auto over = [fb](bool ok) { if (!lateSeen && !cardLeft) persist_accel_card(false, ok || !fb->card->offerPipe); };   // !ok: accelOff writes it
     if (!up) {
         over(false);
+        nvc_pages_hold(0);              // no sleep stops a card that isn't lit (SleepIo::lit)
         fb->accelOff("the card did not start", true);
         screen_start_pending(false);    // nvc_gpu_start put the boot screen back
     } else if (mk_boot_arg("nvc_gsponly", 0)) {
@@ -564,6 +569,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         }
     } else {
         over(false);
+        nvc_pages_hold(0);
         fb->accelOff("the card's display did not start", true);
         screen_start_pending(false);    // nvc_display_start put the boot screen back
         mk_console("nvclean: the card started but no display could be lit; going on with the firmware's display (its picture may be cleared)");
@@ -744,6 +750,8 @@ void NVCleanFB::modeAgain(const Shown &was)
     uint32_t w = was.w, h = was.h, mhz = was.mhz;
     if (was.monitor != shownNow().monitor && !nvc_head_chosen(s->n, &w, &h, &mhz)) return;
     const nvc_listed *l = modes_lit(s->list, w, h, mhz);
+    if (l && was.sharp && was.monitor == shownNow().monitor)        // drawn at twice the size, as before
+        for (uint32_t i = 0; i < s->list->n; i++) if (modes_pair(&s->list->m[i], l)) { l = &s->list->m[i]; break; }
     if (l && l->id != s->cur) setDisplayMode(l->id, 0);
 }
 
@@ -758,7 +766,7 @@ void NVCleanFB::displayUp(const nvc_display &d)
     mk_log("display: %d modes to choose from (%llu us)", count, (mk_now_ns() - t0) / 1000);
     for (uint32_t i = 0; i < s->list->n; i++) {
         const nvc_listed &l = s->list->m[i];
-        mk_log("display: mode %d: %ux%u, %u.%03u Hz%s%s", (int)l.id, l.w, l.h, l.t.mhz / 1000, l.t.mhz % 1000, l.preferred ? ", the monitor's own" : "", &l == lit ? ", lit" : "");
+        mk_log("display: mode %d: %ux%u, %u.%03u Hz%s%s", (int)l.id, l.w, l.h, l.t.mhz / 1000, l.t.mhz % 1000, l.preferred ? ", the monitor's own" : l.sharp ? ", at twice the size" : "", &l == lit ? ", lit" : "");
     }
 
     memcpy(s->edid, d.edid, d.edid_len);
@@ -859,7 +867,12 @@ void NVCleanFB::accelOff(const char *why, bool failed, bool slow)
                                                                : "The graphics card didn't start. Continuing without it.", true);
     else if (slow) picture_line("The desktop took too long to start. Continuing without the graphics card.", true);
     if (!card->forced) {
-        if (failed) persist_accel_result(false, why);
+        if (failed) {
+            char next[160];
+            persist_accel_result(false, why, card->startOver);      // before that nobody could use the card
+            persist_accel_next(next, sizeof(next));
+            mk_log("desktop on the card: %s", next);
+        }
         else if (slow) persist_accel_slow(why);
         else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
     }
@@ -906,12 +919,30 @@ void NVCleanFB::ranLate()
     }, nullptr);
 }
 
+// Counts this start, in software, towards the next try, if it is a good one. One card has the record.
+static char restWhy[128];
+void NVCleanFB::restWatch(void *ctx)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    uint64_t seen = 0, from = 0;
+    while (!fb->card->stopped) {
+        IOSleep(1000);
+        if (!accelRestedFor(&seen, &from, fb->card->serverHere, mk_now_ns())) continue;
+        char next[160];
+        const bool counted = persist_accel_rested(restWhy);
+        persist_accel_next(next, sizeof(next));
+        mk_log("desktop on the card: a good start in software%s: %s", counted ? "" : ", NOT written down", next);
+        break;
+    }
+    fb->release();
+}
+
 // On NVCleanGPU's start-up thread, before the card is touched. WindowServer waits for the end of the start (newUserClient).
 bool NVCleanFB::recordRead(void *ctx, bool mayStart)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     Card *card = fb->card;
-    char why[128] = {}, text[200], id[32];
+    char why[128] = {}, text[300], id[32];
     int start = kCardStart;
     snprintf(id, sizeof(id), "%04x:%04x/%04x:%04x", card->desc.vendor, card->desc.device, card->desc.subvendor, card->desc.subdevice);
     // before anything else is looked at: a card that hangs in its start is the machine's trouble whoever draws the desktop.
@@ -939,8 +970,19 @@ bool NVCleanFB::recordRead(void *ctx, bool mayStart)
         fb->accelOff("no record of it can be kept on the disk", false);
         return true;
     }
-    snprintf(text, sizeof(text), use == kAccelRests ? "%s; the next start tries once more" : "%s; it stays off", why);
+    if (use == kAccelPauses) {
+        char next[160];
+        persist_accel_next(next, sizeof(next));
+        snprintf(text, sizeof(text), "%s; %s", why, next);
+        strlcpy(restWhy, why, sizeof(restWhy));
+    } else {
+        snprintf(text, sizeof(text), use == kAccelRests ? "%s; the next start tries once more" : "%s; it stays off", why);
+    }
     fb->accelOff(text, false);
+    if (use == kAccelPauses) {
+        fb->retain();
+        if (mk_thread_start(restWatch, fb)) fb->release();          // this start isn't counted then
+    }
     cardLeft = cardLeft || mk_boot_died();              // it hung in the card's own start: not even that
     return !mk_boot_died();
 }
@@ -970,9 +1012,16 @@ void NVCleanFB::serverOpens()
     if (pid == card->serverPid) return;
     // Plain from here on: it looks for display pipes for 30 s (CoreDisplay is set to use them, "no display pipes are present"), then it draws
     // by the processor. The picture stands that long, with our line on it (seen on the mock card, 12-24).
-    if (card->serverPid && !card->accelIsOff && accelServerGone(card->shortLives, now - card->serverAt))
-        accelOff("WindowServer ended twice within seconds", true);
-    card->pipesAtOpen = pipeOpens();
+    const uint32_t pipes = pipeOpens();
+    const uint64_t shown = card->shown();
+    if (card->serverPid) {
+        const bool out = accelLoggedOut(card->leftPid == card->serverPid, pipes > card->pipesAtOpen && !card->drawnPlain, shown != card->shownAtOpen);
+        mk_log("WindowServer %d is gone after %llu s, %llu pictures: %s", card->serverPid, (now - card->serverAt) / 1000000000,
+               (unsigned long long)(shown - card->shownAtOpen), out ? "logged out" : "it did not log out");
+        if (!card->accelIsOff && accelServerGone(card->shortLives, now - card->serverAt, out)) accelOff("WindowServer ended twice within seconds", true);
+    }
+    card->pipesAtOpen = pipes;
+    card->shownAtOpen = shown;
     if (s->pipe) scan_look(s->pipe, card->atOpen);
     card->serverPid = pid;
     card->serverAt = now;
@@ -1243,7 +1292,7 @@ IOReturn NVCleanFB::callPlatformFunction(const OSSymbol *name, bool wait, void *
 // again, and WindowServer follows. One that opens later finds the native mode.
 void NVCleanFB::displayChanged()
 {
-    if (connectProc && connectOn) connectProc(connectTarget, connectRef);
+    connect.call();
 }
 
 void NVCleanFB::stop(IOService *provider)
@@ -1253,6 +1302,7 @@ void NVCleanFB::stop(IOService *provider)
     if (s) card->stopped = true;
     if (s && s->cur != kBootMode) nvc_display_leave();    // plugWatch lets go of this object at once, or the kext could not be unloaded for a while
     if (s && card->gpu) { card->gpu->end(); card->gpu->detach(provider); OSSafeReleaseNULL(card->gpu); }
+    if (s) card->sleep.end();
     IOFramebuffer::stop(provider);
 }
 
@@ -1266,6 +1316,7 @@ void NVCleanFB::free()
     }
     if (card && OSDecrementAtomic(&card->users) == 1) IOFree(card, sizeof(Card));
     card = nullptr;
+    connect.destroy();
     IOFramebuffer::free();
 }
 
@@ -1348,7 +1399,8 @@ IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayMo
     info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz << 16) / 1000);
     info->maxDepthIndex = 0;
     const nvc_listed *l = listed(id);
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((!l && !past(id)) || (l && l->preferred) ? kDisplayModeDefaultFlag : 0);
+    const nvc_listed *was = l ? l : past(id);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (was && was->sharp ? kDisplayModeValidForHiResFlag : 0) | ((!l && !past(id)) || (l && l->preferred) ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
@@ -1398,6 +1450,12 @@ IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
     if (id == s->cur) return kIOReturnSuccess;
     const nvc_listed *l = listed(id);
     if (!l) return kIOReturnUnsupportedMode;
+    const nvc_listed *now = listed(s->cur);
+    if (now && modes_pair(now, l)) {        // the card shows this already, only macOS draws it differently
+        s->cur = id;
+        mk_log("display: mode %d: the picture stays, drawn at %s size", (int)id, l->sharp ? "twice the" : "its own");
+        return kIOReturnSuccess;
+    }
     if (!card->sleep.asks([] { return true; })) {      // it sleeps, or it is away: nothing is asked of it
         mk_log("display: mode %d not set: the card is not awake", (int)id);
         return kIOReturnNotReady;
@@ -1542,13 +1600,19 @@ struct SleepIo {
     bool again(bool there) { return card->gpu->goOn(there); }
     void hold() { mk_screen_hold_asleep(); }
     void release() { mk_screen_release(); }
-    void displayOff() { nvc_display_stop(); }
+    void displayOff() { nvc_pages_keep(1); nvc_display_stop(); }
+    static void drop() { nvc_pages_keep(0); nvc_pages_hold(0); }
     void cardStop() { card->gpu->rest(); }
     bool looks() { if (nvc_mock_injected("pm_answer")) return false; const uint32_t v = keeps() ? nvc_card_peek(&card->desc) : nvc_card_look(&card->desc); return v != 0xffffffff && v == boot0; }
     // macOS gives a card up that was away when it wanted to write the addresses back, at this wake and all later ones
     bool answers() { return looks() || (anaPCIBack(&card->back, card->pci, kIOPCIConfigBaseAddress0, false) && looks()); }
     bool cardStart() { return card->gpu->startAgain(); }
-    bool displayOn() { return nvc_display_start(&d) == 0; }
+    bool displayOn()
+    {
+        if (nvc_display_start(&d)) return false;
+        nvc_pages_keep(0);
+        return true;
+    }
     bool mayRetry() { return !nvc_start_late(); }
     void redraw()
     {
@@ -1571,7 +1635,18 @@ struct SleepIo {
     void away()
     {
         mk_log("wake: the card does not answer; the screen stays dark until it does");
+        card->gpu->wasAway();
         persist_result("away after a sleep");
+        lookAgain();
+    }
+    void failed()
+    {
+        mk_log("wake: the card did not start; the screen is dark, and it is tried again (so far %u times since the wake)", card->sleep.tried);
+        persist_result("not started after a sleep");
+        lookAgain();
+    }
+    void lookAgain()
+    {
         if (card->looking) return;
         card->looking = true;
         fb->retain();
@@ -1581,7 +1656,8 @@ struct SleepIo {
     void ms(unsigned n) { IOSleep(n); }
 };
 
-// A card that was away at the wake is asked once a second, with the controller's gate held: no sleep begins in between.
+// A card that was away at the wake is asked once a second, one that did not start is tried again after a while (CardSleep::later), with the
+// controller's gate held: no sleep begins in between.
 void NVCleanFB::comeBack(void *ctx)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
@@ -1591,13 +1667,16 @@ void NVCleanFB::comeBack(void *ctx)
     SleepIo *io = gate ? (SleepIo *)IOMallocZero(sizeof(SleepIo)) : nullptr;
     if (!io) { card->looking = false; fb->release(); return; }
     io->fb = fb; io->card = card; io->s = s; io->boot0 = card->sleepBoot0;
-    do IOSleep(1000);
-    while (gate->runAction([](OSObject *, void *a, void *, void *, void *) -> IOReturn {
+    do {
+        const unsigned ms = card->sleep.pause();
+        IOSleep(ms ? ms : 1000);
+    } while (gate->runAction([](OSObject *, void *a, void *, void *, void *) -> IOReturn {
         SleepIo *io = (SleepIo *)a;
         Card *card = io->card;
-        if (!card->stopped && !card->powerOff && card->sleep.state == kCardAway && io->answers() && card->sleep.up(*io))
-            mk_log("the card answers again: it is started and lit");
-        if (!card->stopped && card->sleep.state == kCardAway) return kIOReturnNotReady;
+        const bool dark = card->sleep.state != kCardAwake;
+        if (!card->stopped && card->sleep.later(*io, card->powerOff)) return kIOReturnNotReady;
+        if (dark && card->sleep.state == kCardAwake) mk_log("wake: the card is started and lit after all");
+        if (!card->stopped && card->sleep.state == kCardFailed) mk_log("wake: the card does not start: tried again after the next sleep");
         card->looking = false;     // with the gate held: the next wake that misses the card starts a new one
         return kIOReturnSuccess;
     }, fb, io) == kIOReturnNotReady);
@@ -1735,10 +1814,11 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
             io->boot0 = card->sleepBoot0;
             const uint64_t t0 = mk_now_ns();
             if (word.wakes) handleEvent(kIOFBNotifyWillWake);
+            const uint32_t old = word.lights && card->dark && io->keeps() ? screens.open() | me : 0;     // without keeps() the start makes new, black surfaces
             if (word.lights) darkOver("the display wakes");
             // before the start, which then lights the screens or leaves them dark; after it, it lights them by itself
             if (io->keeps()) nvc_pm_keep(!word.lights);
-            if (io->keeps() && nvc_display_dark(!word.lights) && word.lights) mk_log("wake: not every screen could be lit again");
+            card->displays.lit(screens, old, [&] { if (io->keeps() && nvc_display_dark(!word.lights) && word.lights) mk_log("wake: not every screen could be lit again"); });
             if (card->powerOff && startsCard(word, io->keeps())) {
                 card->powerOff = false;
                 if (card->sleep.up(*io)) mk_log("wake: the card is started %s after %llu ms", word.lights ? "and lit again" : "again, its screens stay dark,", (unsigned long long)((mk_now_ns() - t0) / 1000000));
@@ -1755,6 +1835,11 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
         }
         IOFree(io, sizeof(SleepIo));
         return kIOReturnSuccess;
+    }
+    if (attribute == kIOWindowServerActiveAttribute && card) {
+        const uint32_t st = value & kIOWSAA_StateMask;
+        if (st == kIOWSAA_From_Accelerated) card->leftPid = card->serverPid;
+        else if (st == kIOWSAA_Accelerated || st == kIOWSAA_To_Accelerated) card->leftPid = 0;
     }
     if (attribute == kIOMirrorAttribute && s && several()) card->mirror.inMirror((uint32_t)s->n);
     return IOFramebuffer::setAttribute(attribute, value);
@@ -1794,25 +1879,22 @@ IOReturn NVCleanFB::registerForInterruptType(IOSelect type, IOFBInterruptProc pr
                                              void **interruptRef)
 {
     if (type != kIOFBConnectInterruptType) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
-    connectProc = proc;
-    connectTarget = target;
-    connectRef = ref;
-    connectOn = true;
-    if (interruptRef) *interruptRef = &connectProc;
+    connect.set(proc, target, ref);
+    if (interruptRef) *interruptRef = &connect;
     return kIOReturnSuccess;
 }
 
+// Only IOFramebuffer::stop calls it, with its two gates held: waits for a call on its way
 IOReturn NVCleanFB::unregisterInterrupt(void *interruptRef)
 {
-    if (interruptRef != &connectProc) return IOFramebuffer::unregisterInterrupt(interruptRef);
-    connectProc = nullptr;
-    connectOn = false;
+    if (interruptRef != &connect) return IOFramebuffer::unregisterInterrupt(interruptRef);
+    connect.off();
     return kIOReturnSuccess;
 }
 
 IOReturn NVCleanFB::setInterruptState(void *interruptRef, UInt32 state)
 {
-    if (interruptRef != &connectProc) return IOFramebuffer::setInterruptState(interruptRef, state);
-    connectOn = state != 0;
+    if (interruptRef != &connect) return IOFramebuffer::setInterruptState(interruptRef, state);
+    connect.state(state != 0);
     return kIOReturnSuccess;
 }

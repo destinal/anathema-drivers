@@ -2,7 +2,8 @@
 # Plants one defect after the other into a copy of the engine: bdw_test must fail with each. OUT = a folder for the copies and programs
 import os, shutil, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
-here = os.path.dirname(os.path.abspath(__file__)); out = os.environ["OUT"]; src = {f: open(here + "/../" + f).read() for f in ("hgt.cpp", "hgt_eu.cpp", "hgt_eu.h", "hgt_marks.h")}
+NICE = os.environ.get("NICE", "nice -n 39").split()
+here = os.path.dirname(os.path.abspath(__file__)); out = os.environ["OUT"]; src = {f: open(here + "/../" + f).read() for f in ("hgt.cpp", "hgt.h", "hgt_eu.cpp", "hgt_eu.h", "hgt_marks.h")}
 plants = [
  ("stage 2 resets", "\th->up = false;\n\thgtStop(h);\n\treturn HGT_ESTAGE;", "\thgtStop(h);\n\treturn HGT_ESTAGE;"),
  ("clock kept out, back after sleep", "if (!h->noClock) clock(h, cap);", "clock(h, cap);"),
@@ -85,6 +86,47 @@ plants = [
  ("nobody's program counts as the same", "(!owner.pid || h->only.pid != owner.pid", "(h->only.pid != owner.pid", "one"),
  ("the user isn't compared", "h->only.uid != owner.uid", "false", "one"),
  ("the code isn't compared", "__builtin_memcmp(h->only.code, owner.code, sizeof owner.code)))", "false))", "one"),
+ # the engine's stop; hsw: seen by Haswell's tests
+ ("stop: without the idle bit it's a hang", "if (!came || !l.empty || !l.told) return false;", "if (!came || !l.empty || !l.idle || !l.told) return false;"),
+ ("stop: only one stop", "while (l.tries++, !(l.zero = ringOff(h)) && came && h->ops.now(h->ops.ctx) < end)", "while (l.tries++, !(l.zero = ringOff(h)) && false)"),
+ ("stop: a ring that isn't empty will do", "if (!came || !l.empty || !l.told) return false;", "if (!came || !l.told) return false;"),
+ ("stop: a hang isn't looked for", "const bool there = came(h, 50000, patient);", "came(h, 50000, patient); const bool there = true;"),
+ ("stop: no reset for a head that stays", "		l.zero = resetEngine(h) && forcewake(h, true);\n", "		l.zero = false;\n"),
+ ("stop: a head that stays is no matter", "	if (!l.zero) {\n		if (h->st.headStuck", "	if (!l.zero) l.zero = true;\n	if (false) {\n		if (h->st.headStuck"),
+ ("stop: whoever was cleared behind is to blame", "!h->clearOdd && !quiet()", "!quiet()"),
+ ("stop: without the idle bit it's a hang, hsw", "if (!came || !l.empty || !l.told) return false;", "if (!came || !l.empty || !l.idle || !l.told) return false;", "hsw"),
+ ("stop: only one stop, hsw", "while (l.tries++, !(l.zero = ringOff(h)) && came && h->ops.now(h->ops.ctx) < end)", "while (l.tries++, !(l.zero = ringOff(h)) && false)", "hsw"),
+ ("stop: a bare reset after a client, hsw", "		if (h->cur && h->cur->idx) return false;\n", "", "hsw"),
+ ("keep: the one before loses its device", "else if (!l.came) { if (h->st.outKept++", "else if (!l.came) { out->dead = true; if (h->st.outKept++"),
+ ("keep: half of an image goes back in", "if (s->torn) { copy(", "if (false) { copy("),
+ ("keep: nobody says that the image is half", "h->cur->torn = h->cur->idx && !h->stand.saved;", "h->cur->torn = false;"),
+ ("keep: the saving is taken for done", "h->stand.saved = there || hws(h, HGT_HWS_SAVED) == n;", "h->stand.saved = true;"),
+ ("keep: a whole image is thrown away", "h->stand.saved = there || hws(h, HGT_HWS_SAVED) == n;", "h->stand.saved = false;"),
+ ("keep: the other copy is never made", "copy(s->kept.cpu, s->ctx.cpu, HGT_CTX_PAGES * 4096);", ""),
+ ("keep: the other copy is the kernel's", "copy(s->kept.cpu, s->ctx.cpu, HGT_CTX_PAGES * 4096);", "copy(s->kept.cpu, h->space[0].ctx.cpu, HGT_CTX_PAGES * 4096);"),
+ ("keep: work that never ends is forgiven for ever", "const bool again = !l.quiet && tooOften(out, now) == 3;", "const bool again = false;"),
+ ("keep: work that never ends, once is enough", "!l.quiet && tooOften(out, now) == 3;", "!l.quiet;"),
+ ("keep: work that never ends, twice is enough", "!l.quiet && tooOften(out, now) == 3;", "!l.quiet && tooOften(out, now) >= 2;"),
+ ("keep: registers that don't load, two tries", "out = tooOften(s, h->ops.now(h->ops.ctx)) == 3;", "out = tooOften(s, h->ops.now(h->ops.ctx)) >= 2;"),
+ ("keep: nothing is ever forgotten", "const uint32_t n = 1 + (s->odd[1] && t - s->odd[1] < HGT_ODD_NS) + (s->odd[0] && t - s->odd[0] < HGT_ODD_NS);", "const uint32_t n = 1 + !!s->odd[1] + !!s->odd[0];"),
+ ("keep: a stuck saving counts as its work", "!l.quiet && tooOften(out, now) == 3;", "tooOften(out, now) == 3;"),
+ ("keep: registers that don't load, one try", "out = tooOften(s, h->ops.now(h->ops.ctx)) == 3;", "out = true;"),
+ ("keep: registers that don't load, tries for ever", "out = tooOften(s, h->ops.now(h->ops.ctx)) == 3;", ""),
+ ("keep: the kernel's tries are never forgotten", "	h->space[0].odd[0] = h->space[0].odd[1] = 0;", ""),
+ ("keep: only its own success forgets them", "	h->space[0].odd[0] = h->space[0].odd[1] = 0;", "	if (!s->idx) s->odd[0] = s->odd[1] = 0;"),
+ ("keep: the copy is made only once", "if (s->keptNs && (", "if (s->keptNs || ("),
+ ("keep: the copy is made every time", "(s->completed > HGT_KEPT_JOBS && t - s->keptNs < HGT_KEPT_NS)", "false"),
+ ("keep: the copy waits from the start", "s->completed > HGT_KEPT_JOBS && ", ""),
+ ("keep: the copy gets too old", "HGT_KEPT_NS = 1000000000", "HGT_KEPT_NS = 3000000000", "hgt.h"),
+ ("keep: the next one pays for it", "if (!l.came) { charge(out->prog, now - t); t = now; }", ""),
+ ("keep: the one before loses its device, hsw", "else if (!l.came) { if (h->st.outKept++", "else if (!l.came) { out->dead = true; if (h->st.outKept++", "hsw"),
+ ("keep: half of an image goes back in, hsw", "if (s->torn) { copy(", "if (false) { copy(", "hsw"),
+ ("keep: the other copy is never made, hsw", "copy(s->kept.cpu, s->ctx.cpu, HGT_CTX_PAGES * 4096);", "", "hsw"),
+ ("keep: registers that don't load, one try, hsw", "out = tooOften(s, h->ops.now(h->ops.ctx)) == 3;", "out = true;", "hsw"),
+ ("keep: half of a job goes on without its registers, cut", "(!l.saved && halfDone(h, out))", "false", "hsw", "cut"),
+ ("keep: a waiting rest isn't seen, cut", "if (j.s == s && j.progDone && j.progDone < j.progLen) return true;", "if (j.s == s && j.progDone && j.progDone < j.progLen && i < h->issued) return true;", "hsw", "cut"),
+ ("keep: whoever has a job waiting loses it, cut", "if (j.s == s && j.progDone && j.progDone < j.progLen) return true;", "if (j.progDone < j.progLen) return true;", "hsw", "cut"),
+ ("the thread that hasn't started, hsw", "h->stand.thread = true;", "", "hsw"),
  # the test build: the driver's own marks
  ("marks: no clearing between two clients", "if (other && !clearEU", "if (false && !clearEU", "marks"),
  ("marks: units numbered 0 to 7", "i < 1024 && (i >> 7 & 3) < 3 && !(i >> 3 & 4) && (i & 7) < 7", "i < 1024 && (i >> 7 & 3) < 3 && (i >> 3 & 15) < 8 && (i & 7) < 7", "hgt_eu.h", "marks"),
@@ -105,11 +147,13 @@ def run(i):
 		for n in os.listdir(here + "/../" + d):
 			if n.endswith((".h", ".cpp")): shutil.copyfile(here + "/../" + d + n, tree + "/" + d + n)
 	open(tree + "/" + file, "w").write(text)
-	c = subprocess.run(["nice", "-n", "39", "c++", "-std=gnu++17", "-g", "-O1", "-w", "-DHGT_GEN=8", "-DHGT_CLEAR_PROVEN=%d" % (not one and not marks), *(["-DREAL_CHECKER", "-DHGT_MARKS_TEST_NEVER_SHIP", "-DHGT_MARKS_UNTIL=0", tree + "/hgt_parse.cpp"] if marks else []), "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", tree + "/tests/bdw_test.cpp", tree + "/hgt.cpp", tree + "/hgt_eu.cpp", "-o", exe], capture_output=True, text=True)
+	hsw = "hsw" in more
+	if hsw: c = subprocess.run(NICE + ["c++", "-std=gnu++17", "-g", "-O1", "-w", "-I" + tree, tree + "/tests/" + ("cut_test.cpp" if "cut" in more else "hgt_test.cpp"), tree + "/hgt.cpp", tree + "/hgt_eu.cpp", tree + "/hgt_parse.cpp", "-o", exe], capture_output=True, text=True)
+	else: c = subprocess.run(NICE + ["c++", "-std=gnu++17", "-g", "-O1", "-w", "-DHGT_GEN=8", "-DHGT_CLEAR_PROVEN=%d" % (not one and not marks), *(["-DREAL_CHECKER", "-DHGT_MARKS_TEST_NEVER_SHIP", "-DHGT_MARKS_UNTIL=0", tree + "/hgt_parse.cpp"] if marks else []), "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined", tree + "/tests/bdw_test.cpp", tree + "/hgt.cpp", tree + "/hgt_eu.cpp", "-o", exe], capture_output=True, text=True)
 	if c.returncode: return name, "NOT BUILT " + c.stderr[:300]
-	try: r = subprocess.run([exe] + (["parking"] if name.startswith("park:") else []), capture_output=True, text=True, timeout=1800, env=dict(os.environ, FIRST="1", ASAN_OPTIONS="quarantine_size_mb=8"))
+	try: r = subprocess.run(NICE + [exe] + (["parking"] if name.startswith("park:") else ["stops"] if name.startswith("stop:") or (hsw and name.startswith("keep:") and "cut" not in more) else ["stuck"] if name.startswith("keep:") and not hsw else []), capture_output=True, text=True, timeout=1800, env=dict(os.environ, FIRST="1", ASAN_OPTIONS="quarantine_size_mb=8"))
 	except subprocess.TimeoutExpired: return name, "NOT CAUGHT: never ends, no check said so"
-	line = next((l for l in (r.stdout + r.stderr).splitlines() if "FAILED" in l or "ERROR" in l or "runtime error" in l), "")
+	line = next((l for l in (r.stdout + r.stderr).splitlines() if "FAIL" in l or "ERROR" in l or "runtime error" in l), "")
 	return name, "caught: " + line[:110] if r.returncode else "MISSED"
 missed = 0
 if len(sys.argv) > 1: plants = [p for p in plants if any(w in p[0] for w in sys.argv[1:])]          # words of the names wanted

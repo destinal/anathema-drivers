@@ -46,6 +46,7 @@ static int state;
 static volatile uint64_t overNs;         // when the start was over, since the driver loaded; 0: not yet
 static volatile bool overOk;
 static nvc_panic_state regs;
+static bool shown;                      // the text is somewhere a screen may show
 static char head[2][200];
 static char steps[13][200];             // the stage and the last trace lines, from memory
 static unsigned nSteps;
@@ -60,11 +61,16 @@ static void drawCell(const Screen &s, uint32_t col, uint32_t row, unsigned char 
     }
 }
 
+// A card that takes writes slowly: what is drawn after this long is enough, the restart comes first.
+static const uint64_t kDrawNs = 3000000000ULL;
+static uint64_t drawSince;
+
 // Text from row on, long lines wrapped, each row blanked to its end. Returns the next free row.
 static uint32_t drawText(const Screen &s, uint32_t row, const char *t, const char *end, uint32_t fg)
 {
     uint32_t col = 0;
     for (; t < end && *t && row < s.rows; t++) {
+        if (!col && mk_now_ns() - drawSince > kDrawNs) return s.rows;
         unsigned char c = (unsigned char)*t;
         if (c != '\n') {
             drawCell(s, col++, row, c < 0x20 || c > 0x7e ? ' ' : c, fg);
@@ -83,6 +89,8 @@ static uint32_t drawText(const Screen &s, uint32_t row, const char *t, const cha
 
 static void drawAll(const Screen &s, bool all)
 {
+    drawSince = mk_now_ns();
+    shown = true;
     static const char blank[] = "\n";
     uint32_t row = drawText(s, 0, blank, blank + 1, 0);
     for (auto &h : head) row = drawText(s, row, h, h + sizeof(h), 0x00ffff00);
@@ -111,10 +119,11 @@ static void show(bool all)
 {
     uint32_t pitch, w, h;
     void *va = nvc_panic_surface(&pitch, &w, &h);
+    shown = false;
     if (va && regs.virt) {
         Screen s = { (volatile uint32_t *)va, pitch, w / 8, h / 16 };
         nvc_panic_bar1(0, &regs);
-        drawAll(s, all);
+        if (!nvc_panic_gone(0)) drawAll(s, all);
     }
     if (state == NVC_PANIC_DONE && va) return;      // lit and handed over: the boot screen is gone
     nvc_panic_bar1(1, &regs);
@@ -122,7 +131,8 @@ static void show(bool all)
     snprintf(head[1], sizeof(head[1]), "BAR1 mode: vf 0x%08x -> 0x%08x, bus 0x%08x -> 0x%08x; boot screen write reaches its "
              "video memory: %s; new surface: %s", regs.vf, regs.vf_now, regs.bus, regs.bus_now,
              lands < 0 ? "unknown" : lands ? "yes" : "NO", va ? "mapped" : "none");
-    if (boot.va) drawAll(boot, all);
+    if (nvc_panic_gone(0)) snprintf(head[1], sizeof(head[1]), "The NVIDIA card does not answer any more: nothing is asked of it or drawn into its memory.");
+    if (boot.va && !nvc_panic_gone(bootPhys)) drawAll(boot, all);
 }
 
 IOReturn NVCleanPanic::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
@@ -151,8 +161,10 @@ IOReturn NVCleanPanic::callPlatformFunction(const OSSymbol *fn, bool wait, void 
     if ((type == kPEPanicEnd || type == kPEPanicRestartCPU) && !waited) {
         waited = true;
         show(true);
-        printf("nvclean: panic text drawn; restarting in %u s\n", waitSeconds);
-        for (uint32_t ms = 0; ms < waitSeconds * 1000; ms++) IODelay(1000);
+        // nobody can photograph what could not be drawn
+        const uint32_t stay = !shown && nvc_panic_gone(0) ? 0 : waitSeconds;
+        printf("nvclean: panic text %s; restarting in %u s\n", shown ? "drawn" : "not drawn", stay);
+        for (uint32_t ms = 0; ms < stay * 1000; ms++) IODelay(1000);
     }
     return kIOReturnSuccess;
 }

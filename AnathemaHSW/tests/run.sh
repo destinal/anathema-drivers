@@ -1,5 +1,6 @@
 #!/bin/bash
 # host tests of the portable core and of the user client's backend on the simulated chip; OUT = where the programs go
+# QUICK=1, for every push: all of it is built, and all but the long hgt_test runs; the long list runs that too
 set -e
 cd "$(dirname "$0")"; B=${OUT:-.}
 F="-std=gnu++17 -g -O1 -Wall -fsanitize=address,undefined"
@@ -15,7 +16,10 @@ ${CXX:-c++} $F desk_test.cpp -o "$B/desk_test"
 "$B/desk_test"
 ${CXX:-c++} $F -DHGT_GEN=8 desk_test.cpp -o "$B/desk8_test"
 "$B/desk8_test"
-"$B/hgt_test" "$@"
+bash ./record.sh
+[ -n "${QUICK:-}" ] || "$B/hgt_test" "$@"
+${CXX:-c++} -std=gnu++17 -g -O2 -Wall fair_test.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o "$B/fair_test"
+"$B/fair_test"
 "$B/cut_test" "$@"
 "$B/accel_test"
 mkdir -p "$B/inc/IOKit" "$B/inc/sys"; for h in IOKit/IOLib IOKit/IOLocks IOKit/IOUserClient sys/kauth sys/proc; do echo '#include "limit_kern.h"' > "$B/inc/$h.h"; done

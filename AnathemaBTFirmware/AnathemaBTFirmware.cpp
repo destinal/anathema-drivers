@@ -43,6 +43,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "btboard.h"
 #include "btfw.h"
 #include "btid.h"
+#include "btway.h"
 #include "btname.h"
 #include "btsleep.h"
 #include "btswitch.h"
@@ -53,9 +54,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 enum { kBuf = 1024, kIo = 4096, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek = 0x0bda, kVendorMediaTek = 0x0e8d };
 
 /* on the device object: it lives exactly as long as the chip keeps what we gave it */
-static const char kReady[] = "AnathemaBTReady", kAsked[] = "AnathemaBTAsked";
-/* on it too: the service will be told a board's name for it. The launcher of the service (r273/btstub) looks here */
-static const char kBoard[] = "AnathemaBTBoard";
+static const char kReady[] = "AnathemaBTReady", kAsked[] = "AnathemaBTAsked", kAnswers[] = "AnathemaBTAnswers", kSilent[] = "AnathemaBTSilent";   /* the last two: btway_judge() */
 
 /* the host family has two numbers for it: IOReturn.h's, and kIOUSBTransactionTimeout of USB.h */
 static bool timedOut(IOReturn r) { return r == kIOReturnTimeout || r == (IOReturn)0xe0004051; }
@@ -297,7 +296,9 @@ static bool usesAnother(IOUSBHostDevice *d)
 	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
 	while (OSObject *o = it && !is ? it->getNextObject() : nullptr) {
 		auto *e = OSDynamicCast(IOUSBHostDevice, o);
-		is = e && e != d && openedBy(e, true);
+		/* AnathemaBTVirt's says nothing about who has it open. It makes room for ours within a second or two, and the
+		 * service ends with it: ended now, it might take that one again */
+		is = e && e != d && (openedBy(e, true) || (!e->isInactive() && !strcmp(e->getMetaClass()->getClassName(), "AnathemaBTVDevice")));
 	}
 	OSSafeReleaseNULL(it);
 	OSSafeReleaseNULL(m);
@@ -338,165 +339,7 @@ static void watch(IOUSBHostDevice *d)
 		    pid == gWatch.old ? "the adapter is new to a service that ran before, which won't set it up" : "nobody uses the adapter", pid, age / 1000);
 }
 
-/* ---- the board's name, for the service only (btboard.h) ---- */
-
-extern "C" int csproc_get_platform_binary(proc_t p);    /* XNU bsd/sys/codesign.h; com.apple.kpi.private */
-extern "C" const char *cs_identity_get(proc_t p);
-
-static bool serviceAsks()
-{
-	proc_t p = current_proc();
-	return btboard_tell(csproc_get_platform_binary(p) != 0, cs_identity_get(p));
-}
-
-class AnathemaBTBoard : public OSDictionary {
-	OSDeclareDefaultStructors(AnathemaBTBoard)
-public:
-	static AnathemaBTBoard *make();
-	void free() override;
-	using OSDictionary::getObject;
-	OSObject *getObject(const OSSymbol *key) const override;
-
-private:
-	const OSSymbol *key;
-	OSData *name;                   /* goes with this object: who asks us holds us until he has a hold of the answer */
-};
-OSDefineMetaClassAndStructors(AnathemaBTBoard, OSDictionary)
-
-AnathemaBTBoard *AnathemaBTBoard::make()
-{
-	auto *b = new AnathemaBTBoard;
-	if (b && b->initWithCapacity(1)) {
-		b->key = OSSymbol::withCStringNoCopy(BTBOARD_KEY);
-		b->name = OSData::withBytes(BTBOARD_NAME, sizeof BTBOARD_NAME);
-		if (b->key && b->name)
-			return b;
-	}
-	OSSafeReleaseNULL(b);
-	return nullptr;
-}
-
-void AnathemaBTBoard::free()
-{
-	OSSafeReleaseNULL(key);
-	OSSafeReleaseNULL(name);
-	OSDictionary::free();
-}
-
-OSObject *AnathemaBTBoard::getObject(const OSSymbol *k) const
-{
-	if (!k || k != key)
-		return OSDictionary::getObject(k);
-	return serviceAsks() ? name : nullptr;
-}
-
-/* in the place of the root's own name (btboard.h): its bytes, for the service the other name. A list, a single question and the
- * kernel's own readers all take the bytes from here; a kernel thread has no signed name and gets the root's own */
-class AnathemaBTBoardOver : public OSData {
-	OSDeclareDefaultStructors(AnathemaBTBoardOver)
-public:
-	static AnathemaBTBoardOver *make(const OSData *own);
-	using OSData::getBytesNoCopy;
-	const void *getBytesNoCopy() const override;
-};
-OSDefineMetaClassAndStructors(AnathemaBTBoardOver, OSData)
-
-static const char kBoardName[] = BTBOARD_NAME;
-
-AnathemaBTBoardOver *AnathemaBTBoardOver::make(const OSData *own)
-{
-	auto *b = new AnathemaBTBoardOver;
-	if (b && !b->initWithData(own))
-		OSSafeReleaseNULL(b);
-	return b;
-}
-
-const void *AnathemaBTBoardOver::getBytesNoCopy() const
-{
-	return serviceAsks() ? kBoardName : OSData::getBytesNoCopy();
-}
-
-/* gBoardLock is taken before gPastLock, never inside it */
-static IOLock *gBoardLock;
-static OSObject *gBoard;                /* ours on the root */
-static OSData *gOwnName;                /* the root's own name, when ours is in its place */
-
-/* before the service may look at `d`. true: the name is there */
-static bool boardOn(IOUSBHostDevice *d)
-{
-	if (!gBoardLock || anxOff("btboard"))
-		return false;
-	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
-	if (!root)
-		return false;
-	IOLockLock(gBoardLock);
-	if (!gBoard) {
-		OSObject *name = root->copyProperty(BTBOARD_KEY), *in = root->copyProperty(BTBOARD_IN);
-		OSData *own = OSDynamicCast(OSData, name);
-		enum btboard_way way = btboard_way(name, own ? own->getLength() : 0, in);
-		if (way == BTBOARD_LEAVE)
-			LOG("the PC has %s already, left as it is", name ? "a board name" : "a " BTBOARD_IN);
-		else {
-			gBoard = way == BTBOARD_OVER ? (OSObject *)AnathemaBTBoardOver::make(own) : AnathemaBTBoard::make();
-			if (gBoard && !root->setProperty(way == BTBOARD_OVER ? BTBOARD_KEY : BTBOARD_IN, gBoard))
-				OSSafeReleaseNULL(gBoard);
-			if (gBoard && way == BTBOARD_OVER) {
-				own->retain();
-				gOwnName = own;
-			}
-			if (gBoard)
-				LOG("the Bluetooth service, and nobody else, is told the board name " BTBOARD_NAME "%s", gOwnName ? ", all others the PC's own" : "");
-		}
-		OSSafeReleaseNULL(name);
-		OSSafeReleaseNULL(in);
-	}
-	bool is = gBoard != nullptr;
-	if (is)
-		d->setProperty(kBoard, kOSBooleanTrue);
-	IOLockUnlock(gBoardLock);
-	root->release();
-	return is;
-}
-
-/* true: the name is still there. It goes with the last adapter, or `now` */
-static bool boardStays(bool now)
-{
-	if (!gBoardLock)
-		return false;
-	IOLockLock(gBoardLock);
-	bool any = false;
-	OSDictionary *m = gBoard ? IOService::serviceMatching("IOUSBHostDevice") : nullptr;
-	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
-	while (OSObject *o = it ? it->getNextObject() : nullptr) {
-		auto *d = OSDynamicCast(IOUSBHostDevice, o);
-		if (!d || d->isInactive() || d->getProperty(kBoard) != kOSBooleanTrue)
-			continue;
-		any = true;
-		if (now)
-			d->removeProperty(kBoard);
-	}
-	OSSafeReleaseNULL(it);
-	OSSafeReleaseNULL(m);
-	if (gBoard && (now || !any)) {
-		IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
-		bool gone = root != nullptr;
-		if (root && gOwnName) {
-			OSObject *is = root->copyProperty(BTBOARD_KEY);
-			gone = is != gBoard || root->setProperty(BTBOARD_KEY, gOwnName);
-			OSSafeReleaseNULL(is);
-		} else if (root)
-			root->removeProperty(BTBOARD_IN);
-		if (gone) {
-			OSSafeReleaseNULL(gOwnName);
-			OSSafeReleaseNULL(gBoard);
-			LOG("no adapter: the board name is gone");
-		}
-		OSSafeReleaseNULL(root);
-	}
-	bool stays = gBoard != nullptr;
-	IOLockUnlock(gBoardLock);
-	return stays;
-}
+#include "btboard_root.h"
 
 /* from the kext's start routine. Asked for once and not by each guard(): macOS looks up whose handler it is under the lock that
  * an unload by hand holds until our objects are gone (26C62), so a guard that began in the middle of one waited for the unload,
@@ -646,6 +489,18 @@ static void numberOf(IOUSBHostDevice *d, uint32_t to)
 {
 	d->setProperty("idVendor", to >> 16, 16);
 	d->setProperty("idProduct", to & 0xffff, 16);
+}
+
+/* the adapter goes over to macOS, unless AnathemaBTVirt's leads: then it is put aside before anybody can choose it (btway.h). Right after given() */
+static void behind(IOUSBHostDevice *d)
+{
+	IOService *r = IOService::getResourceService();
+	OSNumber *v = OSDynamicCast(OSNumber, d->getProperty("idVendor")), *p = OSDynamicCast(OSNumber, d->getProperty("idProduct"));
+	if (!r || !r->getProperty(BTWAY_LEADS) || !v || !p || v->unsigned16BitValue() == 0xffff)
+		return;
+	if (!d->getProperty(BTWAY_ASIDE))
+		d->setProperty(BTWAY_ASIDE, (uint32_t)v->unsigned16BitValue() << 16 | p->unsigned16BitValue(), 32);
+	numberOf(d, 0xffffffff);
 }
 
 /* the guard's thread only. A service that finds the adapter busy tries again and never comes to an end with it (26C62: opened once
@@ -1107,6 +962,11 @@ IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 	const StandardUSB::DeviceDescriptor *dd = d ? d->getDeviceDescriptor() : nullptr;
 	if (!dd || !super::probe(provider, score))
 		return nullptr;
+	uint32_t virt = BTWAY_DEFAULT;  /* what AnathemaBTVirt takes, and shows macOS an adapter of its own for (btway.h) */
+	PE_parse_boot_argn("anbtvirt", &virt, sizeof virt);
+	if (!anxOff("btvirt") && btway_virtual(btway_mode(virt), btway_family(OSSwapLittleToHostInt16(dd->idVendor), getProperty("AnathemaUntested") || getProperty("AnathemaAsk"),
+	    getProperty("AnathemaRuns"), getProperty("AnathemaQualcomm"), getProperty("AnathemaMediaTek"))))
+		return nullptr;
 	if (gPastLock) {
 		IOLockLock(gPastLock);
 		bool given = d == gOut;
@@ -1124,8 +984,11 @@ IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor);
 	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek) {
 		if (btid_untouched(vendor) && !d->getProperty(kReady) && !anxOff("btfirmware")) {
+			if (btway_mode(virt) == BTWAY_AUTO && !d->getProperty(kAsked))
+				return this;    /* start() asks whether it lives: a better one may be waiting behind it */
 			nameAs(d, false);
 			given(d, false);
+			behind(d);
 		}
 		return nullptr;
 	}
@@ -1594,17 +1457,37 @@ bool AnathemaBTFirmware::start(IOService *provider)
 	ids = (uint32_t)vendor << 16 | product;
 	if (OSNumber *n = OSDynamicCast(OSNumber, provider->getProperty("locationID")))
 		location = n->unsigned32BitValue();
+	if (getProperty("AnathemaOwnIdsOnly") && btid_untouched(vendor)) {
+		if (take(d)) {
+			btfw_init(&core, &ops, this, BTFW_ANY, product);
+			core.release = OSSwapLittleToHostInt16(dd->bcdDevice);
+			if (btfw_identify(&core) != BTFW_FAILED)
+				d->setProperty(kAnswers, kOSBooleanTrue);
+			quiet();
+		}
+		LOG("%04x:%04x %s", vendor, product, d->getProperty(kAnswers) ? "answers, needs nothing from us" : "does not answer");
+		d->setProperty(kAsked, kOSBooleanTrue);
+		nameAs(d, false);               /* from here on as probe() does it without AnathemaBTVirt */
+		given(d, false);
+		behind(d);
+		giveBack();
+		super::stop(provider);
+		return false;
+	}
 	if (holds() && hold(d))
 		return true;
 	enum btfw_state st = BTFW_FAILED;
+	bool silent = false;
 	if (take(d)) {
 		btfw_init(&core, &ops, this, vendor == kVendorIntel ? BTFW_INTEL : getProperty("AnathemaRuns") ? BTFW_ANY : getProperty("AnathemaQualcomm") ? BTFW_QUALCOMM :
 		    getProperty("AnathemaMediaTek") || getProperty("AnathemaLookInside") || vendor == kVendorMediaTek ? BTFW_MEDIATEK :
 		    !getProperty("AnathemaAsk") ? BTFW_REALTEK : saysMediaTek(d) ? BTFW_MEDIATEK : BTFW_ANY, product);
 		core.release = OSSwapLittleToHostInt16(dd->bcdDevice);
 		st = btfw_identify(&core);
-		if (st == BTFW_RUNNING && !anxOff("btsettle") && btfw_settle(&core))
+		if (st == BTFW_RUNNING && !anxOff("btsettle") && btfw_settle(&core)) {
 			LOG("no answer to a reset, handed over as it is");
+			silent = true;
+		}
 		quiet();
 	}
 	Past p = past(location, ids);
@@ -1641,11 +1524,16 @@ bool AnathemaBTFirmware::start(IOService *provider)
 		LOG("%04x:%04x %s", vendor, product, why);
 		if (!getProperty("AnathemaAsk"))
 			dev->setProperty(kAsked, kOSBooleanTrue);
+		if (btway_answers(st == BTFW_RUNNING || (st == BTFW_NEEDS && p.loads), silent))
+			dev->setProperty(kAnswers, kOSBooleanTrue);
+		if (silent)
+			dev->setProperty(kSilent, kOSBooleanTrue);
 		if (st != BTFW_FAILED) {
 			remember({ location, ids, 0, 0, 0 });
 			showAs();
 			nameAs(dev, btid_shown(ids) != ids && !anxOff("btid"));
 			given(dev, true);
+			behind(dev);
 		}
 		giveBack();
 		super::stop(provider);
@@ -1797,9 +1685,11 @@ again:
 			LOG("%s loaded in %llu ms", core.files[0], nowMs() - t);
 		remember({ location, ids, 0, 0, 0 });
 		dev->setProperty(kReady, kOSBooleanTrue);
+		dev->setProperty(kAnswers, kOSBooleanTrue);
 		showAs();
 		nameAs(dev, btid_shown(ids) != ids && !anxOff("btid"));
 		given(dev, true);
+		behind(dev);
 		giveBack();
 		if (!endLoad() && terminate(kIOServiceSynchronous))
 			dev->registerService();

@@ -69,10 +69,12 @@ static inline int
 xtx_offscreen_stable(const struct xtx_offscreen_sample *a, const struct xtx_offscreen_sample *b)
 {
 	if (!a || !b || a == b || !a->valid || !b->valid) return 0;
-	/* Idle pipes may have stale surfaces, but a routing change between
-	 * samples is evidence that the display state is not stable. */
+	/* Two idle samples can disagree on TTU disable or other control
+	 * bits outside the decoded route. Ignore stale surfaces as before. */
 	for (unsigned n = 0; n < XTX_PIPES; ++n)
-		if (a->state.pipe[n].timing != b->state.pipe[n].timing) return 0;
+		if (a->controls.hubp[n] != b->controls.hubp[n] ||
+		    a->controls.otg[n] != b->controls.otg[n] ||
+		    a->state.pipe[n].timing != b->state.pipe[n].timing) return 0;
 	return (a->memory.bar0 == b->memory.bar0 && a->memory.bar0_bytes == b->memory.bar0_bytes &&
 	    a->memory.vram_bytes == b->memory.vram_bytes && a->memory.boot_fb == b->memory.boot_fb &&
 	    a->memory.boot_fb_bytes == b->memory.boot_fb_bytes && xtx_guard_same(&a->state, &b->state));

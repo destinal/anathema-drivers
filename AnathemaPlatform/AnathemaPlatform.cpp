@@ -19,6 +19,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -27,7 +28,11 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/hid/IOHIDDeviceKeys.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
+#include <kern/thread_call.h>
 #include <pexpert/pexpert.h>
+// in com.apple.kpi.unsupported, not in the headers a kext sees
+extern "C" void *kernel_pmap;
+extern "C" ppnum_t pmap_find_phys(void *map, addr64_t at);
 #include "acpi_power.h"
 #include "buttons.h"
 #include "ec_query.h"
@@ -595,7 +600,7 @@ SInt32 AnathemaBattery::slots, AnathemaBattery::empties;
 // ---------------------------------------------------------------- lid
 
 // To the panel's AnathemaBacklight: the lid closed (argument not null) or opened.
-enum { kAnathemaMessageLid = iokit_vendor_specific_msg(0x1d) };
+enum { kAnathemaMessageLid = iokit_vendor_specific_msg(0x1d), kAnathemaMessageWipe = iokit_vendor_specific_msg(0x1e) };
 
 class AnathemaLid : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaLid)
@@ -610,7 +615,56 @@ class AnathemaLid : public AnathemaPolled {
 
     bool lid(uint64_t *open) { return integer(device, "_LID", open); }
     uint64_t seconds() { return uptime(); }
+    void pace(unsigned ms) { hurry = ms; }
     bool batteryEmpty() { return AnathemaBattery::anyEmpty(); }
+    // The sleep that waits for the lock window: LateAnswer. Not on this driver's own thread, which the firmware's _LID may hold up.
+    friend struct LateAnswer;
+    IONotifier *news;                   // of the root domain
+    thread_call_t due;
+    uint64_t asked;                     // when it said "will sleep"
+    void later(unsigned ms) {
+        uint64_t deadline;
+        clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(due, deadline);
+    }
+    uint64_t clock() {                  // ms, standing still during a sleep
+        uint64_t now, ns;
+        clock_get_uptime(&now);
+        absolutetime_to_nanoseconds(now, &ns);
+        return ns / 1000000 + 1;
+    }
+    bool acknowledge(void *ref) {
+        IOReturn r = acknowledgeSleepWakeNotification(ref);
+        uint64_t now, ns;
+        clock_get_uptime(&now);
+        absolutetime_to_nanoseconds(now - asked, &ns);
+        IOLog("AnathemaLid: the sleep waited %u ms, 0x%x\n", (unsigned)(ns / 1000000), r);
+        return r == kIOReturnSuccess;
+    }
+    static void isDue(thread_call_param_t me, thread_call_param_t) { ((AnathemaLid *)me)->glue.late.answer(*(AnathemaLid *)me); }
+    static IOReturn hears(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t size) {
+        AnathemaLid *me = (AnathemaLid *)target;
+        if (type != kIOMessageSystemWillSleep || !argument || size < sizeof(IOPowerStateChangeNotification)) return kIOReturnSuccess;
+        IOPowerStateChangeNotification *n = (IOPowerStateChangeNotification *)argument;
+        clock_get_uptime(&me->asked);
+        n->returnValue = me->glue.late.asked(*me, n->powerRef);
+        return kIOReturnSuccess;
+    }
+    static IOReturn answered(OSObject *owner, void *, void *, void *, void *) {
+        AnathemaLid *me = (AnathemaLid *)owner;
+        thread_call_cancel_wait(me->due);
+        for (int i = 0; i < 300 && !me->glue.late.answer(*me); i++) IOSleep(100);
+        thread_call_cancel_wait(me->due);
+        thread_call_free(me->due);
+        me->due = nullptr;
+        return kIOReturnSuccess;
+    }
+    void waitForLock() {
+        due = thread_call_allocate_with_options(isDue, this, THREAD_CALL_PRIORITY_KERNEL, THREAD_CALL_OPTIONS_ONCE);
+        glue.late.begin(*this, due != nullptr);
+        news = due ? registerSleepWakeInterest(hears, this) : nullptr;
+        if (!news) IOLog("AnathemaLid: no news of sleep, it won't wait for the lock window\n");
+    }
 
     bool external() {
         Screen screens[8] = {};
@@ -659,10 +713,13 @@ class AnathemaLid : public AnathemaPolled {
         panel(dark);
     }
     // On the firmware's screen "display off" stops nothing: the panel goes on showing the last picture.
-    void panel(bool dark) {
+    void panel(bool dark) { tellPanel(kAnathemaMessageLid, dark); }
+    // That picture is the desktop from before the closing, and the panel lights before the lock window is drawn.
+    void wipe() { tellPanel(kAnathemaMessageWipe, false); }
+    void tellPanel(UInt32 what, bool dark) {
         OSDictionary *match = serviceMatching("AnathemaBacklight");
         IOService *b = match ? copyMatchingService(match) : nullptr;
-        if (b) messageClient(kAnathemaMessageLid, b, (void *)(uintptr_t)dark);
+        if (b) messageClient(what, b, (void *)(uintptr_t)dark);
         OSSafeReleaseNULL(b);
         OSSafeReleaseNULL(match);
     }
@@ -709,9 +766,17 @@ public:
         glue = LidGlue();
         glue.begin(*this);
         hearOfSleep(provider);
+        waitForLock();
         registerService();
         run(1000, 1000, 0);
         return true;
+    }
+    // No new question, no timer, then the answer that is still open: for as long as macOS would wait for it.
+    void stop(IOService *provider) override {
+        if (news) news->remove();           // waits for a call that is under way
+        news = nullptr;
+        if (due) between(answered);         // a poll that is just answering may set the timer again
+        AnathemaPolled::stop(provider);
     }
     // the lid may have moved during the sleep, and the root domain wants to hear where it is after every wake
     IOReturn setPowerState(unsigned long state, IOService *) override {
@@ -1161,10 +1226,42 @@ public:
         else messageClients(kIOMessageServicePropertyChange);   // the helper: macOS's slider starts at 100 %, wherever we are
         return true;
     }
+    // The firmware's picture, all black. WindowServer draws all of it again when its display wakes.
+    void wipeScreen() {
+        PE_Video v = {};
+        if (getPlatform()->getConsoleInfo(&v) != kIOReturnSuccess) return;
+        const uint64_t bytes = (uint64_t)v.v_rowBytes * v.v_height;
+        // Bit 0: a physical address. Else IOFramebuffer's own map (xnu, initialize_screen). That one goes away when the mode changes,
+        // so it is not written through: a map of our own, of the same memory. Nothing there, or not in one piece: left alone.
+        uint64_t at = v.v_baseAddr & ~3UL;
+        if (bytes && !(v.v_baseAddr & 1)) {
+            const uint64_t first = pmap_find_phys(kernel_pmap, at), last = pmap_find_phys(kernel_pmap, at + bytes - 1);
+            at = first && last - first == ((at + bytes - 1) >> PAGE_SHIFT) - (at >> PAGE_SHIFT) ? first << PAGE_SHIFT | (at & PAGE_MASK) : 0;
+        }
+        IOMemoryDescriptor *d = at && bytes && bytes <= 256u << 20 ? IOMemoryDescriptor::withPhysicalAddress(at, bytes, kIODirectionInOut) : nullptr;
+        IOMemoryMap *map = d ? d->map(kIOMapWriteCombineCache) : nullptr;
+        uint64_t done = 0, from, now, us = 0;
+        clock_get_uptime(&from);
+        // a slow card must not hold up the opening: what is left after 300 ms stays
+        for (; map && done < bytes && us < 300000; done += v.v_rowBytes) {
+            memset((void *)(map->getVirtualAddress() + done), 0, v.v_rowBytes);
+            __sync_synchronize();
+            clock_get_uptime(&now);
+            absolutetime_to_nanoseconds(now - from, &us);
+            us /= 1000;
+        }
+        IOLog("AnathemaBacklight: old picture gone, %llu of %llu KB in %llu us\n", done >> 10, bytes >> 10, us);
+        OSSafeReleaseNULL(map);
+        OSSafeReleaseNULL(d);
+    }
     // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
-        if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
+        if (type != kAnathemaMessageLid && type != kAnathemaMessageWipe) return IODisplayParameterHandler::message(type, provider, argument);
         if (display) return kIOReturnSuccess;
+        if (type == kAnathemaMessageWipe) {
+            if (power == kIODisplayPowerStateOff) wipeScreen();
+            return kIOReturnSuccess;
+        }
         power = argument ? kIODisplayPowerStateOff : kIODisplayPowerStateOn;
         apply();
         IOLog("AnathemaBacklight: panel %s with the lid\n", argument ? "off" : "on");

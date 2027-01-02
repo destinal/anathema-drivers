@@ -710,6 +710,8 @@ sdma(struct cez *c, struct ring *r, const uint32_t *p, uint32_t n, int vmid)
 	switch (p[0] & 0xff) {
 	case 0: return (DONE);
 	case 1:
+		if (c->how & CEZ_COPY_WAITS)
+			return (WAIT);
 		s = u64(p[3], p[4]), d = u64(p[5], p[6]);
 		if (p[1] >> 22)		/* the length less one has 22 bits: 0 bytes come out as 4 MiB */
 			cez_err(c, "a copy of %d bytes from %#llx to %#llx, the engine takes it for %u", (int)p[1] + 1, (unsigned long long)s,
@@ -960,7 +962,7 @@ cez_run(struct cez *c)
 {
 	int i, n, s, more = 0, wait = 0, hung = 0;
 
-	if (c->how & (CEZ_GONE | CEZ_DEAF))
+	if (c->gone || (c->how & CEZ_DEAF))
 		return (0);
 	for (i = 0; i < NRING; i++) {
 		for (n = 0; n < 64 && (s = step(c, &c->ring[i])) == 1; n++)

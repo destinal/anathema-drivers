@@ -17,7 +17,7 @@ bool xtxPciRange(IOService *provider, UInt32 identity, unsigned offset, uint64_t
 	if (identity == 0x744c1002 &&
 	    (pci->configRead32(8) != 0x030000c8 || pci->configRead32(0x2c) != 0x79011eae)) return false;
 	UInt32 command = pci->configRead32(4);
-	if (command == ~0u || !(command & 2) ||
+	if ((command & 0xffff) == 0xffff || !(command & 2) ||
 	    (identity == 0x744c1002 && (command & 0xffff) != expectedCommand)) return false;
 	UInt32 low = pci->configRead32(offset);
 	if (observed) *observed = command & 0xffff;
@@ -218,7 +218,10 @@ const char *xtxSample(Regs &regs, const xtx_guard_regs &io, uint32_t mb, xtx_off
 	if (const char *issue = xtxBootOwner(phys, bytes, desktop, vga)) return issue;
 	if (xtx_guard_within(mem.bar0, mem.bar0_bytes, desktop.base, desktop.bytes, &end) != 0)
 		return "bars-overlap";
-	if (!regs.current()) return "board-changed";
+	// PCI identity can remain stable across a change in firmware status
+	// or memory size. Bracket display reads even on a first-pass refusal.
+	if (!regs.discoveryCurrent(xtxOffset(mb)))
+		return regs.changed ? "board-changed" : "status-changed";
 	const char *issue = xtxCheckedDisplay(io, mem, s, requests);
 	// A refusal can still publish pipe and clock details. Recheck the
 	// console and its PCI provider before publishing either observation.
@@ -226,10 +229,11 @@ const char *xtxSample(Regs &regs, const xtx_guard_regs &io, uint32_t mb, xtx_off
 	XtxDesktop after{};
 	bool matched = !PE_current_console(&after.video) && xtxSameVideo(v, after.video) &&
 	               !xtxBootOwner(phys, bytes, after, vga) && desktop.same(after);
-	if (regs.current() && matched) return issue;
+	if (matched && regs.discoveryCurrent(xtxOffset(mb))) return issue;
 	s.valid = 0;
 	requests = {};
-	return regs.changed ? "board-changed" : "console-changed";
+	if (!regs.current()) return "board-changed";
+	return matched ? "status-changed" : "console-changed";
 }
 
 // Publish only a complete control set from the sample that refused blanking.

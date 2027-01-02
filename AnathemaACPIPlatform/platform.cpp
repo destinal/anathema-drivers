@@ -2,6 +2,7 @@
 #include "device_power.h"
 #include "anacpi.h"
 #include "identity.h"
+#include "id_spelling.h"
 #include "irq.h"
 #include "topcase.h"
 #include "vectors.h"
@@ -15,6 +16,8 @@
 extern "C" {
 #include "acpi.h"
 #include "accommon.h"
+#include "acnamesp.h"
+#include "acinterp.h"
 #include "gpu_name.h"
 void kprintf(const char *, ...);
 }
@@ -431,6 +434,28 @@ static ACPI_STATUS addResource(ACPI_RESOURCE *res, void *context) {
     return AE_OK;
 }
 
+// Adds the firmware's own spelling of a _HID or _CID to `list` ("compatible") where it is not the one there (id_spelling.h). Read from the
+// named object itself: whatever is evaluated comes back in capitals. An id from a method stays in capitals only.
+static bool addSpelling(ACPI_HANDLE device, const char *name, OSData *list) {
+    ACPI_HANDLE found;
+    if (ACPI_FAILURE(AcpiGetHandle(device, (char *)name, &found))) return true;
+    bool whole = true;
+    AcpiExEnterInterpreter();
+    ACPI_NAMESPACE_NODE *node = AcpiNsValidateHandle(found);
+    ACPI_OPERAND_OBJECT *value = node && (node->Type == ACPI_TYPE_STRING || node->Type == ACPI_TYPE_PACKAGE) ? AcpiNsGetAttachedObject(node) : NULL;
+    bool many = value && value->Common.Type == ACPI_TYPE_PACKAGE;
+    UINT32 count = !value ? 0 : !many ? 1 : (value->Common.Flags & AOPOBJ_DATA_VALID) ? value->Package.Count : 0;
+    for (UINT32 i = 0; i < count; i++) {
+        ACPI_OPERAND_OBJECT *id = many ? value->Package.Elements[i] : value;
+        if (!id || ACPI_GET_DESCRIPTOR_TYPE(id) != ACPI_DESC_TYPE_OPERAND || id->Common.Type != ACPI_TYPE_STRING || !id->String.Pointer) continue;
+        size_t len = strnlen(id->String.Pointer, id->String.Length);
+        if (anAddSpelling((const char *)list->getBytesNoCopy(), list->getLength(), id->String.Pointer, len))
+            whole = list->appendBytes(id->String.Pointer, (unsigned)len) && list->appendByte(0, 1) && whole;
+    }
+    AcpiExExitInterpreter();
+    return whole;
+}
+
 // A device is published whole or not at all: without its name no driver finds it, and with half of its ranges a driver
 // would take the wrong one.
 static IOACPIPlatformDevice *makeNub(AnathemaPlatform *platform, ACPI_HANDLE handle) {
@@ -456,6 +481,8 @@ static IOACPIPlatformDevice *makeNub(AnathemaPlatform *platform, ACPI_HANDLE han
         if (info->Valid & ACPI_VALID_CID)
             for (UINT32 i = 0; i < info->CompatibleIdList.Count; i++)
                 whole = d->appendBytes(info->CompatibleIdList.Ids[i].String, strlen(info->CompatibleIdList.Ids[i].String) + 1) && whole;
+        if (info->Valid & ACPI_VALID_HID) whole = addSpelling(handle, "_HID", d) && whole;
+        if (info->Valid & ACPI_VALID_CID) whole = addSpelling(handle, "_CID", d) && whole;
         if (d->getLength()) whole = nub->setProperty("compatible", d) && whole;
         d->release();
     } else whole = false;

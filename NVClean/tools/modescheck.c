@@ -57,6 +57,29 @@ int main(void)
     /* none is its own choice: one of the lit size, not a small one that is nearer to 60 Hz */
     modes_clear(&l, 5); add(&l, 1920, 1080, 75000, 0, 0, 75000); add(&l, 800, 600, 60000, 0, 0, 75000); add(&l, 1920, 1080, 50000, 0, 0, 75000); modes_number(&l);
     IS(l.n, 3); IS(l.m[1].t.mhz, 50000); IS(l.m[1].preferred, 1); IS(l.m[2].preferred, 0);
+    /* the own size once more at twice the size: on dense monitors only, at each of its rates, never the default, with numbers that stay */
+    { static nvc_modelist m; uint8_t e[128]; int32_t id; const nvc_listed *o2, *s2; uint32_t c;
+#define MM(x) (memset(e, 0, 128), e[54] = 1, e[66] = (uint8_t)(x), e[68] = (uint8_t)((x) >> 8 << 4))
+#define TWO(w, h) (modes_clear(&m, 1), add(&m, w, h, 60000, 0, 1, 60000), add(&m, w, h, 144000, 0, 0, 60000), add(&m, 1280, 720, 60000, 0, 0, 60000), \
+                   modes_number(&m), c = m.n, modes_sharp(&m, e, 128), m.n - c)
+      MM(302); IS(TWO(2560, 1600), 2); o2 = modes_lit(&m, 2560, 1600, 144000); s2 = &m.m[4];
+      IS(s2->sharp, 1); IS(s2->preferred, 0); IS(m.m[3].sharp, 1); IS(m.m[3].preferred, 0); IS(s2->t.mhz, 144000); IS(modes_pair(o2, s2), 1); IS(modes_pair(o2, &m.m[3]), 0); IS(modes_pair(o2, o2), 0);
+      IS(o2->sharp, 0); IS(s2->id != o2->id, 1); IS(modes_find(&m, s2->id) == s2, 1); id = s2->id;
+      IS(TWO(2560, 1600), 2); IS(m.m[4].id, id);                                  /* the same monitor again: the same numbers */
+      for (i = 0; i < m.n; i++) for (k = 0; k < i; k++) IS(m.m[i].id == m.m[k].id, 0);
+      MM(597); IS(TWO(2560, 1440), 0);                                            /* 27 inch, 109 an inch */
+      MM(344); IS(TWO(1920, 1080), 0); IS(TWO(2560, 1440), 2);                    /* 15.6 inch */
+      MM(597); IS(TWO(3840, 2160), 0);                                            /* macOS makes its own */
+      MM(0); IS(TWO(2560, 1600), 0); IS(TWO(3200, 1800), 2); MM(16); e[21] = 16; e[22] = 9; IS(TWO(2560, 1600), 0);
+      modes_clear(&m, 1); add(&m, 2560, 1600, 60000, 0, 1, 60000); modes_number(&m); c = m.n; modes_sharp(&m, e, 0); IS(m.n, c);
+      /* full: the last sizes go, the lit and the own one never */
+      MM(302); modes_clear(&m, 2); add(&m, 2560, 1600, 60000, 0, 1, 60000); add(&m, 2560, 1600, 144000, 0, 0, 60000); add(&m, 2560, 1600, 50000, 0, 0, 60000);
+      for (i = 0; i < 80; i++) add(&m, 800 + i, 600, 60000, 0, 0, 60000);
+      modes_number(&m); IS(m.n, MODES_MAX); modes_sharp(&m, e, 128); IS(m.n, MODES_MAX);
+      for (c = i = 0; i < m.n; i++) { c += (uint32_t)m.m[i].sharp; for (k = 0; k < i; k++) IS(m.m[i].id == m.m[k].id, 0); }
+      IS(c, 3); IS(m.m[0].preferred, 1); IS(modes_lit(&m, 2560, 1600, 50000) != NULL, 1); IS(modes_lit(&m, 879, 600, 60000) != NULL, 1);
+      modes_clear(&m, 3); for (i = 0; i < 70; i++) add(&m, 2560, 1600, 50000 + i * 1000, 0, !i, 50000);
+      modes_number(&m); modes_sharp(&m, e, 128); IS(m.n, MODES_MAX); IS(m.m[0].sharp, 0); }
     /* more than there is room to remember: never an old number */
     for (top = 0, i = 0; i < 400; i++) {
         modes_clear(&l, 6 + i); add(&l, 800 + i, 600, 60000, 0, 1, 60000); modes_number(&l);

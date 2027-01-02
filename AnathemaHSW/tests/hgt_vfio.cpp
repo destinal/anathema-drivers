@@ -1,6 +1,6 @@
 // hgt on the real chip from a Linux program, through vfio (the IOMMU keeps the chip inside this program's memory). As root,
 // 00:02.0 bound to vfio-pci:   c++ -std=gnu++17 -O2 hgt_vfio.cpp ../hgt.cpp ../hgt_eu.cpp ../hgt_parse.cpp -o hgt_vfio
-//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|irq|signs|loops|swizzle|child [TIMES]|relaybits [TIMES]|midjob [TIMES]|midcut [TIMES]|midback [TIMES]|midbig [TIMES]|alone|open [SECONDS]|parts [SECONDS]|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
+//   hgt_vfio [sim] [log=HOST:PORT | fastlog=HOST:PORT] look|store|image|priv|mi|reach|rect|residue|cost|hang|waits [TIMES]|irq|signs|loops|swizzle|child [TIMES]|relaybits [TIMES]|midjob [TIMES]|midcut [TIMES]|midback [TIMES]|midbig [TIMES]|alone|open [SECONDS]|parts [SECONDS]|spaces SECONDS|busy|die SIGNAL|sleep SECONDS ...
 // sim: on the simulated chip instead. log: every register write (and each new register read) goes to tests/reglog.py on another
 // computer BEFORE it is made and waits for the answer there, so that the last line says what brought the PC down; fastlog
 // doesn't wait. look only reads, and nothing of the sleeping engine. However it ends (also by TERM, INT, HUP, QUIT, a closed
@@ -950,6 +950,46 @@ static void hang()
 	spaces(2, true);
 }
 
+// What the waits of a stop, a reset and a start anew really take on this chip: an endless job is stopped TIMES times, every look at a register and every pause is timed
+struct Look { uint64_t from, to; uint32_t reg, v; char what; };
+static std::vector<Look> looks;
+static HgtOps plain;
+static void waits(int times, bool thread)
+{
+	plain = h.ops; looks.reserve(4000000);
+	h.ops.rd = [](void *c, uint32_t r) { const uint64_t t = now(nullptr); const uint32_t v = plain.rd(c, r); looks.push_back({t, now(nullptr), r, v, 'r'}); return v; };
+	h.ops.wr = [](void *c, uint32_t r, uint32_t v) { const uint64_t t = now(nullptr); plain.wr(c, r, v); looks.push_back({t, now(nullptr), r, v, r == GDRST ? 'R' : 'w'}); };
+	h.ops.delay = [](void *c, uint32_t us) { const uint64_t t = now(nullptr); plain.delay(c, us); looks.push_back({t, now(nullptr), us, 0, 'd'}); };
+	struct Sum { uint64_t n, ns, most; }; std::map<uint32_t, Sum> reads, held; uint64_t all = 0, worst = 0; int resets = 0;
+	const auto add = [](Sum &s, uint64_t ns) { s.n++; s.ns += ns; if (ns > s.most) s.most = ns; };
+	const uint32_t ms = h.jobMs; h.jobMs = 100;
+	for (int i = 0; i < times && !h.lost; i++) {
+		HgtSpace *a = space(), *b = space();
+		{ Buf ca(a, 0x10000, 1), ta(a, 0x20000, 1), cb(b, 0x10000, 1); looks.clear();
+		  if (thread) { spinPage((uint32_t *)ta.m.cpu, 0); ca.at = (uint32_t)(copyGroups((uint32_t *)ca.m.cpu, 0x20000, 0, 140) - (uint32_t *)ca.m.cpu); }
+		  else ca.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT | MI_BATCH_NON_SECURE, 0x10000});
+		  ca.go(); cb.store(0x10800, 77); cb.go(); run(); CHECK(a->dead && !b->dead);
+		  size_t g = 0; while (g < looks.size() && looks[g].what != 'R') g++;
+		  if (g < looks.size()) {
+			size_t k = g; while (k && looks[k].from - looks[k - 1].to < 200000 && !(looks[k].what == 'w' && looks[k].reg == RING_MI_MODE)) k--;      // from the ring's stop
+			size_t e = g; while (e + 1 < looks.size() && !(looks[e].what == 'w' && looks[e].reg == RING_TAIL && looks[e].v)) e++;      // the kernel's first job is on the ring
+			while (e + 1 < looks.size() && looks[e + 1].what == 'd') e++;      // and done
+			const uint64_t took = looks[e].to - looks[k].from; all += took; worst = std::max(worst, took); resets++;
+			for (size_t j = k; j <= e; j++) {
+				if (looks[j].what == 'r') add(reads[looks[j].reg], looks[j].to - looks[j].from);
+				size_t m = j; while (m + 2 <= e && looks[m].what == 'r' && looks[m + 1].what == 'd' && looks[m + 2].what == 'r' && looks[m + 2].reg == looks[j].reg) m += 2;
+				if (m > j) { add(held[looks[j].reg], looks[m].to - looks[j].from); for (j++; j <= m; j++) if (looks[j].what == 'r') add(reads[looks[j].reg], looks[j].to - looks[j].from); j--; }
+			}
+		  } }
+		hgtClose(&h, a); hgtClose(&h, b);
+	}
+	h.jobMs = ms; h.ops = plain;
+	printf("  %s: %d resets, from the ring's stop to the end of the first job afterwards: %.2f ms each, worst %.2f\n", thread ? "a thread that never ends" : "a batch that never ends", resets, resets ? all / 1e6 / resets : 0., worst / 1e6);
+	for (auto &r : held) printf("    waited for %6x: %4lu times, %8.1f us each, worst %8.1f\n", r.first, r.second.n, r.second.ns / 1e3 / r.second.n, r.second.most / 1e3);
+	for (auto &r : reads) printf("    a look at  %6x: %6lu, %6.2f us each, worst %6.2f\n", r.first, r.second.n, r.second.ns / 1e3 / r.second.n, r.second.most / 1e3);
+	CHECK(resets == times); CHECK(!h.lost);
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
@@ -981,10 +1021,11 @@ int main(int argc, char **argv)
 	h.everyCut = getenv("EVERYCUT");                        // a whole change of client at each dispatch and draw
 	for (int i = first; i < argc && !h.lost && !stop; i++) {
 		printf("== %s\n", argv[i]);
-		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || getenv("UNCHECKED");      // what the parser refuses
+		h.unchecked = !strcmp(argv[i], "priv") || !strcmp(argv[i], "waits") || !strcmp(argv[i], "hang") || !strcmp(argv[i], "busy") || getenv("UNCHECKED");      // what the parser refuses
 		if (!strcmp(argv[i], "store")) store();
 		else if (!strcmp(argv[i], "priv")) priv();
 		else if (!strcmp(argv[i], "hang")) hang();
+		else if (!strcmp(argv[i], "waits")) { const int n = i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 20; waits(n, false); waits(n, true); }
 		else if (!strcmp(argv[i], "irq")) irq();
 		else if (!strcmp(argv[i], "child")) child(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 1);
 		else if (!strcmp(argv[i], "relaybits")) relaybits(i + 1 < argc && atoi(argv[i + 1]) ? atoi(argv[++i]) : 3);

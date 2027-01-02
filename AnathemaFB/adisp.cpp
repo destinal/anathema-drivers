@@ -33,6 +33,8 @@ static bool gone(ADisp *d)
 	return d->dead;
 }
 
+bool adGone(ADisp *d) { return gone(d); }
+
 // what the firmware set, which stands still: one odd answer would stay for good
 static uint32_t sr(ADisp *d, uint32_t r)
 {

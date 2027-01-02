@@ -2,6 +2,8 @@
 #include "apple_trackpad.h"
 #include <vector>
 #include "touch_track.h"
+#include "touch_typing.h"
+#include "touch_rest.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -152,16 +154,16 @@ static void places(const Touchpad &t) {
     c.take(frameOf({{41, 2000, 900}, {42, 500, 900}, {43, 100, 900}}, ms += 8));
     assert(finger(r, 0, 0).state == 3 && s.down == 0xe);
     c.take(frameOf({}, ms += 8));
-    // ten go in the frame in which ten others come: these begin one frame later
-    TouchFrame ten = frameOf({}, ms += 8), other = frameOf({}, ms += 8);
-    for (unsigned i = 0; i < 10; i++) {
-        ten.finger[ten.count++] = {i, true, false, 100 + 200 * (int)i, 500};
-        other.finger[other.count++] = {20 + i, true, false, 100 + 200 * (int)i, 500};
+    // as many as there are places go in the frame in which as many others come: these begin one frame later
+    TouchFrame all = frameOf({}, ms += 8), other = frameOf({}, ms += 8);
+    for (unsigned i = 0; i < TouchTrack::kPlaces; i++) {
+        all.finger[all.count++] = {i, true, false, 100 + 200 * (int)i, 500};
+        other.finger[other.count++] = {30 + i, true, false, 100 + 200 * (int)i, 500};
     }
-    c.take(ten); assert(s.down == 0x7fe);
+    c.take(all); assert(s.down == 0xfffe);
     c.take(other); assert(!s.down);
     other.scan = (uint16_t)((ms += 8) * 10); other.clock = ms * 10;
-    c.take(other); assert(s.down == 0x7fe);
+    c.take(other); assert(s.down == 0xfffe);
     c.take(frameOf({}, ms += 8)); assert(!s.down && s.starts == s.stops);
 }
 
@@ -333,12 +335,217 @@ static void saysWhatItSends() {
     assert(longest / 8 + 1 > AppleTrackpad::kReportSize);   // room for every finger
 }
 
+// A pad that tells no sizes (every I2C one) gets what it always got; one that does gets its own
+static void sizes() {
+    AppleTrackpad a; a.pad.minX = a.pad.minY = 0; a.pad.maxX = 1000; a.pad.maxY = 1000; a.pad.width = 10000; a.pad.height = 6000;
+    AppleTrackpad::Reports r;
+    for (unsigned ms = 8; ms < 40; ms += 8) {
+        a.convert(frameOf({{0, 500, 500}}, ms), r);
+        const uint8_t *p = r.bytes[0] + AppleTrackpad::kHeader;
+        assert(p[4] == 20 && p[5] == 20 && p[6] == 10 && p[7] == 5 && p[3] >> 5 == (ms == 8 ? AppleTrackpad::kStart : AppleTrackpad::kActive));
+    }
+    TouchFrame f = frameOf({{0, 500, 500}}, 40); f.finger[0].touch = 591; f.finger[0].across = 529; f.finger[0].going = 5;
+    a.convert(f, r);
+    const uint8_t *p = r.bytes[0] + AppleTrackpad::kHeader;
+    assert(p[4] == 47 && p[5] == 42 && p[6] == 22 && p[3] >> 5 == 5);
+}
+
+// a descriptor as limits() makes it, but with another range and another size (0.1 mm, 0: none given) for y
+static Touchpad padOf(int toX, int toY, int wide, int high) {
+    uint8_t d[256];
+    size_t n = limits(d, 0, toX, 0, wide, 14, wide ? 0x11 : 0);
+    uint8_t *y = (uint8_t *)memmem(d, n, "\x09\x31\x81\x02", 4);
+    const uint8_t own[] = {0x27, (uint8_t)toY, (uint8_t)(toY >> 8), 0, 0, 0x47, (uint8_t)high, (uint8_t)(high >> 8), 0, 0};
+    memmove(y + sizeof(own), y, (size_t)(d + n - y));
+    memcpy(y, own, sizeof(own));
+    Touchpad t;
+    assert(touchpad_parse(d, n + sizeof(own), &t) && t.maxX == toX && t.maxY == toY);
+    return t;
+}
+/* Place in = place out, in mm from the front edge: macOS takes y 0 for 50 mm above it and judges thumbs and palms by that. The
+ * scale is the one of a Magic Trackpad 2's sensor on its surface (0.92, from 1.7 mm beyond the edge), so the places agree to 3 mm in the front 15 mm */
+/* Palms and thumbs that lie still beside fingers that move, on a pad without contact sizes: which fingers macOS still hears of at the
+ * end, and that no gesture of several fingers loses one. Places in mm, y from the front edge */
+static void resting(const Touchpad &t) {
+    struct W { int from, to; double x, y, x2, y2; int go; bool palm = false; };     // lands, lifts, from there to there, starts to move; ms
+    enum { kAll = 900 };
+    auto play = [&t](std::initializer_list<W> l, bool held = false, int size = 0, unsigned *most = nullptr, bool off = false) {
+        Chain c(t);
+        RestGuard g = {};
+        g.off = off;
+        unsigned seen = 0;
+        for (int ms = 0; ms < kAll; ms += 8) {
+            TouchFrame f = {};
+            unsigned id = 0;
+            for (const W &w : l) {
+                id++;
+                if (ms < w.from || ms >= w.to) continue;
+                const double u = ms < w.go ? 0 : ms > w.go + 500 ? 1 : (ms - w.go) / 500.;
+                const double x = w.x + (w.x2 - w.x) * u, y = w.y + (w.y2 - w.y) * u;
+                f.finger[f.count++] = {id, true, false, (int32_t)(x * t.maxX / 133), (int32_t)((78 - y) * t.maxY / 78), (uint16_t)size, 0, 0};
+                f.finger[f.count - 1].palm = w.palm;
+            }
+            f.button = held && ms > 100;
+            f.scan = (uint16_t)(ms * 10); f.clock = 1000000 + ms * 10;
+            g.take(t, f);
+            c.take(f);
+            const unsigned n = __builtin_popcount(c.track.mask);
+            if (n > seen) seen = n;
+        }
+        if (most) *most = seen;
+        return (unsigned)__builtin_popcount(c.track.mask);
+    };
+    const W palm = {0, kAll, 20, 14, 20, 14, 0}, right = {60, kAll, 110, 14, 110, 14, 0}, thumb = {0, kAll, 66, 3, 66, 3, 0};
+    const W move = {250, kAll, 60, 40, 80, 50, 300}, up = {250, kAll, 60, 30, 60, 55, 300}, up2 = {250, kAll, 75, 30, 75, 55, 300};
+    // what rests is left out
+    assert(play({palm, move}) == 1);
+    assert(play({palm, right, move}) == 1);
+    assert(play({thumb, move}) == 1);
+    assert(play({thumb, up, up2}) == 2);
+    assert(play({palm, right, up, up2}) == 2);
+    assert(play({palm, right, up, up2}, false, 0, nullptr, true) == 4);      // switched off
+    assert(play({palm, move}, false, 300) == 2);                              // a pad that tells sizes
+    assert(play({{0, kAll, 15, 38, 15, 38, 0}, move}) == 1);                                      // far to the side of it, on the same height
+    assert(play({{0, kAll, 50, 5, 66, 12, 0}, {520, kAll, 60, 40, 90, 70, 530}}) == 1);           // it moved before, and rests since the other came
+    assert(play({{0, kAll, 50, 10, 75, 30, 450}, {150, kAll, 50, 50, 120, 75, 160}}) == 1);       // moves later, beside the other: still out
+    assert(play({{0, kAll, 50, 10, 56, 10, 350}, {150, 600, 50, 50, 80, 70, 160}}) == 0);         // what it crept before it was alone does not count
+    // a pinch whose lower finger came first and gives way slowly: left out until it has moved against the other one, then back
+    const W apart = {300, kAll, 62, 32, 87, 58, 350}, thumb2 = {0, kAll, 52, 20, 50, 18, 350}, thumb8 = {0, kAll, 52, 20, 46, 14, 350};
+    assert(play({thumb8, apart}) == 2);
+    assert(play({thumb2, apart}) == 2);
+    assert(play({{0, kAll, 52, 20, 51.3, 19.3, 350}, apart}) == 1);                               // 1 mm is a palm that wobbles
+    assert(play({{0, kAll, 52, 20, 58, 26, 350}, apart}) == 1);                                   // goes along with the finger: no pinch
+    assert(play({{0, kAll, 50, 10, 46, 4, 300}, up, up2}) == 2);                                  // beside two that scroll
+    // what belongs to a gesture stays
+    assert(play({{0, kAll, 15, 60, 15, 60, 0}, {250, kAll, 80, 20, 80, 45, 300}}) == 2);          // to the side and higher up: no palm lies there
+    assert(play({{0, kAll, 66, 10, 66, 10, 0}, {250, kAll, 60, 40, 80, 60, 300, true}}) == 1);    // a palm that is left out already moves nothing
+    assert(play({thumb, move}, true) == 2);                                                       // dragged with the button under the thumb
+    assert(play({{0, kAll, 66, 3, 66, 3, 0}, {60, kAll, 60, 40, 80, 60, 100}}) == 2);             // a pinch round a resting thumb, both came together
+    assert(play({{0, kAll, 50, 40, 50, 40, 0}, {250, kAll, 66, 42, 66, 65, 300}}) == 2);          // the finger beside it on the same height
+    assert(play({{0, kAll, 50, 40, 50, 40, 0}, {250, kAll, 66, 42, 66, 42, 0}}) == 2);            // a tap with the second finger
+    assert(play({{0, kAll, 50, 30, 50, 50, 300}, {20, kAll, 65, 30, 65, 50, 300}, {40, kAll, 80, 30, 80, 50, 300}, {60, kAll, 95, 30, 95, 50, 300}}) == 4);
+    assert(play({{0, kAll, 50, 10, 50, 30, 300}, {250, kAll, 66, 30, 66, 50, 300}}) == 2);        // both move
+    // the finger lifts, and the thumb goes on as a finger
+    assert(play({{0, kAll, 50, 10, 70, 30, 350}, {50, 300, 50, 50, 80, 70, 60}}) == 1);
+    unsigned most = 0;
+    assert(play({{0, kAll, 50, 10, 50, 10, 0}, {150, 700, 50, 50, 80, 70, 200}}, false, 0, &most) == 0 && most == 2);        // alone and still: out
+    assert(play({{0, kAll, 50, 10, 75, 30, 450}, {150, 420, 50, 50, 120, 75, 160}}) == 1);        // alone and moving: back
+}
+
+/* A palm that brushes the pad while somebody types: nothing of it may reach macOS. What is no typing, and a finger that was there first
+ * or comes after, must go through as ever */
+static void typed(const Touchpad &t) {
+    enum : uint32_t { kA = 4, kLeftShift = 0xe1, kCommand = 0xe3, kEsc = 0x29, kF1 = 0x3a, kRight = 0x4f };
+    struct Pad {
+        Chain c;
+        Typing keys = {};
+        TypingGuard guard = {};
+        uint32_t now = 1000000;
+        explicit Pad(const Touchpad &t) : c(t) {}
+        void fingers(std::initializer_list<C> l, bool button = false) {
+            TouchFrame f = {};
+            for (const C &q : l) f.finger[f.count++] = {q.id, true, false, (int32_t)q.x, (int32_t)q.y, 0, 0, 0};
+            f.button = button; f.scan = (uint16_t)now; f.clock = now;
+            guard.take(c.m.pad, f, keys);
+            c.take(f);
+            now += 80;
+        }
+        void press(uint32_t usage) { keys.key(7, usage, true, now); keys.key(7, usage, false, now + 400); }
+        unsigned brush(unsigned id, unsigned frames = 12) {      // how many touches macOS hears of
+            const unsigned before = c.s.starts;
+            for (unsigned i = 0; i < frames; i++) fingers({{id, 500, 1500}});
+            fingers({});
+            return c.s.starts - before;
+        }
+    };
+    Pad p(t);
+    assert(p.brush(1) == 1);                                            // nobody types
+    p.press(kA); p.now += 1000; assert(p.brush(2) == 0);                // 100 ms after a key
+    p.press(kA); p.now += 2500; assert(p.brush(3) == 1);                // 250 ms after a single one
+    p.press(kA); p.now += 1500; p.press(kA); p.now += 4500; assert(p.brush(4) == 0);      // 450 ms after one in a run
+    p.now += 5000; assert(p.brush(5) == 1);
+    for (uint32_t k : {kEsc, kF1, kRight, kLeftShift}) { p.press(k); p.now += 500; assert(p.brush(6) == 1); p.now += 10000; }
+    p.keys.key(7, kCommand, true, p.now); p.press(kA); p.now += 500; assert(p.brush(7) == 1);      // a shortcut
+    p.keys.key(7, kCommand, false, p.now); p.now += 10000;
+    p.keys.key(7, kLeftShift, true, p.now); p.press(kA); p.now += 500; assert(p.brush(8) == 0);    // a capital letter
+    p.keys.key(7, kLeftShift, false, p.now); p.now += 10000;
+    p.keys.key(12, kA, true, p.now); p.now += 500; assert(p.brush(9) == 1); p.now += 10000;       // another page: a volume key
+
+    // a finger that moves already isn't cut off
+    unsigned starts = p.c.s.starts, stops = p.c.s.stops;
+    for (int i = 0; i < 40; i++) { if (i == 10 || i == 25) p.press(kA); p.fingers({{10, 500 + 20 * i, 900}}); }
+    assert(p.c.s.starts == starts + 1 && p.c.s.stops == stops);
+    p.fingers({}); p.now += 10000;
+    // one that came while the keys went stays out for as long as it rests, whatever it does then
+    starts = p.c.s.starts;
+    p.press(kA); p.now += 800; p.press(kA); p.now += 800; p.fingers({{11, 500, 900}}); p.press(kA);
+    for (int i = 0; i < 120; i++) p.fingers({{11, 500 + 10 * i, 900}});
+    assert(p.c.s.starts == starts);
+    p.fingers({}); p.now += 10000;
+    // one that came after the last key counts once the time is over and it moves, or the pad is pressed
+    p.press(kA); p.now += 800;
+    for (unsigned i = 0; i < 60; i++) p.fingers({{12, 500, 900}});
+    assert(p.c.s.starts == starts);                                     // it only rests: a palm, or a tap that came too early
+    for (int i = 0; i < 10; i++) p.fingers({{12, 500 + 10 * i, 900}});
+    assert(p.c.s.starts == starts + 1);
+    p.fingers({}); p.now += 10000; starts = p.c.s.starts;
+    p.press(kA); p.now += 800; p.fingers({{13, 500, 900}}); p.fingers({{13, 500, 900}}, true);
+    assert(p.c.s.starts == starts + 1);
+    p.fingers({});
+    p.now += 10000; starts = p.c.s.starts;
+    // moving while the time still runs is no reason
+    p.press(kA); p.now += 400;
+    for (int i = 0; i < 12; i++) p.fingers({{14, 500 + 10 * i, 900}});
+    assert(p.c.s.starts == starts);
+    p.fingers({}); p.now += 10000;
+    // it hovered before the key, and came down after it
+    TouchFrame f = {};
+    f.finger[f.count++] = {15, false, false, 500, 900, 0, 0, 0};
+    f.clock = p.now; p.guard.take(p.c.m.pad, f, p.keys);
+    p.press(kA); p.now += 400;
+    f.finger[0].tip = true; f.clock = p.now; p.guard.take(p.c.m.pad, f, p.keys);
+    assert(f.finger[0].palm);
+    // days later the clock has gone round
+    for (uint32_t d = 1; d < 64; d++) { Typing k = p.keys; assert(!k.active(k.last + (d << 26))); }
+    assert(p.keys.active(p.keys.last - 5) && p.keys.active(p.keys.last + 5));
+    for (uint32_t now : {0u, 5u, ~5u}) assert(!Typing{}.active(now));
+}
+
+static void heights(const Touchpad &cirque) {
+    const Touchpad pads[] = {
+        padOf(1300, 680, 650, 340),                         // a netbook's, 65 x 34 mm
+        cirque,                                             // 133 x 78 mm
+        padOf(3000, 2000, 1500, 1000),                      // a large one, 150 x 100 mm
+        padOf(2000, 1100, 0, 0),                            // one that doesn't say: taken for 105 x 57.75 mm
+    };
+    assert(pads[0].width == 6500 && pads[0].height == 3400 && pads[2].height == 10000 && pads[3].width == 10500 && pads[3].height == 5775);
+    bool good = true;
+    for (const Touchpad &t : pads) {
+        AppleTrackpad m;
+        m.pad = t;
+        uint8_t d9[AppleTrackpad::kFeatureMax];
+        assert(m.feature(0xd9, d9) == 17);
+        for (int mm = 0; mm <= 30; mm += 5) {
+            AppleTrackpad::Reports r;
+            const int y = t.maxY - (int)((int64_t)(t.maxY - t.minY) * mm * 100 / (int64_t)t.height);
+            m.convert(frameOf({{0, t.maxX / 2, y}}, 1000 + 8 * mm), r);
+            const double out = finger(r, r.count - 1, 0).y * .02 + 50;
+            const double want = (AppleTrackpad::s16(d9 + 11) + mm * 100. * (AppleTrackpad::s16(d9 + 15) - AppleTrackpad::s16(d9 + 11)) / t.height) / 100;
+            if (out - want > .05 || want - out > .05 || (mm <= 15 && (out - mm > 3 || mm - out > 3)))
+                fprintf(stderr, "a pad %.1f mm high: a finger %d mm from the front edge is told %.1f mm from it\n", t.height / 100., mm, out), good = false;
+        }
+    }
+    assert(good);
+}
+
 int main() {
+    sizes();
     uint8_t d[1024], p[20], out[80];
     const size_t n = bytes(kCirque, d);
     Touchpad t;
     assert(touchpad_parse(d, n, &t));
     assert(t.report == 1 && t.bytes == 20 && t.slots == 3 && t.maxX == 3141 && t.maxY == 1842 && t.width == 13300 && t.height == 7800);
+    heights(t);
     assert(t.slot[1].x.bit == 8 * 7 && t.scan.bit == 8 * 16 && t.count.bit == 8 * 18 && t.button.bit == 8 * 19 && t.button.size == 1);
     // cut off anywhere it is refused or harmless, never read beyond the end
     for (size_t k = 0; k < n; k++) { uint8_t *c = new uint8_t[k ? k : 1]; memcpy(c, d, k); Touchpad u; touchpad_parse(c, k, &u); delete[] c; }
@@ -406,16 +613,17 @@ int main() {
         assert(b.take(t, p, 20, 0) && b.frame.count == 4 && b.frame.button && b.frame.finger[3].tip == !up);
     }
 
-    // the corners are the sensor's, up is positive, 13 bits are enough, 1 mm is 50 counts
+    // the corners are the sensor's, up is positive, 50 mm from the front edge are 0, 13 bits are enough, 1 mm is 50 counts
     AppleTrackpad m;
     m.pad = t;
-    assert(m.unitsX(0) == -3135 && m.unitsX(3141) == 3354 && m.unitsY(0) == 1827 && m.unitsY(1842) == -1750);
+    assert(m.unitsX(0) == -3135 && m.unitsX(3141) == 3354 && m.unitsY(0) == 1017 && m.unitsY(1842) == -2561);
     assert(m.unitsX(-5) == m.unitsX(0) && m.unitsX(9999) == m.unitsX(3141));
 
     // the feature reports of a real one, for its size
     m.pad.width = AppleTrackpad::kWidth; m.pad.height = AppleTrackpad::kHeight;
     const uint8_t d9[] = {0xd9, 0xf0, 0x3c, 0, 0, 0x20, 0x2b, 0, 0, 0x44, 0xe3, 0x52, 0xff, 0xbd, 0x1e, 0xe4, 0x26};
     assert(m.feature(0xd9, out) == 17 && !memcmp(out, d9, 17));
+    assert(m.unitsY(0) == 2478 && m.unitsY(1842) == -2587);     // as far as its own fingers reach
     assert(m.feature(0xdb, out) == 2 + 6 * 2 + 2 + 13 + 16 + 7 + 17 + 5 && out[0] == 0xdb && out[2] == 2 && out[4] == 0xd1);
     assert(!m.feature(0x55, out) && m.answer(0xd9, out) == 5 && out[1] == 0xd9 && out[3] == 16);
     m.pad = t;
@@ -431,9 +639,9 @@ int main() {
     feed({{1, 1570, 921}}, 1080);
     assert(r.count == 1 && r.length[0] == 21 && r.bytes[0][0] == 2 && r.bytes[0][7] == 3 && r.bytes[0][8] == 0x31);
     F f = finger(r, 0, 0);
-    assert(f.state == 3 && f.id == 2 && f.type == 3 && f.x > 100 && f.x < 115 && f.y > 30 && f.y < 45);
+    assert(f.state == 3 && f.id == 2 && f.type == 3 && f.x > 100 && f.x < 115 && f.y > -780 && f.y < -765);
     feed({{1, 1670, 821}}, 1160); f = finger(r, 0, 0);
-    assert(r.count == 1 && f.state == 4 && f.x > 300 && f.y > 220);
+    assert(r.count == 1 && f.state == 4 && f.x > 300 && f.y > -590);
     feed({{1, 1670, 821, false}}, 1240);                   // the pad says so with the tip switch off
     assert(r.count == 3 && finger(r, 0, 0).state == 7 && finger(r, 1, 0).state == 0 && fingers(r, 2) == 0 && r.bytes[2][7] == 2);
     feed({}, 1320); assert(!r.count);
@@ -447,5 +655,7 @@ int main() {
     assert(r.count == 4 && finger(r, 0, 0).state == 7 && finger(r, 3, 0).state == 3);
     assert(m.expire(r) && r.count == 3 && !m.mask && !m.expire(r));
     saysWhatItSends();
+    typed(t);
+    resting(t);
     puts("touchpad ok");
 }

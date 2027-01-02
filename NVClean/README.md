@@ -192,7 +192,9 @@ that in the lit surface, leaves it alone, and nothing counts against the card.
 
 What happened is kept in `/private/var/db/nvclean.accel` (`src/kext/accelstate.h`), and the companion app says it once:
 
-- one start that failed: the next one tries again; the second in a row: off until another build of the driver;
+- one start that failed and that macOS outlived: the next one tries again. After the second one the desktop is drawn by the processor for 3 good starts (one WindowServer had the screen for three minutes), then the card is tried again;
+  after further failures it rests for 6, 12 and 24. One good start on the card and all is forgotten. A card that hangs the start may so be tried once more after the pause: that one dead start, and it is off until another build of the driver;
+- a WindowServer that is gone within 90 s, twice in a row, is such a failure. A log out is not, however quick and however often: WindowServer gives up the display pipe itself before it goes ("from accelerated"), one that crashes does not;
 - a start that stopped without WindowServer ending in order (a hang, a panic, a power cut) before the desktop had been there for half an hour: the next start is plain,
   the one after tries once more, and a second such end means off, as above. So a machine that hangs some minutes after each login does it twice and no more. One that hangs only after more than half an hour is
   not noticed: a hang looks the same as a power cut;
@@ -260,7 +262,10 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_gputest_fault=1` | only with `nvc_gputest=3` or `4`: a last step in which the GPU reads where nothing is mapped. RM has to kill that channel, and a new one has to work |
 | `nvc_gputest_delay=S` | how long after the display came up the test starts (default 40 s, at most 600) |
 | `nvc_panicwait=S` | after a panic during the start, hold the restart for S seconds so that its text can be photographed (default 60) |
-| `nvc_sleep=1` | host tests only, never tried on a card: lets the machine sleep when the processor draws the desktop (`nvc_accel=0`); the card is stopped before and started as at boot afterwards. Without it the card keeps the machine awake |
+| `nvc_mailbox=0` | for comparing only: the card's PCI mailbox is not asked before the GSP starts, and no answer is kept. NVIDIA's resource manager then asks it itself with the GSP running, which takes 1.5 to 1.9 s at every start on an RTX 3070 in a VM (src/nvos/mailbox.h) |
+| `nvc_onepage=1` | for comparing only: the GSP firmware's large buffer comes as single pages at the first start too, as it does at a wake |
+| `nvc_uuidsum=1` | logs 16 bits of the card's UUID, to compare it over restarts; the UUID itself is never logged |
+| `nvc_sleep=1` | off by default; seen on one card, an rtx 3070 in a VM (the driver's record says lit after every wake, a monitor was not looked at), not in a real PC's sleep: lets the machine sleep when the processor draws the desktop (`nvc_accel=0`); the card is stopped before and started as at boot afterwards. 54 MB of memory stay taken from the first start on, so that a wake need not look for them. Without it the card keeps the machine awake and nothing is held |
 | `nvc_sleep=2` | simulated card only, never tried on a real one: lets the machine sleep with the card drawing the desktop, NVIDIA's own way; programs and their video memory stay (docs/DISPLAY-CHANGES.md, Sleep and wake) |
 | `nvc_linger=S` | keep writing the record for S seconds after the start (default 120) |
 

@@ -60,9 +60,9 @@ kext collection (`xkc.bin`), which the loader puts in memory.
 - The collection is built by `anathema-core` (`crates/anathema-core/src/kc.rs`, the kernel step) with
   the linker in `crates/anathema-kc`. A prebuilt kext in the assets folder is linked in with its bundle id
   as a root (see `OPTIONAL_KEXTS` there).
-- The loader puts the collection at physical `0x2000000`. It must end below its log area at
-  `0x6000000`, so the collection may be at most about 64 MB. With 29 MB of firmware inside, a test
-  collection was 56 MB.
+- The loader puts the collection at physical `0x2000000`, behind its log area at `0x1f00000`. It must end
+  below `0x8000000`, so the collection may be at most about 96 MB (loaders up to 0.1.5: `0x6000000`, about
+  64 MB). With 29 MB of firmware inside, a test collection was 56 MB.
 - **One-boot tests:** if the stick's EFI partition has `\anathema\xkc-try.bin` (a collection) and
   `\anathema\xargs-try.txt` (boot arguments), the loader uses them for exactly one boot and renames
   them. The next boot is the working setup again. Ask the person at the PC before every real boot:

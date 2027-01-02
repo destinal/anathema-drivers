@@ -25,6 +25,28 @@ static uint8_t input[PAGES][4096], output[4096 + 3 * ROOM + 4096], expected[size
 static unsigned width, height, raw_pitch, size, skip, slot, npages, packets, dwords, completed;
 static enum { EMPTY, MAPPED, BUILT, SUBMITTED, WAITED } stage;
 
+/* ---- twins: pictures in the chip's own memory. While twin_on, the hooks below are those of the twin cases ---- */
+enum { STORE = 20 << 20 };
+static uint8_t store[2][STORE];		/* video memory, and the system memory the chip reaches through its table */
+static int twin_on, jobs_made, job_error, copies_end, programs_end;	/* *_end: 0 done, 1 never, 2 with an error */
+static struct amdgpu_bo twin_bo;
+static struct dma_fence *program_job;
+static const uint8_t *then;			/* and right after it another job */
+static void twin_draws(const uint8_t *picture);
+static const uint8_t *drawn;			/* what the program's job draws, once it runs */
+static spinlock_t fence_lock;
+static void twin_fill(const uint8_t *picture);
+static const char *fence_name(struct dma_fence *f) { (void)f; return "model"; }
+static const struct dma_fence_ops fence_ops = { .get_driver_name = fence_name, .get_timeline_name = fence_name };
+static struct dma_fence *fence_new(void)
+{
+	static unsigned seq;
+	struct dma_fence *f = kzalloc(sizeof(*f), GFP_KERNEL);
+	CHECK(f);
+	dma_fence_init(f, &fence_ops, &fence_lock, dma_fence_context_alloc(1), ++seq);
+	return f;
+}
+
 int __wrap_xkpi_guard_scanout(uint64_t *a, uint32_t *p, uint32_t *w, uint32_t *h, uint64_t *r)
 {
 	*a = *r = 0;
@@ -61,6 +83,17 @@ int __wrap_amdgpu_job_alloc_with_ib(struct amdgpu_device *dev, struct drm_sched_
     void *owner, size_t bytes, enum amdgpu_ib_pool_type pool, struct amdgpu_job **out)
 {
 	(void)owner;
+	if (twin_on) {
+		if (job_error != 0) return job_error;
+		CHECK(bytes <= 24 * 4 && dma_resv_is_locked(twin_bo.tbo.base.resv));
+		job = kzalloc(sizeof(*job) + sizeof(struct amdgpu_ib), GFP_KERNEL);
+		CHECK(job);
+		memset(ib, 0, sizeof(ib));
+		job->num_ibs = 1;
+		job->ibs[0].ptr = ib + 1;
+		*out = job;
+		return 0;
+	}
 	CHECK(dev == &gpu && stage == MAPPED && entity == &gpu.mman.high_pr && pool == AMDGPU_IB_POOL_DELAYED);
 	CHECK(bytes == dwords * 4 && dwords <= 24);
 	job = kzalloc(sizeof(*job) + sizeof(struct amdgpu_ib), GFP_KERNEL);
@@ -75,8 +108,25 @@ int __wrap_amdgpu_job_alloc_with_ib(struct amdgpu_device *dev, struct drm_sched_
 
 static uint64_t address(const uint32_t *p) { return p[0] | ((uint64_t)p[1] << 32); }
 
+static struct dma_fence *twin_job(struct amdgpu_job *j)
+{
+	CHECK(j == job && dma_resv_test_signaled(twin_bo.tbo.base.resv, DMA_RESV_USAGE_BOOKKEEP) && program_job == NULL);
+	for (const uint32_t *p = ib + 1; p + 7 <= ib + 1 + j->ibs[0].length_dw && p[0] == 1; p += 7) {
+		const unsigned n = p[1] + 1;
+		const uint64_t src = address(p + 3), dst = address(p + 5) - gpu.gmc.vram_start - slots.off;
+		const int table = src >= gpu.gmc.gart_start && src < gpu.gmc.gart_start + STORE;
+		const uint64_t at = src - (table ? gpu.gmc.gart_start : gpu.gmc.vram_start);
+		CHECK(n <= CHUNK && at + n <= STORE && dst + n <= 3 * ROOM);
+		memcpy(output + 4096 + dst, store[table] + at, n);
+	}
+	jobs_made++;
+	kfree(j);
+	return fence_new();
+}
+
 struct dma_fence *__wrap_amdgpu_job_submit(struct amdgpu_job *j)
 {
+	if (twin_on) return twin_job(j);
 	CHECK(stage == BUILT && j == job && j->ibs[0].ptr == ib + 1 && j->ibs[0].length_dw == dwords);
 	CHECK(ib[0] == 0x5a5a5a5a && ib[dwords + 1] == 0x5a5a5a5a);
 	unsigned done = 0;
@@ -111,6 +161,26 @@ struct dma_fence *__wrap_amdgpu_job_submit(struct amdgpu_job *j)
 long __real_dma_fence_wait_timeout(struct dma_fence *, bool, long);
 long __wrap_dma_fence_wait_timeout(struct dma_fence *f, bool intr, long limit)
 {
+	if (twin_on && f == program_job) {
+		CHECK(!intr && limit > 0 && limit <= HZ / 4 && !dma_resv_is_locked(twin_bo.tbo.base.resv));
+		if (programs_end == 1) return 0;
+		twin_fill(drawn);
+		program_job = NULL;
+		dma_fence_signal(f);
+		const uint8_t *more = then;
+		then = NULL;
+		const long ret = __real_dma_fence_wait_timeout(f, intr, limit);
+		if (more) twin_draws(more);		/* after the wait has counted the jobs, before the buffer is reserved */
+		return ret;
+	} else if (twin_on && !dma_fence_is_signaled(f)) {
+		/* ours: until it is over, whoever wants to draw or to have the memory has to see it */
+		CHECK(!intr && limit == HZ / 2 && !dma_resv_is_locked(twin_bo.tbo.base.resv));
+		CHECK(!dma_resv_test_signaled(twin_bo.tbo.base.resv, DMA_RESV_USAGE_BOOKKEEP));
+		if (copies_end == 1) return 0;
+		if (copies_end == 2) dma_fence_set_error(f, -EIO);
+		dma_fence_signal(f);
+	}
+	if (twin_on) return __real_dma_fence_wait_timeout(f, intr, limit);
 	CHECK(stage == SUBMITTED && f && !intr && limit == HZ / 2);
 	stage = WAITED;
 	return __real_dma_fence_wait_timeout(f, intr, limit);
@@ -155,6 +225,120 @@ static void cycle(unsigned pitch, unsigned room)
 	}
 }
 
+static struct amdgpu_vram_mgr_resource in_vram;
+static struct ttm_range_mgr_node *in_table;
+static struct twin twin;
+enum { PIECES = 5 };
+static struct { uint64_t at, n; } pieces[2][PIECES] = {
+	{ { 8 << 20, 4 << 20 }, { 0, 2 << 20 }, { 16 << 20, 2 << 20 }, { 19 << 20, 256 << 10 }, { 6 << 20, 2 << 20 } },
+	{ { 5 << 12, 100 << 12 }, { 2000 << 12, 1 << 12 }, { 300 << 12, 1100 << 12 }, { 3000 << 12, 1000 << 12 }, { 4500 << 12, 400 << 12 } },
+};
+
+static void twin_fill(const uint8_t *picture)
+{
+	const int table = twin_bo.tbo.resource->mem_type == TTM_PL_TT;
+	uint64_t done = 0;
+	memset(store, 0xee, sizeof(store));		/* other programs' memory */
+	for (int i = 0; i < PIECES; i++)
+		for (uint64_t k = 0; k < pieces[table][i].n; k += 4096, done += 4096)
+			if (done >= twin.off && done < twin.off + size)
+				memcpy(store[table] + pieces[table][i].at + k, picture + done - twin.off, size - (done - twin.off) < 4096 ? size - (done - twin.off) : 4096);
+}
+
+/* the program hands a job for the picture to the chip, as one of its buffer's users nobody waits for by itself */
+static void twin_draws(const uint8_t *picture)
+{
+	struct dma_resv *resv = twin_bo.tbo.base.resv;
+	drawn = picture;
+	program_job = fence_new();
+	CHECK(!dma_resv_lock(resv, NULL) && !dma_resv_reserve_fences(resv, 1));
+	dma_resv_add_fence(resv, program_job, DMA_RESV_USAGE_BOOKKEEP);
+	dma_resv_unlock(resv);
+	dma_fence_put(program_job);			/* the reservation object has its own */
+}
+
+static int twin_shown(const uint8_t *picture)
+{
+	memset(expected, 0x3c, sizeof(expected));
+	if (picture) memcpy(expected + 4096 + slots.room, picture, size);
+	return !memcmp(output, expected, sizeof(output));
+}
+
+static void twins(void)
+{
+	static uint8_t pictures[2][ROOM], *one = pictures[0], *two = pictures[1];
+	static struct drm_buddy_block blocks[PIECES];
+	struct dma_resv *resv = &twin_bo.tbo.base._resv;
+	const uint64_t to = slots.off + slots.room;
+	const unsigned row = 4 * 1984;
+#define COPY() (memset(output, 0x3c, sizeof(output)), jobs_made = 0, xkpi_twin_copy(&twin, row, width, height, to))
+	twin_on = 1;
+	spin_lock_init(&fence_lock);
+	dma_resv_init(resv);
+	twin_bo.tbo.base.resv = resv;
+	for (unsigned i = 0; i < size; i++) one[i] = i ^ (i >> 9) ^ (i >> 17), two[i] = i * 7 + (i >> 11);
+	INIT_LIST_HEAD(&in_vram.blocks);
+	in_table = kzalloc(sizeof(*in_table) + PIECES * sizeof(in_table->mm_nodes[0]), GFP_KERNEL);
+	CHECK(in_table);
+	for (int i = 0; i < PIECES; i++) {
+		blocks[i].header = pieces[0][i].at | (1 << 10) | ilog2(pieces[0][i].n >> 12);
+		list_add_tail(&blocks[i].link, &in_vram.blocks);
+		in_table->mm_nodes[i].start = pieces[1][i].at >> 12;
+		in_table->mm_nodes[i].size = pieces[1][i].n >> 12;
+	}
+	in_vram.base.mem_type = TTM_PL_VRAM;
+	in_table->base.mem_type = TTM_PL_TT;
+	in_table->base.start = pieces[1][0].at >> 12;
+	in_vram.base.size = in_table->base.size = 10 << 20;
+	twin.bo = &twin_bo;
+	twin.off = 3 * 4096;
+	struct ttm_resource *places[2] = { &in_vram.base, &in_table->base };
+	spin_lock_init(&gpu.mman.bdev.lru_lock);	/* as much of TTM as giving a buffer back touches */
+	INIT_LIST_HEAD(&gpu.mman.bdev.unevictable);
+	twin_bo.tbo.bdev = &gpu.mman.bdev;
+	twin_bo.tbo.pin_count = 1;
+	for (int i = 0; i < 2; i++) {
+		places[i]->bo = &twin_bo.tbo;
+		INIT_LIST_HEAD(&places[i]->lru.link);
+	}
+	for (int i = 0; i < 2; i++) {
+		twin_bo.tbo.resource = places[i];
+		twin_fill(one);
+		CHECK(COPY() == 0 && jobs_made >= 3 && twin_shown(one));
+		twin_draws(two);			/* the old picture is still there while the job waits for its turn */
+		CHECK(COPY() == 0 && twin_shown(two) && dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP));
+	}
+	twin_bo.tbo.resource = places[0];
+	then = one;
+	twin_draws(two);
+	CHECK(COPY() == 0 && twin_shown(one) && !then && !program_job);
+	twin_fill(one);
+	CHECK(xkpi_twin_copy(&twin, row + 256, width, height, to) == EINVAL && xkpi_twin_copy(&twin, row, width - 1, height, to) == EINVAL &&
+	    xkpi_twin_copy(&twin, row, width, height + 1, to) == EINVAL && xkpi_twin_copy(&twin, row, width, height, to + 4) == EINVAL);
+	programs_end = 1;				/* a job that hangs: no picture, and the engine is not to blame */
+	twin_draws(two);
+	CHECK(COPY() == EBUSY && !jobs_made && twin_shown(NULL));
+	programs_end = 0;
+	CHECK(COPY() == 0 && twin_shown(two));
+	job_error = -ENOMEM;
+	CHECK(COPY() == ENOMEM && twin_shown(NULL));
+	job_error = 0;
+	in_vram.base.mem_type = TTM_PL_SYSTEM;		/* moved out for want of memory */
+	CHECK(COPY() == EBUSY && !jobs_made);
+	in_vram.base.mem_type = TTM_PL_VRAM;
+	in_table->base.start = AMDGPU_BO_INVALID_OFFSET;
+	CHECK(COPY() == 0 && twin_shown(two));
+	atomic_inc(&gpu.gpu_reset_counter);		/* video memory is not what it was */
+	CHECK(COPY() == ESTALE && !jobs_made && twin_shown(NULL));
+	twin.resets++;
+	copies_end = 2;
+	CHECK(COPY() == EIO && COPY() == ENXIO);
+	CHECK(xkpi_present_enable(&gpu));
+	copies_end = 1;					/* the memory stays taken: the chip may still read it */
+	CHECK(COPY() == ETIMEDOUT && !dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP) && COPY() == ENXIO);
+	twin_on = 0;
+}
+
 void test_frames(int use52)
 {
 	struct amdgpu_ring *ring = &gpu.sdma.instance[0].ring;
@@ -182,6 +366,7 @@ void test_frames(int use52)
 	raw_pitch = 2000;
 	cycle(1984, 8650752);  /* pitch rounds down, 256 padding bytes per row, three packets */
 	CHECK(completed == 12);
+	twins();
 	drm_mm_takedown(&mgr->mm);
 	mutex_destroy(&gpu.mman.gtt_window_lock);
 }

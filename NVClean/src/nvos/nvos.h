@@ -35,6 +35,12 @@ extern NvU32 nvc_rm_debug_level;
 struct os_work_queue *nvc_work_queue_create(const char *name);
 int nvc_work_queue_destroy(struct os_work_queue *q);    /* -1: an item never ended; queue and thread stay */
 
+/* starttimes.h in nv.c: where the time of a start goes. Between begin and end every wait and every config read is counted */
+void nvc_times_begin(void);
+void nvc_times_end(void);
+void nvc_times_wait(NvU64 from, NvU64 asked_ns);
+void nvc_times_config(NvU32 off);
+
 /* check.c */
 void nvc_rmapi_op(void *ops);                       /* the RM API for kernel clients, traced op by op */
 const char *nvc_rmapi_name(void *ops, NvU32 *what); /* what such an op is: a constant word, and the class, command or object */

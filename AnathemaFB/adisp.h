@@ -40,6 +40,7 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx));     // the refresh r
 ADResult adFlip(ADisp *d, uint64_t addr);                       // at the next vertical blank. kADBusy: the last one isn't through
 bool adFlipDone(ADisp *d);                                      // the asked for picture is the one being scanned out
 bool adSteady(ADisp *d);                                        // no flip under way, and the registers that tell of flips give sense
+bool adGone(ADisp *d);                                           // asks the chip; gone is for good: dead
 ADResult adFlipWait(ADisp *d, uint32_t us);                     // kADStuck: went back to the firmware's picture, dead
 void adHome(ADisp *d);                                          // the firmware's picture again
 struct ADState { uint64_t inUse; uint32_t frame; bool blank, running, underflow; };

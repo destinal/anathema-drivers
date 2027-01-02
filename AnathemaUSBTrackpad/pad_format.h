@@ -78,6 +78,7 @@ static inline bool pad_decode(const PadAbout &, const uint8_t *report, size_t n,
         // On a real pad (2026-12-29) 3 of 9 touches began so, with a touch of 26 to 88 where one that landed has 150 to 400, and one
         // of the three left again without ever landing.
         to.near = p[kState] <= kNear;
+        to.going = p[kState] == 5 || p[kState] == 6 ? p[kState] : 0;
         // The "short" axis is often the larger one [4.3].
         const uint16_t l = axis(u16(p + kTouchLong)), s = axis(u16(p + kTouchShort));
         to.major = l > s ? l : s;

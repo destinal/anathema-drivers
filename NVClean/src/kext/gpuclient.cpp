@@ -140,6 +140,7 @@ struct Chan {
     uint64_t turnAt;            // its place in the queue: when it came, or when the pause after its last turn was over; on its turn: since when
     bool hadTurn;               // and hasn't queued up again yet
     uint64_t cameAt;            // its place before that turn
+    bool turnOwed;              // when its turn began the end of a job from before was still to be told
     bool passed;                // another process's long job had the card on its turn
     uint32_t asks;              // EXECs that want to queue something behind the job it has out
     uint64_t atWork;            // seen at work then, when it was to go off the runlist
@@ -184,7 +185,7 @@ static uint32_t limitIs;        // the same, but only once RM has done it
 static Strikes strikes;         // pollLock
 static volatile bool anyOut;    // some program is out: only then EXEC looks
 static void outLocked(void);
-static bool shareRunning;
+static bool shareRunning;       // pollLock
 static int shareEvent;
 // The shorter limit for the jobs of one program alone. It takes the gates and the thread that opens them
 static bool ownLimit(void) { return shareRunning && nvc_accel_rule(NVC_RULE_OWN) && nvc_accel_rule(NVC_RULE_NEW) && nvc_accel_rule(NVC_RULE_ACCOUNT) && nvc_accel_rule(NVC_RULE_LIMIT); }
@@ -663,8 +664,9 @@ static void shareLook(void)
     Chan *there = liveChans;            // it may have gone while the later ones were asked
     while (there && there != seen) there = there->nextLive;
     seen = there;
-    // An end that isn't looked at yet: the poller is next
-    if (seen && nvc_accel_chan_completed(seen->nv) != seen->jobDone) { IOLockWakeup(pollLock, &pollEvent, false); return; }
+    // An end that isn't looked at yet, no matter whose: the poller is next. What WindowServer waited until then was for the job that ended. When the
+    // poller came late to that, the one at work after it was taken for the holder of all that time: 30 ms of its own, and it paid for 400 of another
+    if (seen) for (Chan *x = liveChans; x; x = x->nextLive) if (nvc_accel_chan_completed(x->nv) != x->jobDone) { IOLockWakeup(pollLock, &pollEvent, false); return; }
     if (holdSure) {
         if (seen == holder) { holderTill = asked; after = nullptr; }
         else if (seen && seen != after) after = seen;
@@ -742,11 +744,12 @@ static void shareThread(void *)
                 // most one turn of each that was there, however many come
                 if (nvc_accel_rule(NVC_RULE_NEW)) for (Chan *c = liveChans; c; c = c->nextLive) if (c->hadTurn && !rests(c)) {
                     // One that was passed over keeps its place, or it would wait a whole round more for a turn it never had
-                    c->hadTurn = false; c->turnAt = c->passed && c->jobDone == c->turnDone ? c->cameAt : now;
+                    // Nor did it have it when all it got was the word of its job before: one waited 21 s, passed over twice
+                    c->hadTurn = false; c->turnAt = c->passed && c->jobDone - c->turnDone <= (c->turnOwed ? 1 : 0) ? c->cameAt : now;
                 }
                 for (Chan *c = liveChans; c; c = c->nextLive)
                     if (c->blocks && !rests(c) && !c->out && !c->leaving && workOut(c) && !(overLocked(c, now) && (shortChan || limitIs || now < shortRest)) && (!onTurn || c->turnAt < onTurn->turnAt)) onTurn = c;
-                if (onTurn) { onTurn->cameAt = onTurn->turnAt; onTurn->passed = false; onTurn->turnAt = now; onTurn->hadTurn = true; onTurn->turnDone = onTurn->jobDone; }
+                if (onTurn) { onTurn->cameAt = onTurn->turnAt; onTurn->passed = false; onTurn->turnAt = now; onTurn->hadTurn = true; onTurn->turnDone = onTurn->jobDone; onTurn->turnOwed = onTurn->owes != 0; }
                 if (onTurn && overLocked(onTurn, now)) { shortChan = onTurn; shortFrom = now; shortAlone = false; }
             }
         }
@@ -830,7 +833,12 @@ static bool pollInit(void)
         IOLockUnlock(pollLock);
         return false;
     }
-    if (start && nvc_accel_rule(NVC_RULE_SHARE) && !shareRunning) shareRunning = !mk_thread_start(shareThread, nullptr);     // without it the time limit has to do
+    if (start && nvc_accel_rule(NVC_RULE_SHARE)) {
+        const bool runs = !mk_thread_start(shareThread, nullptr);       // without it the time limit has to do
+        IOLockLock(pollLock);
+        shareRunning = runs;        // the poller is up already and looks at it
+        IOLockUnlock(pollLock);
+    }
     return true;
 }
 
@@ -1852,8 +1860,10 @@ IOReturn NVCleanGPUClient::getSyncs(uint64_t ptr, uint32_t n, SyncRefs *out)
 IOReturn NVCleanGPUClient::surfaceTwin(const agpu_surface_twin *t, uint64_t *state)
 {
     *state = 0;
-    if (!t->surface_id || t->op > AGPU_TWIN_IDLE || t->pad) return kIOReturnBadArgument;
-    if (t->op == AGPU_TWIN_BUSY || t->op == AGPU_TWIN_IDLE) return scan_busy(task, t->surface_id, t->va, t->op == AGPU_TWIN_BUSY);
+    if (!t->surface_id || t->op > AGPU_TWIN_FEEDS || t->pad) return kIOReturnBadArgument;
+    if (t->op == AGPU_TWIN_BUSY || t->op == AGPU_TWIN_IDLE) return scan_busy(task, t->surface_id, t->va, t->op == AGPU_TWIN_BUSY, t->size, state);
+    if (t->op == AGPU_TWIN_FEEDS)
+        return !t->va || t->va >> 32 || t->va == t->surface_id ? kIOReturnBadArgument : scan_feeds(task, t->surface_id, (uint32_t)t->va);
     if (!kSurfaceFences) return kIOReturnUnsupported;
     if (t->op != AGPU_TWIN_SET) return scan_twin(task, t->surface_id, t->op, nullptr, 0, 0, 0, state);
     // Every open and close of any program needs clientsLock, and a connection's own lock can be held for long (VM_BIND, a channel's

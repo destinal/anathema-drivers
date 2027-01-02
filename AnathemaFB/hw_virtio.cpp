@@ -1678,13 +1678,16 @@ void vgPipeRelease(VGPU *g, uint32_t index)
 	if (was) refreshHead(g, v);
 }
 
-void virtioServer(FBHW *h, const void *task)
+void virtioServer(FBHW *h, const void *task, int pid)
 {
 	if (!h->virt) return;
 	VGPU *g = (VGPU *)h->virt;
 	IOLockLock(g->lock);
-	g->busy.reset();      // a new server: the old one's marks mean nothing
+	g->busy.reset();      // a new server: the old one's marks mean nothing, and nobody will ever clear its twins
+	// the process number too: a new server's task may lie where the old one's was
+	if (g->server != task || g->serverPid != pid) bzero(g->twins, sizeof g->twins), bzero(g->shownSids, sizeof g->shownSids);
 	g->server = task;
+	g->serverPid = pid;
 	IOLockUnlock(g->lock);
 }
 
