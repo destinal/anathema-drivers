@@ -7,8 +7,8 @@ d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/mt76/Mt76Backend.cpp; bad=0; n=0
 try() {         # WHAT, the text, what it becomes
-	grep -qF -- "$2" $B || { echo "mutants_stall: '$2' is not in $B"; bad=1; return; }
-	F=$2 T=$3 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' $B > "$t/$B"
+	F=$2 perl -0ne 'exit(index($_, $ENV{F}) < 0)' $B || { echo "mutants_stall: '$2' is not in $B"; bad=1; return; }
+	F=$2 T=$3 perl -0pe 'substr($_, index($_, $ENV{F}), length $ENV{F}) = $ENV{T}' $B > "$t/$B"
 	n=$((n + 1))
 	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/mt76" "$t/test/host/test_stall.cpp" $OBJS -o "$t/m" ||
 	    { echo "does not build: $1"; bad=1; return; }
@@ -27,6 +27,7 @@ try 'the firmware is never believed' '(got & EV_BEACON_LOSS) &&' 'false &&'
 try 'a new key gets no time after a stand' 'nowMs() - now > kStandMs && !again' 'false'
 try 'a card without power is not looked for' 'cardSilent(&silentAt, sta == ~0u, nowMs())' 'false'
 try 'a moment of ones is enough' 'cardSilent(&silentAt, sta == ~0u, nowMs())' 'sta == ~0u'
-try 'a scan does not hear that the card is gone' 'waitScan(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT' 'waitScan(EV_SCAN_DONE | EV_QUIT'
+# The host fixture runs the original mt76 path. The MT7925 branch comes first.
+try 'a scan does not hear that the card is gone' $'\n\tuint32_t got = waitScan(EV_SCAN_DONE | EV_FW_ERROR | EV_QUIT' $'\n\tuint32_t got = waitScan(EV_SCAN_DONE | EV_QUIT'
 [ $bad = 0 ] && echo "mutants_stall: $n of $n caught"
 exit $bad

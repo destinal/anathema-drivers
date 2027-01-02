@@ -14,7 +14,7 @@ try() {         # WHAT, the text, what it becomes
 	    { echo "does not build: $1"; bad=1; return; }
 	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 300 "$t/m" || bad=1
 }
-try 'nobody looks' '		rxHole(r);' '		;'
+try 'nobody looks' '		rxHole(rx[i]);' '		;'
 try 'the place is not given back' '	d[r.tail].ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, kRxBuf);' ';'
 try 'the rest of a packet passes for a new one' '	r.skip = true;' ';'
 try 'no wait for a late word' 'if (nowMs() - r.holeSince < 200)' 'if (0)'
