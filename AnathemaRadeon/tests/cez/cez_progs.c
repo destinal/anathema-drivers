@@ -3375,6 +3375,137 @@ by_size(const void *a, const void *b)
 	return ((x > y) - (x < y));
 }
 
+#ifndef __APPLE__
+/* A long job costs its program the connection only when another program waits, and the log names that one. Its own work never counts: more of it
+ * on both rings, and a stream of short jobs beside it */
+extern int xkpi_cut_for;
+static void
+t_behind(void)
+{
+	struct prog a, b;
+	struct buf ia[3], ca, ib, db, is, ds;
+	uint64_t seq, t0;
+	unsigned int n;
+	int ip, i, r, pb = next_pid;
+
+	CHECK(prog_open(&b) == 0 && buf_all(&b, &ib, 4096, GTT, VA(1)) == 0 && buf_all(&b, &db, 4096, GTT, VA(2)) == 0);
+	for (ip = 0; ip < 2 && !bad; ip++) {
+		if (ip)
+			usleep(11000000);	/* as in hang() */
+		xkpi_cut_for = -1;
+		CHECK(prog_open(&a) == 0 && buf_all(&a, &ca, 4096, GTT, VA(20)) == 0 && buf_all(&a, &is, 4096, GTT, VA(21)) == 0 && buf_all(&a, &ds, 4096, GTT, VA(22)) == 0);
+		for (i = 0; i < 3 && !bad; i++)
+			CHECK(buf_all(&a, &ia[i], 4096, GTT, VA(1 + i)) == 0 && endless(&a, &ia[i], &ca, ip, 0, &seq) == 0);
+		for (n = 0, t0 = ms(); !bad && ms() - t0 < 2000; n++)	/* its own, on the other ring; well over the limit */
+			if ((r = job(&a, &is, &ds, !ip, 0, 0, n)) != 0) {
+				printf("behind: its own job %u failed with %d after %llu ms, cut for %d\n", n, r, (unsigned long long)(ms() - t0), xkpi_cut_for);
+				CHECK(r == 0);
+			}
+		CHECK(xkpi_cut_for == -1);
+		t0 = ms();
+		r = job(&b, &ib, &db, ip, 0, 0, 3);
+		printf("behind: %s: %u jobs of its own beside the long one; then the other program's job came back after %llu ms with %d, cut for process %d (is %d)\n",
+		    ip ? "compute" : "graphics", n, (unsigned long long)(ms() - t0), r, xkpi_cut_for, pb);
+		CHECK(r == 0 && xkpi_cut_for == pb);
+		xkpi_gate_close(a.cl);
+	}
+	xkpi_gate_close(b.cl);
+}
+#endif
+
+#ifndef __APPLE__
+/* How long a program's small job waits behind its own long one (about 400 ms). Alone, with the pauses off, or handed in before anybody else
+ * waited: no time at all. Handed in after 105 ms, with another program drawing: the pause of xkpi_wipe.c, four times as long as the long job
+ * ran. Who watches his own work with a shorter limit than that, as the Metal layer's test RT-1-41 did with 100 ms, believes that the chip
+ * doesn't answer. CEZ_NOPAUSE=1: the last case without the pause, must fail */
+static volatile int turn_stop;
+static volatile unsigned int turn_pictures;
+static void *
+turn_draws(void *v)
+{
+	struct sh *s = v;
+	uint64_t t;
+
+	while (!turn_stop) {
+		t = ms();
+		CHECK(sh_send(s, GFX, 0) == 0 && wait_for(&s->p, GFX, 0, s->seq[0], 60000) == 0);
+		turn_pictures++, t = ms() - t;
+		if (t < 16)
+			usleep((16 - (unsigned int)t) * 1000);
+	}
+	return (NULL);
+}
+
+static void
+t_turn(void)
+{
+	static struct hog h;
+	static const char *const how[4] = { "alone", "beside drawing, no pauses", "beside drawing, handed in at once", "beside drawing" };
+	pthread_attr_t at;
+	pthread_t th;
+	struct sh desk;
+	uint64_t t0, ran, after;
+	int k, i, r;
+
+	next_system = 1;
+	r = sh_open(&desk);
+	next_system = 0;
+	if (!r)
+		return;
+	cez_prog_memory(flood_stack, sizeof(flood_stack));
+	for (k = 0; k < 4 && !bad; k++) {
+		const struct buf *use[2][2] = { { &h.code, &h.s[0].data }, { &h.code, &h.s[1].data } };
+		volatile uint32_t *d, *e;
+
+		if (k == 3)
+			usleep(11000000);	/* as in hang() */
+		xkpi_wipe_pauses = k != 1 && (k != 3 || getenv("CEZ_NOPAUSE") == NULL);
+		memset(&h, 0, sizeof(h));
+		CHECK(hog_open(&h));
+		turn_stop = 0, turn_pictures = 0;
+		if (k != 0) {
+			CHECK(pthread_attr_init(&at) == 0 && pthread_attr_setstack(&at, flood_stack[0], sizeof(flood_stack[0])) == 0 &&
+			    pthread_create(&th, &at, turn_draws, &desk) == 0);
+			usleep(200000);
+		}
+		d = h.s[0].data.p, e = h.s[1].data.p;
+		CHECK(submit(&h.p, &h.s[0].ib, hog_ib(&h, &h.s[0], GFX), GFX, 0, use[0], 2, &h.s[0].seq) == 0);
+		for (t0 = ms(); d[2046] != 1 && ms() - t0 < 5000;)
+			usleep(500);
+		CHECK(d[2046] == 1);
+		t0 = ms();
+		if (k != 2)
+			usleep(105000);
+		i = (int)hog_ib(&h, &h.s[1], GFX);
+		e[2047] = 1;	/* it ends by itself */
+		CHECK(submit(&h.p, &h.s[1].ib, (uint32_t)i, GFX, 0, use[1], 2, &h.s[1].seq) == 0);
+		usleep(k != 2 ? 280000 : 385000);
+		CHECK(e[2046] == 0);
+		d[2047] = 1;
+		r = wait_for(&h.p, GFX, 0, h.s[0].seq, 5000);
+		ran = ms() - t0;
+		CHECK(r == 0);
+		t0 = ms();
+		r = wait_for(&h.p, GFX, 0, h.s[1].seq, 20000);
+		after = ms() - t0;
+		turn_stop = 1;
+		if (k != 0)
+			pthread_join(th, NULL);
+		printf("turn: %s: the long job ran %llu ms, its program's small one was through %llu ms later with %d; the other drew %u pictures\n",
+		    how[k], (unsigned long long)ran, (unsigned long long)after, r, turn_pictures);
+		CHECK(r == 0 && e[2046] == 1);
+		if (k == 3)	/* the driver looks every 50 ms: it sees the job up to 50 ms late and last up to 50 ms before its end, so 5 x (ran - 100) - ran at least */
+			CHECK(after + ran >= 5 * (ran - 100) && after <= 4 * ran + 100);
+		else
+			CHECK(after <= (k == 0 ? 50 : 100));
+		xkpi_gate_close(h.p.cl);
+	}
+	xkpi_wipe_pauses = 1;
+	cez_prog_memory(NULL, 0);
+	xkpi_gate_close(desk.p.cl);
+}
+#endif
+
 /* the desktop's picture every 16 ms for so many seconds: the longest wait, and the share of the time (%) that went by in waits over 100 ms */
 struct seen { unsigned int pictures, median, worst, still; };
 static struct seen
@@ -4339,6 +4470,8 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "wipeshut", t_wipeshut },
 	{ "died", t_died },
 	{ "price", t_price },
+	{ "behind", t_behind },
+	{ "turn", t_turn },
 	{ "holderwake", t_holder_wake },
 	{ "newcomers", t_newcomers },
 	{ "innocent", t_innocent },

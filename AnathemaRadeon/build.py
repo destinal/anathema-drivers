@@ -602,6 +602,9 @@ TWIN_MISTAKES = {
     'nofence': [('xkpi_present.c', '	if (*fence != NULL)\n		dma_resv_add_fence(', '	if (0)\n		dma_resv_add_fence(')],
     # a job that hung is cut off, and its program isn't told
     'nottold': [('xkpi_sched.c', '		dma_fence_set_error(fence, -ENODATA);	/* the scheduler has', '		(void)0;	/* the scheduler has')],
+    # a program's own waiting work counts as another's; the program that is put out is named as the one that waits
+    'ownwork': [('xkpi_sched.c', '				foreign = all > own;', '				foreign = all > 0;')],
+    'wrongname': [('xkpi_sched.c', 'a->fpriv->vm.pasid != but', 'a->fpriv->vm.pasid == but')],
     # the buffer found last is remembered by program and address
     'remembered': [('xkpi_gate.c', '	mutex_lock(&clients_lock);\n	list_for_each_entry(o, &clients, all) {\n		struct amdgpu_vm *vm',
                     '	static struct { struct amdgpu_bo *bo; uint64_t va, off; int pid; } last;\n\n'

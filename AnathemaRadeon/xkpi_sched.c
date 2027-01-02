@@ -438,6 +438,31 @@ queued(struct amdgpu_device *adev, struct amdgpu_fpriv *of)
 	return (n);
 }
 
+int xkpi_cut_for;	/* the process the last one that was put out stood in the way of; for the tests */
+
+/* for the log: a program with jobs in its queues, other than the one with this address space. 0 when they are gone again */
+static int
+waiter(struct amdgpu_device *adev, u32 but, u32 *jobs)
+{
+	struct xkpi_app *a;
+	unsigned long f;
+	u32 pasids[64];
+	int i, n = 0, pid = 0;
+
+	spin_lock_irqsave(&xkpi_apps_lock, f);
+	list_for_each_entry(a, &xkpi_apps, link)
+		if (a->fpriv != NULL && !a->closing && a->fpriv->vm.pasid != but && n < (int)ARRAY_SIZE(pasids))
+			pasids[n++] = a->fpriv->vm.pasid;
+	spin_unlock_irqrestore(&xkpi_apps_lock, f);
+	for (i = 0; i < n && pid == 0; i++)
+		if ((a = app_hold(pasids[i])) != NULL) {
+			if ((*jobs = queued(adev, a->fpriv)) != 0)
+				pid = a->pid;
+			app_drop(a);
+		}
+	return (pid);
+}
+
 static void
 look(struct work_struct *w)
 {
@@ -450,9 +475,9 @@ look(struct work_struct *w)
 		struct amdgpu_ring *ring = adev->rings[i];
 		struct drm_sched_job *j;
 		struct xkpi_app *a;
-		u32 pasid = 0, seq = 0, own;
+		u32 pasid = 0, seq = 0, own, behind = 0, jobs = 0;
 		u64 age;
-		int found = 0, foreign = 0, pid = 0, system = 0;
+		int found = 0, foreign = 0, pid = 0, system = 0, who = 0, sys;
 
 		if (!shader_ring(ring))
 			continue;
@@ -464,8 +489,8 @@ look(struct work_struct *w)
 				continue;
 			if (!found)
 				found = 1, pasid = job->pasid, seq = (u32)job->hw_fence.seqno;
-			else
-				foreign |= job->pasid != pasid;
+			else if (job->pasid != pasid)
+				foreign = 1, behind = job->pasid;
 		}
 		spin_unlock(&ring->sched.job_list_lock);
 		if (!found) {
@@ -503,8 +528,15 @@ look(struct work_struct *w)
 			if (head[i].waits >= 2 && age >= LONG)
 				xkpi_wipe_long(pasid, age);
 			if (xkpi_impatient && head[i].waits >= 2 && age >= (u64)xkpi_patience && whose(pasid, 1, &pid, &system) == 1) {
-				printf("AnathemaRadeon: a job of process %d on %s takes more than %d ms and others wait: the program's connection is out\n",
-				    pid, ring->name, xkpi_patience);
+				/* who: a program that was cut off now and then, and nobody could say for whom (2027-01-02) */
+				if (behind != 0)
+					jobs = 1, whose(behind, 0, &who, &sys);
+				else
+					who = waiter(adev, pasid, &jobs);
+				xkpi_cut_for = who;
+				printf("AnathemaRadeon: a job of process %d on %s takes more than %d ms and others wait: the program's connection is out "
+				    "(process %d has %u jobs %s, seen %d times)\n", pid, ring->name, xkpi_patience, who, jobs,
+				    behind != 0 ? "behind it on the ring" : "in its queue", head[i].waits);
 				mark_guilty(a->fpriv);
 				struck = 1;
 			}
