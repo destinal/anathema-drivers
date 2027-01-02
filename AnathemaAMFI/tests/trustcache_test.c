@@ -188,6 +188,33 @@ static void test_call95(void) {
         else assert(e == 0 && get64(umem + 200 + 16) == 1);
     }
 
+    /* a program of our own that carries no platform mark is no platform program to Security either */
+    static const struct { uint8_t flags; int answer; } own[] = {
+        { ANX_TC_FLAG_OWN | ANX_TC_FLAG_NO_PLATFORM, 0 }, { ANX_TC_FLAG_OWN, 0 },
+        { ANX_TC_FLAG_OWN | ANX_TC_FLAG_NO_PLATFORM | ANX_TC_FLAG_M27AOT, 0 }, { ANX_TC_FLAG_OWN | ANX_TC_FLAG_M27AOT, 1 },
+        /* every other entry is answered as before, whatever its flags */
+        { ANX_TC_FLAG_M27AOT, 1 }, { ANX_TC_FLAG_APPLE, 1 }, { ANX_TC_FLAG_APPLE_PATCHED, 1 }, { ANX_TC_FLAG_NO_PLATFORM, 1 },
+        { ANX_TC_FLAG_APPLE | ANX_TC_FLAG_NO_PLATFORM, 1 }, { 0, 1 }, { 0x10, 1 } };
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++) {
+        struct anx_tc o;
+        uint32_t f = 0;
+        size_t ol;
+        uint8_t *ob = table(H, 3, &ol);
+        ob[ANX_TC_HEADER + ANX_TC_ENTRY + 21] = own[i].flags;
+        anx_sha256(ob, ol - ANX_TC_TRAILER, ob + ol - ANX_TC_TRAILER);
+        assert(anx_tc_load(&o, ob, ol) == ANX_TC_OK);
+        a = setup(64, 512, H[1], 20);
+        put64(umem + 64 + 16, 0xdeadbeefcafef00dull);
+        assert(anx_tc_call95(&o, a, fake_in, fake_out, 0, 0, &found) == 0 && found == own[i].answer);
+        assert(get64(umem + 64 + 16) == (uint64_t)own[i].answer);
+        /* ours: the kernel's mark and this answer say the same */
+        if (own[i].flags & ANX_TC_FLAG_OWN) assert(anx_tc_platform_mark(&o, ANX_CPU_TYPE_X86_64, H[1], &f) == own[i].answer);
+        assert(anx_tc_contains(&o, H[1])); /* still an entry */
+        a = setup(64, 512, H[2], 20); /* its neighbour */
+        assert(anx_tc_call95(&o, a, fake_in, fake_out, 0, 0, &found) == 0 && found == 1);
+        free(ob);
+    }
+
     /* an unaligned block works (the kernel copies bytes) */
     a = setup(33, 700, H[299], 20);
     assert(anx_tc_call95(&t, a, fake_in, fake_out, 0, 0, &found) == 0 && get64(umem + 33 + 16) == 1);
