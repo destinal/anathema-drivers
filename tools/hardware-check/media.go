@@ -128,6 +128,14 @@ func (w *wizard) apply(req mediaRequest) error {
 		return errStep
 	}
 	phase := w.view.Phase
+	// The startup check doubles as a status request when another tab
+	// has already opened the shared wizard. Never restart its work.
+	if req.Command == "check" && phase != "intro" && phase != "error" {
+		return nil
+	}
+	if req.Command == "list" && phase == "choose" && w.cancel != nil {
+		return nil
+	}
 	if req.Command == "cancel" && phase == "getting" && w.cancel != nil {
 		w.cancel()
 		w.view.Message = "Stopping the download…"
@@ -138,9 +146,6 @@ func (w *wizard) apply(req mediaRequest) error {
 	}
 	switch req.Command {
 	case "check":
-		if phase != "intro" && phase != "error" {
-			return nil
-		}
 		w.reset("checking")
 		w.view.Message = "Finding the latest stable release…"
 	case "prepare":
@@ -168,6 +173,7 @@ func (w *wizard) apply(req mediaRequest) error {
 			return errStep
 		}
 		w.reset("choose")
+		w.view.Message = "Looking for USB drives…"
 	case "write":
 		d := w.selected
 		if phase != "confirm" || req.Ticket == "" || req.Ticket != w.view.Ticket || !d.eligible() {

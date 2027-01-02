@@ -22,7 +22,7 @@ import (
 const repo = "destinal/anathema-drivers"
 const branch = "agent/drivers-020"
 const repoURL = "https://github.com/" + repo
-const version = "1.1.0"
+const version = "1.1.1"
 
 //go:embed catalog.json
 var builtin []byte

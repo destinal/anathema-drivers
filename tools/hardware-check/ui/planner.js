@@ -7,6 +7,7 @@ let mediaState,
   lastView = '',
   wizardOpen = false,
   posting = false,
+  pendingChoice = '',
   authorizing = false
 const canFetch = () => alive && !data.Offline
 const lockedWrite = () => authorizing || mediaState?.Phase === 'writing'
@@ -251,8 +252,9 @@ function drawWizard() {
       content +=
         '<div class="paper"><p>Only eligible USB drives on <b>this computer</b> can be selected.</p>'
       if (!options.length)
-        content +=
-          '<div class="empty-drive">No USB drive found.<br>Plug in a spare drive of at least 2 GB.</div>'
+        content += s.Message
+          ? '<div class="empty-drive">' + esc(s.Message) + '</div>'
+          : '<div class="empty-drive">No USB drive found.<br>Plug in a spare drive of at least 2 GB.</div>'
       for (const d of options) {
         content +=
           '<div class="candidate">' +
@@ -355,7 +357,14 @@ function pollMedia() {
   else if (wizardOpen && s.Phase === 'choose') mediaTimer = setTimeout(() => sendMedia('list'), 2000)
 }
 async function sendMedia(command = '', extra = {}) {
-  if (!canFetch() || posting) return
+  if (!canFetch()) return
+  // A drive enumeration may overlap a click. Keep only the selected
+  // attachment token, never an erase request or a confirmation.
+  if (command === 'choose' && (posting || mediaState?.Busy)) {
+    pendingChoice = extra.Token
+    return
+  }
+  if (posting) return
   clearTimeout(mediaTimer)
   posting = true
   if (command === 'write') {
@@ -381,8 +390,23 @@ async function sendMedia(command = '', extra = {}) {
     }
     showSources()
     drawWizard()
+    if (pendingChoice && !mediaState.Busy) {
+      const token = pendingChoice
+      pendingChoice = ''
+      if (wizardOpen && mediaState.Phase === 'choose') {
+        if (mediaState.Options?.some((item) => item.Token === token && item.OK)) {
+          mediaTimer = setTimeout(() => {
+            if (wizardOpen && mediaState.Phase === 'choose') sendMedia('choose', { Token: token })
+          }, 0)
+          return
+        }
+        $('media-alert').hidden = false
+        $('media-alert').textContent = 'That drive changed. Check the list and choose again.'
+      }
+    }
     pollMedia()
   } catch (err) {
+    pendingChoice = ''
     if (wizardOpen && !mediaState) {
       mediaState = {
         Phase: 'error',
@@ -442,6 +466,7 @@ $('panel').addEventListener('cancel', (e) => {
 $('panel').addEventListener('close', () => {
   if (!wizardOpen) return
   wizardOpen = false
+  pendingChoice = ''
   if (mediaState?.Phase === 'getting') sendMedia('cancel')
   else if (['choose', 'confirm', 'done'].includes(mediaState?.Phase)) sendMedia('reset')
 })

@@ -36,6 +36,7 @@ var stableVersion = regexp.MustCompile("^(0|[1-9][0-9]{0,4})[.](0|[1-9][0-9]{0,4
 var shaPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 var errRelease = errors.New("No compatible stable installer was found on GitHub. Check the official releases and try again.")
 var errSignature = errors.New("The Anathema release signature or file list could not be verified. Download stopped.")
+var errDownload = errors.New("The download stopped early. Check your connection and free disk space, then try again.")
 var errPackage = errors.New("The installer package did not match the signed release. No program was started.")
 
 // The only information accepted from the release API is a numeric tag and
@@ -228,7 +229,10 @@ func (r releaseInfo) getProgram(ctx context.Context, dir, want string, show func
 	defer f.Close()
 	h := sha256.New()
 	n, err := io.Copy(io.MultiWriter(f, h, &byteCounter{show: show}), io.LimitReader(b, r.BundleBytes+1))
-	if err != nil || n != r.BundleBytes || hex.EncodeToString(h.Sum(nil)) != want {
+	if err != nil || n < r.BundleBytes {
+		return "", "", errDownload
+	}
+	if n != r.BundleBytes || hex.EncodeToString(h.Sum(nil)) != want {
 		return "", "", errPackage
 	}
 	if ctx.Err() != nil {
@@ -335,11 +339,8 @@ func (r releaseInfo) stageImage(ctx context.Context, cache, want string, show fu
 	h := sha256.New()
 	n, e := io.Copy(io.MultiWriter(f, h, &byteCounter{show: show}), io.LimitReader(b, r.ImageBytes+1))
 	closeErr := f.Close()
-	if e != nil {
-		return e
-	}
-	if closeErr != nil {
-		return closeErr
+	if e != nil || closeErr != nil || n < r.ImageBytes {
+		return errDownload
 	}
 	if n != r.ImageBytes || hex.EncodeToString(h.Sum(nil)) != want {
 		return errPackage

@@ -56,10 +56,10 @@ func outlook(r report) assessment {
 		add("Display", "Check", "This report does not identify a graphics adapter. Confirm the display connection before testing.")
 	}
 	if xtx {
-		add("RX 7900 XTX", "Experimental", "This board matched a VM test at about 60 Hz display refresh. Native output, 144 Hz and game performance remain unverified.")
+		add("RX 7900 XTX", "Experimental", "PR #179 tested this board in a VM at about 60 Hz. Native output, 144 Hz and game performance remain unverified.")
 	}
 	if granite {
-		add("Radeon 610M", "Experimental", "This profile accelerated drawing in a VM. Physical monitor output still needs confirmation.")
+		add("Radeon 610M", "Experimental", "PR #180 demonstrated accelerated drawing in a VM on this board. Physical monitor output still needs confirmation.")
 	}
 	switch {
 	case ram == 0:
@@ -71,12 +71,13 @@ func outlook(r report) assessment {
 	default:
 		add("Memory", "Ready", "At least 8 GiB is visible, meeting the recommended amount.")
 	}
-	switch {
-	case mt7925:
-		add("Wi-Fi", "Limited", "The MT7925 is outside this release’s Wi-Fi list. Have Ethernet or USB tethering ready.")
-	case ax210:
-		add("Wi-Fi", "Check", "The AX210 is listed. Network speed and router compatibility vary. Keep a wired option for installation.")
-	default:
+	if mt7925 {
+		add("MT7925 Wi-Fi", "Limited", "Installer 0.1.5 omits this adapter. PR #182 targets 2.4 or 5 GHz at 20 MHz with separate firmware. Have Ethernet or USB tethering ready.")
+	}
+	if ax210 {
+		add("AX210 Wi-Fi", "Check", "This adapter is listed. Network speed and router compatibility vary. Keep a wired option for installation.")
+	}
+	if !mt7925 && !ax210 {
 		add("Network", "Check", "Wi-Fi can be slow during setup. Have Ethernet or USB tethering available.")
 	}
 	add("Setup time", "Estimate", "Allow one to three hours for installation. Plan for about 10 GB of downloads on the target PC.")

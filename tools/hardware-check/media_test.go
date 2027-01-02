@@ -156,3 +156,89 @@ func TestGuidance(t *testing.T) {
 		t.Fatal("unrelated board should not inherit the VM result")
 	}
 }
+
+// Opening another tab during a transfer reads the same job. It must
+// never attempt a new download, invalidate the selection or hide a write.
+func TestOpenSecondTab(t *testing.T) {
+	for _, phase := range []string{"checking", "getting", "choose", "writing"} {
+		t.Run(phase, func(t *testing.T) {
+			w := newWizard(&sampleWriter{})
+			w.view = mediaView{Phase: phase, Message: "in progress", Done: 7, Total: 11}
+			canceled := false
+			w.cancel = func() { canceled = true }
+			req := httptest.NewRequest("POST", "http://127.0.0.1/media", strings.NewReader("{\"Command\":\"check\"}"))
+			req.Header.Set("X-Hardware-Check", "media")
+			req.Header.Set("Origin", "http://127.0.0.1")
+			res := httptest.NewRecorder()
+			w.api(res, req)
+			var v mediaView
+			if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &v) != nil || !v.Busy ||
+				v.Phase != phase || v.Done != 7 || v.Total != 11 || canceled {
+				t.Fatalf("lost the active %s job: %d %s", phase, res.Code, res.Body.String())
+			}
+			if err := w.apply(mediaRequest{Command: "write"}); err != errStep {
+				t.Fatal("a second write must be blocked")
+			}
+		})
+	}
+}
+
+type delayedList struct {
+	sampleWriter
+	resume chan struct{}
+}
+
+func (b *delayedList) disks(ctx context.Context) ([]flashDisk, error) {
+	select {
+	case <-b.resume:
+		return b.devices, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestReselectAfterRefresh(t *testing.T) {
+	backend := &delayedList{sampleWriter: sampleWriter{devices: []flashDisk{sampleDisk(t)}}, resume: make(chan struct{})}
+	w := newWizard(backend)
+	t.Cleanup(w.close)
+	w.offer(backend.devices)
+	token := w.status().Options[0].Token
+	for i := 0; i < 2; i++ {
+		if err := w.apply(mediaRequest{Command: "list"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.apply(mediaRequest{Command: "choose", Token: token}); err != errStep {
+		t.Fatal("selected while listing")
+	}
+	close(backend.resume)
+	w.running.Wait()
+	if err := w.apply(mediaRequest{Command: "choose", Token: token}); err != nil {
+		t.Fatal(err)
+	}
+	backend.resume = make(chan struct{})
+	backend.devices = nil
+	if err := w.apply(mediaRequest{Command: "back"}); err != nil {
+		t.Fatal(err)
+	}
+	if s := w.status(); s.Phase != "choose" || !s.Busy || s.Message == "" || s.Ticket != "" {
+		t.Fatal("back did not show a scan in progress")
+	}
+	close(backend.resume)
+	w.running.Wait()
+	if err := w.apply(mediaRequest{Command: "choose", Token: token}); err != errStep {
+		t.Fatal("stale selection carried over")
+	}
+}
+
+func TestNetworkProfiles(t *testing.T) {
+	for _, id := range []string{"14c3:7925", "14c3:0717"} {
+		r := report{Devices: []finding{{device: device{Bus: "PCI", ID: id}}, {device: device{Bus: "PCI", ID: "8086:2725"}}}}
+		b, _ := json.Marshal(outlook(r).Performance)
+		for _, word := range []string{"MT7925", "AX210", "#182", "20 MHz"} {
+			if !strings.Contains(string(b), word) {
+				t.Fatalf("missing %s with %s", word, id)
+			}
+		}
+	}
+}
