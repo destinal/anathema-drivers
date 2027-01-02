@@ -205,9 +205,16 @@ func run() error {
 	html := flag.String("html", "", "save an offline interactive report")
 	manual := flag.Bool("serve", false, "print a local URL instead of opening the browser")
 	update := flag.Bool("refresh", false, "check GitHub before scanning")
+	policy := flag.String("build-policy", "", "read installer metadata at this commit from a local data directory")
 	regen := flag.String("build-catalog", "", "read git archive from stdin for the specified commit")
 	day := flag.String("date", "", "UTC date for --build-catalog")
 	flag.Parse()
+	if *policy != "" {
+		if flag.NArg() != 1 {
+			return errors.New("expected one installer metadata directory")
+		}
+		return policyFromDir(*policy, flag.Arg(0))
+	}
 	if *regen != "" {
 		c, e := parseArchive(os.Stdin, *regen, *day)
 		if e != nil {

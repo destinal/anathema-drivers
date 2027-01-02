@@ -23,6 +23,7 @@ func plaintext(r report) string {
 		}
 	}
 	line("Driver list: %s/tree/%s (%s)", r.Repo, r.SHA, r.Date)
+	line("Installer policy: %s/tree/%s/%s (0.2.0 development)", coreURL, r.PolicySHA, corePath)
 	line("")
 	counts := map[string]int{}
 	for _, d := range r.Devices {
@@ -52,10 +53,10 @@ func plaintext(r report) string {
 		if d.Driver != "" {
 			line("  Driver: %s", d.Driver)
 		}
-		if d.Status == gap || d.Status == progress || strings.Contains(d.Link, "/pull/") {
+		if d.Status == gap || d.Status == progress || strings.Contains(d.Link, "/pull/") || strings.HasPrefix(d.Link, coreURL+"/blob/") {
 			line("  %s", d.Why)
 			line("  Next: %s", d.Next)
-			if strings.Contains(d.Link, "/pull/") {
+			if strings.Contains(d.Link, "/pull/") || strings.HasPrefix(d.Link, coreURL+"/blob/") {
 				line("  %s", d.Link)
 			}
 		}

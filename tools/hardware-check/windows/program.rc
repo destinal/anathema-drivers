@@ -2,8 +2,8 @@
 1 ICON "computer.ico"
 1 24 "program.manifest"
 1 VERSIONINFO
-FILEVERSION 1,0,1,0
-PRODUCTVERSION 1,0,1,0
+FILEVERSION 1,0,2,0
+PRODUCTVERSION 1,0,2,0
 FILEFLAGSMASK 0x3f
 FILEFLAGS 0
 FILEOS 0x40004
@@ -16,12 +16,12 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Anathema Hardware Check contributors\0"
    VALUE "FileDescription", "Anathema Hardware Check\0"
-   VALUE "FileVersion", "1.0.1\0"
+   VALUE "FileVersion", "1.0.2\0"
    VALUE "InternalName", "Anathema-Hardware-Check\0"
    VALUE "LegalCopyright", "Copyright 2027 Anathema Hardware Check contributors. MIT license.\0"
    VALUE "OriginalFilename", "Anathema-Hardware-Check.exe\0"
    VALUE "ProductName", "Anathema Hardware Check\0"
-   VALUE "ProductVersion", "1.0.1\0"
+   VALUE "ProductVersion", "1.0.2\0"
   END
  END
  BLOCK "VarFileInfo"

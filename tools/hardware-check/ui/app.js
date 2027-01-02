@@ -67,8 +67,13 @@ function about() {
       data.SHA.slice(0, 8) +
       ' · ' +
       esc(data.Date) +
+      '<br>' +
+      external(
+        'https://github.com/destinal/anathema/tree/' + data.PolicySHA + '/crates/anathema-core/data',
+        'Installer rules · ' + data.PolicySHA.slice(0, 8),
+      ) +
       '</p>' +
-      '<p class="sub">The list checks driver manifests and device rules. It omits some built-in and third-party drivers. Research notes link to separate pull requests.</p>',
+      '<p class="sub">The results use 0.2.0 development rules. Check the released installer separately. It omits some built-in and third-party drivers. Research notes link to separate pull requests.</p>',
     actionBtn('license', 'Licenses') + actionBtn('guide', 'Read Me') + actionBtn('dismiss', 'OK', true),
   )
 }
@@ -76,7 +81,7 @@ function guide() {
   const rows = [
     ['Needs work', 'No specific driver entry for a key function. Share the ID for investigation.'],
     ['In progress', 'There is a prototype, an optional driver or board-specific work to verify.'],
-    ['Matched', 'A driver lists this ID. Test it in Anathema to confirm it works.'],
+    ['Matched', 'A 0.2.0 driver lists the ID or supported range. Confirm it in your build.'],
     ['Review', 'A generic driver or the base OS may handle this device.'],
   ]
   dialog(
@@ -208,9 +213,13 @@ function details(d) {
   ].filter(Boolean)
   const pr = d.Link.includes('/pull/')
     ? 'View PR #' + d.Link.split('/').pop()
-    : d.Link.includes('/blob/')
-      ? 'View driver entry'
-      : 'View driver repository'
+    : d.Link.endsWith('/compat.json')
+      ? 'View installer compatibility'
+      : d.Link.endsWith('/kexts.json')
+        ? 'View installer driver list'
+        : d.Link.includes('/blob/')
+          ? 'View driver entry'
+          : 'View driver repository'
   return (
     '<div class="details"><p class="meta">' +
     esc(specs.join(' · ')) +

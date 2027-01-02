@@ -22,7 +22,7 @@ import (
 const repo = "destinal/anathema-drivers"
 const branch = "agent/drivers-020"
 const repoURL = "https://github.com/" + repo
-const version = "1.0.1"
+const version = "1.0.2"
 
 //go:embed catalog.json
 var builtin []byte
@@ -40,9 +40,10 @@ type rule struct {
 	Kind   string   `json:"kind,omitempty"`
 }
 type catalog struct {
-	SHA   string `json:"commit"`
-	Date  string `json:"date"`
-	Rules []rule `json:"rules"`
+	Policy installPolicy `json:"-"`
+	SHA    string        `json:"commit"`
+	Date   string        `json:"date"`
+	Rules  []rule        `json:"rules"`
 }
 
 var commitID = regexp.MustCompile("^[0-9a-f]{40}$")
@@ -72,10 +73,16 @@ func loadCatalog() (catalog, error) {
 	if err := json.Unmarshal(builtin, &c); err != nil {
 		return c, err
 	}
+	if err := json.Unmarshal(embeddedPolicy, &c.Policy); err != nil {
+		return c, err
+	}
+	if err := c.Policy.validate(); err != nil {
+		return c, err
+	}
 	return c, c.validate()
 }
 
-// Only two public GitHub URLs are requested, after the operator asks.
+// Only public repository metadata is requested.
 // Inventory fields never enter the URL, request body, or headers.
 func remote(ctx context.Context, path string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)
@@ -94,7 +101,22 @@ func remote(ctx context.Context, path string) (io.ReadCloser, error) {
 	}
 	return res.Body, nil
 }
+
+// Swap in a pair of complete revisions together, even when only the
+// installation policy has changed. Keep the last good pair on failure.
 func updateCatalog(ctx context.Context, old catalog) (catalog, error) {
+	policy, err := updatePolicy(ctx, old.Policy)
+	if err != nil {
+		return old, err
+	}
+	fresh, err := updateRules(ctx, old)
+	if err != nil {
+		return old, err
+	}
+	fresh.Policy = policy
+	return fresh, nil
+}
+func updateRules(ctx context.Context, old catalog) (catalog, error) {
 	body, err := remote(ctx, "https://api.github.com/repos/"+repo+"/commits/"+branch)
 	if err != nil {
 		return old, err

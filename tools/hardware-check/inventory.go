@@ -26,10 +26,10 @@ type finding struct {
 	Status, Driver, Why, Next, Link string
 }
 type report struct {
-	Machine                                machine
-	Devices                                []finding
-	SHA, Date, Branch, Repo, Version, Text string
-	Imported, Static                       bool
+	Machine                                           machine
+	Devices                                           []finding
+	SHA, Date, Branch, Repo, Version, Text, PolicySHA string
+	Imported, Static                                  bool
 }
 
 const (
@@ -163,6 +163,9 @@ func kind(d device) string {
 // Human-readable fallbacks for common IDs in short reports. They do not
 // determine driver status. Shared PCI IDs intentionally use a family name.
 var hints = map[string][2]string{
+	"PCI 10de:2484": {"NVIDIA GeForce RTX 3070", graphics},
+	"PCI 10de:2d04": {"NVIDIA GeForce RTX 5060 Ti", graphics},
+	"PCI 8086:a7a8": {"Intel Raptor Lake laptop graphics", graphics},
 	"PCI 1002:744c": {"AMD Navi 31 · Radeon RX 7900 series", graphics},
 	"PCI 1002:13c0": {"AMD Radeon 610M", graphics},
 	"PCI 1002:ab30": {"AMD Navi 31 HDMI / DisplayPort audio", audio},
@@ -246,7 +249,7 @@ func (i *inventory) add(d device) {
 	i.Devices = append(i.Devices, d)
 }
 func analyze(i inventory, c catalog) report {
-	r := report{Machine: i.machine, Devices: []finding{}, SHA: c.SHA, Date: c.Date, Repo: repoURL, Branch: branch, Version: version, Imported: i.Imported}
+	r := report{Machine: i.machine, PolicySHA: c.Policy.Commit, Devices: []finding{}, SHA: c.SHA, Date: c.Date, Repo: repoURL, Branch: branch, Version: version, Imported: i.Imported}
 	for _, d := range i.Devices {
 		r.Devices = append(r.Devices, c.check(d))
 	}

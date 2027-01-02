@@ -19,14 +19,22 @@ Attach **Anathema-Hardware.txt** or press **Copy for AI** and paste the result i
 
 | Status | Meaning |
 | --- | --- |
-| Matched | A driver names this ID. Hardware operation still needs confirmation in Anathema. |
-| In progress | An optional component or research profile is available for further verification. |
+| Matched | A default driver names this ID or supported range. Hardware operation still needs confirmation in Anathema. |
+| In progress | A driver is optional, default-off, unshipped or under development. |
 | Needs work | The checker could not identify a driver entry for a key function such as acceleration, networking or USB4. |
 | Review | A generic match, an unidentified component or a possible base OS driver needs a closer look. |
 
 There is no compatibility percentage. A class match alone cannot establish GPU acceleration. PCI subsystem and revision data separate the two experimental Radeon board profiles from other hardware sharing their IDs. The checker retains separate devices with identical IDs. Some PCI bridges and ACPI devices only appear when **Include system devices** is checked.
 
-The list comes from driver Info.plist personalities and driver.json hardware declarations on `agent/drivers-020`. The repository's reviewed release list is separate. The checker cannot see the user's installed kernel collection, every system or third-party driver, firmware availability, driver probe logic, or every IOKit property. The research notes in match.go are tied to specific pull requests and ship with the tool. A list update does not refresh those notes.
+The list comes from driver Info.plist personalities and driver.json hardware declarations on `agent/drivers-020`. The checker cannot see the user's installed kernel collection, every system or third-party driver, firmware availability, driver probe logic, or every IOKit property. The research notes in match.go are tied to specific pull requests and ship with the tool. A list update does not refresh those notes.
+
+The 0.2.0 development catalog uses both [compat.json](https://github.com/destinal/anathema/blob/agent/020-tree/crates/anathema-core/data/compat.json) and [kexts.json](https://github.com/destinal/anathema/blob/agent/020-tree/crates/anathema-core/data/kexts.json) from destinal/anathema at agent/020-tree. It recognizes NVClean's supported display ranges, explains the firmware requirement, and limits excluded, optional or default-off drivers to **In progress**. A result for the development branch does not guarantee inclusion in a published release. Check the two source revisions under About or in the text export.
+
+Update List checks both branches and replaces the in-memory snapshots together only after validation. To regenerate the installer policy with a local checkout, set CORE to its path, check out the intended commit, and run the following from the tool directory.
+
+    go run . --build-policy "$(git -C "$CORE" rev-parse HEAD)" "$CORE/crates/anathema-core/data" > new-policy.json
+
+Review the diff before replacing policy.json. The policy contains module names, shipping states, disabled device IDs and PCI ranges. No upstream descriptive text is used to build the AI prompt.
 
 ## Privacy and portability
 

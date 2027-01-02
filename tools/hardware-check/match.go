@@ -98,11 +98,17 @@ func (q rule) weight(d device) int {
 }
 
 func (c catalog) check(d device) finding {
+	if f, ok := c.Policy.nvidia(d); ok {
+		return f
+	}
 	f := finding{device: d, Status: review, Link: repoURL + "/tree/" + c.SHA}
 	var candidates []rule
 	best := 0
 	for _, q := range c.Rules {
 		score := q.weight(d)
+		if score == 3 && c.Policy.limit(q.Driver, d) != "" {
+			score = 2
+		}
 		if score == 0 || score < best {
 			continue
 		}
@@ -142,6 +148,14 @@ func (c catalog) check(d device) finding {
 		return f
 	case 2:
 		f.Status = progress
+		if candidates[0].Kind != "optional" {
+			if reason := c.Policy.limit(f.Driver, d); reason != "" {
+				f.Why = reason
+				f.Link = c.Policy.link("kexts.json")
+				f.Next = "Check the installer’s driver list and confirm support in the exact build you plan to use."
+				return f
+			}
+		}
 		f.Why = "The repository lists an optional driver or probe for this hardware."
 		f.Next = "Check the build requirements and what the optional driver actually implements."
 		if d.Bus == "USB" && d.ID == "0bda:8153" {
