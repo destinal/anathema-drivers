@@ -356,7 +356,11 @@ build declines all dedicated arguments. Never load both probes together.
 
   This mode requires memory decoding with bus mastering and I/O decoding
   off, a 32 GiB aperture, 24,560 MiB reported VRAM, the observed MP0 13.0.0
-  loader state and the four observed display control and power words.
+  loader state and the observed display control and power words. The
+  refusing sample must already match the four HUBP and four OTG words
+  of this profile. Otherwise the probe keeps the display report, sets
+  `RuntimeDB` to `runtime-profile` and skips both mappings. It compares
+  later pipe reads with the saved controls from that same sample.
   Each mapping starts 1 MiB below the reported end of VRAM and requests
   524 bytes. It reads at most five dwords from fixed positions. Both reads
   must agree on a version 1 directory with just one four-byte SCPM entry
@@ -415,8 +419,13 @@ number and the four HUBP and OTG control words in pipe order. For that
 sample only, `DisplayClocks` adds per-pipe masks (bit zero is pipe 0).
 `hubp_en` and `dpp_en` come from HUBP_CLK_CNTL and DPP_CONTROL.
 The other four masks report HUBP clock activity. Incomplete clock reads
-give `clock-unreadable`. A final power check must still match before
-either property is published. A refusal on sample 1 ends the check.
+give `clock-unreadable`. After the clock and power checks, the probe
+compares each raw HUBP and OTG control with the earlier reading. An
+unreadable word gives `display-unreadable`. A mismatch gives
+`display-changed`, even if the pipe still appears quiet. Neither result
+publishes either property. Matching controls require a final power
+check and cannot exclude a transient change between reads. A refusal
+on sample 1 ends the check.
 
 In three read-only WideLab observations, all HUBP clock control words
 were 0x00500000 and all DPP controls were 0x70000000. Both enables

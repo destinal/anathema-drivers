@@ -173,7 +173,7 @@ const char *xtxRead(IOService *service, Regs &regs, uint8_t *bytes, rp_result &r
 	if (guardProvider) {
 		XtxDbOwner owner{};
 		bool captured = runtime && !PE_current_console(&owner.initial);
-		const char *guard = xtxDark(service, regs, res, mb, msg, *guardProvider, owner.observed);
+		const char *guard = xtxDark(service, regs, res, mb, msg, *guardProvider, owner.observed, owner.refusal);
 		service->setProperty("OffscreenGuard", guard);
 		if (runtime) {
 			char text[96]{};

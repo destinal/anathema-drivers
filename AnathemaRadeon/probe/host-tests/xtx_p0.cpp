@@ -140,6 +140,7 @@ struct IOService {
     char versions[256]={}, source[16]={}, summary[256]={};
     unsigned enumerations=0, blocks=0, dies=0, version=0;
     char guard[40]={}, snapshot[128]={}, clocks[128]={};
+    const char *expectedSnapshot=nullptr;
     char issue[32]={}; unsigned failedId=0;
     char harvestTable[16]={};
     char primary[80]={}, secondary[80]={};
@@ -250,6 +251,8 @@ static void exclusions(unsigned mask, unsigned instance) {
 struct PowerTrace {
     unsigned seen, dependent, clocks, pass, failPass, failPipe, failClock;
     bool failRead=false;
+    unsigned controls=0, stopControl=0;
+    bool drift=false;
     XtxRequests requests{{99,99,99,99,99},99};
     void empty() const {
         const auto &h=requests.hubp;
@@ -277,13 +280,26 @@ struct PowerTrace {
                 }
         }
         assert(t.seen==15);
+        if (t.pass==3) {
+            // The clock readings and their power check must precede the
+            // second set of controls. Never continue past a mismatch.
+            assert(t.clocks==2*XTX_PIPES && t.controls<2*XTX_PIPES);
+            const unsigned n=t.controls/2;
+            const bool timing=t.controls%2;
+            assert(off==(timing ? XTX_OTG_CONTROL+n*XTX_OTG_STRIDE : XTX_HUBP_CNTL+n*XTX_HUBP_STRIDE));
+            if (++t.controls==t.stopControl) {
+                if (t.failRead) return 0;
+                if (t.drift) *value ^= timing ? 0x300u : unsigned(XTX_HUBP_TTU_DISABLE);
+                else *value=UINT32_MAX;
+            }
+        }
         ++t.dependent;
         return 1;
     }
 };
 static void checkPower() {
     xtx_guard_memory m{24560ULL<<20,0xf000000000ULL,32ULL<<30,0x80000000,0x100000};
-    for (unsigned n=0;n<XTX_PIPES;++n) for (unsigned pass=1;pass<=3;++pass) {
+    for (unsigned n=0;n<XTX_PIPES;++n) for (unsigned pass=1;pass<=4;++pass) {
         PowerTrace t{0,0,0,0,pass,n,0};
         xtx_guard_regs io{PowerTrace::read,&t,sizeof regs,xtxDcn,xtxHub};
         xtx_offscreen_sample sample{};
@@ -292,7 +308,8 @@ static void checkPower() {
         assert(issue && !strcmp(issue,pass==1?"dcn-power-unconfirmed":"dcn-power-changed"));
         assert(!sample.valid);
         t.empty();
-        assert(t.pass==pass && (!!t.dependent)==(pass>1) && t.clocks==(pass==3?8u:0u));
+        assert(t.pass==pass && (!!t.dependent)==(pass>1) && t.clocks==(pass>=3?8u:0u));
+        assert(t.controls==(pass==4?8u:0u));
     }
     for (unsigned stop=1;stop<=2*XTX_PIPES;++stop) for (unsigned fail=0;fail<=1;++fail) {
         PowerTrace t{0,0,0,0,0,0,stop,!!fail};
@@ -300,7 +317,19 @@ static void checkPower() {
         xtx_offscreen_sample sample{};
         const char *issue=xtxCheckedDisplay(io,m,sample,t.requests);
         assert(issue && !strcmp(issue,"clock-unreadable"));
-        assert(t.clocks==stop && t.pass==2 && !sample.valid);
+        assert(t.clocks==stop && t.pass==2 && !t.controls && !sample.valid);
+        t.empty();
+    }
+    for (unsigned stop=1;stop<=2*XTX_PIPES;++stop) for (unsigned mode=0;mode<3;++mode) {
+        PowerTrace t{};
+        t.stopControl=stop;
+        t.failRead=mode==1;
+        t.drift=mode==2; // Still quiet and missing requests, but different raw controls.
+        xtx_guard_regs io{PowerTrace::read,&t,sizeof regs,xtxDcn,xtxHub};
+        xtx_offscreen_sample sample{};
+        const char *issue=xtxCheckedDisplay(io,m,sample,t.requests);
+        assert(issue && !strcmp(issue,t.drift?"display-changed":"display-unreadable"));
+        assert(t.controls==stop && t.pass==3 && !sample.valid);
         t.empty();
     }
 }
@@ -330,7 +359,7 @@ int main() {
             snprintf(expected,sizeof expected,
                 "sample=%u hubp=%08x,%08x,%08x,%08x otg=00000300,00000300,00000300,00000300",
                 flip ? 2u : 1u,h(0),h(1),h(2),h(3));
-            assert(!strcmp(p.snapshot,expected));
+            assert(!strcmp(p.snapshot,p.expectedSnapshot ? p.expectedSnapshot : expected));
             snprintf(expected,sizeof expected,"sample=%u hubp_en=%x dpp_en=%x disp_r=f dpp_g=0 dcf_r=f dcf_g=0",
                      flip ? 2u : 1u,hubpMask,dppMask);
             assert(!strcmp(p.clocks,expected));
@@ -729,6 +758,42 @@ int main() {
             }
         }
         for (unsigned i=0;i<4;++i) regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE] &= ~1u;
+        // A refusal can have the right label but different pipe words.
+        // Restore the exact DB profile at the closing console check.
+        for (unsigned pass:{1u,2u}) for (unsigned n=0;n<XTX_PIPES;++n) {
+            struct Change { uint32_t hubp, otg; };
+            const Change changes[]={{0,0},{XTX_HUBP_TTU_DISABLE,0},{1u<<4,0},{1,0},{0,0x300}};
+            for (auto change:changes) {
+                bool same=!change.hubp && !change.otg;
+                if (same && n) continue;
+                prepare(pass);
+                uint32_t h[]={0xf000a,0xf001a,0xf002a,0xf003a},t[]={0x300,0x300,0x300,0x300};
+                h[n]^=change.hubp;
+                t[n]^=change.otg;
+                char saved[128];
+                snprintf(saved,sizeof saved,"sample=%u hubp=%08x,%08x,%08x,%08x otg=%08x,%08x,%08x,%08x",
+                         pass,h[0],h[1],h[2],h[3],t[0],t[1],t[2],t[3]);
+                unsigned calls=0;
+                consoleAt=2*pass;
+                afterConsole=[&] {
+                    bool opening=++calls==1;
+                    for (unsigned i=0;i<XTX_PIPES;++i) {
+                        regs[xtxDcn+XTX_HUBP_CNTL+i*XTX_HUBP_STRIDE]=opening?h[i]:0xf000a+(i<<4);
+                        regs[xtxDcn+XTX_OTG_CONTROL+i*XTX_OTG_STRIDE]=opening?t[i]:0x300;
+                    }
+                    if (opening) consoleAt=1;
+                };
+                AnathemaRadeonP0 p;
+                guard="blank-status-only";
+                p.expectedSnapshot=saved;
+                start(p,"offscreen-refused","xtx-vga-db");
+                guard="";
+                assert(calls==2 && !consoleAt && sleeps==20*(pass-1));
+                assert(zero.dbCalls==(same?2u:0u) && p.sawScpm==same);
+                assert(!strcmp(p.runtimeDB,same?"scpm=40000000 boot=absent issue=unknown":"runtime-profile"));
+                flip=nullptr; afterConsole={};
+            }
+        }
         failCapture=true; db(0); assert(!failCapture);
         moveAfterCapture=true; db(0); assert(!moveAfterCapture); console.v_baseAddr-=4;
         db(2,true);

@@ -13,6 +13,7 @@ struct XtxDbFields {
 struct XtxDbOwner {
 	PE_Video initial{};
 	XtxDesktop observed{};
+	xtx_pipe_controls refusal{};
 	bool current(const XtxRanges &ranges) const {
 		XtxDesktop desktop{};
 		PE_Video &v = desktop.video;
@@ -66,9 +67,9 @@ bool xtxDbCurrent(Regs &regs, const rp_result &res, const XtxRanges &ranges,
 	for (unsigned n = 0; n < XTX_PIPES; ++n) {
 		UInt32 hubp, otg;
 		if (!xtx_guard_read1(&io, xtxDcn, XTX_HUBP_CNTL+n*XTX_HUBP_STRIDE, &hubp) ||
-		    hubp != (0xf000au | (n << 4)) ||
+		    hubp != owner.refusal.hubp[n] ||
 		    !xtx_guard_read1(&io, xtxDcn, XTX_OTG_CONTROL+n*XTX_OTG_STRIDE, &otg) ||
-		    otg != 0x300) return false;
+		    otg != owner.refusal.otg[n]) return false;
 	}
 	if (!xtxDbPower(io)) return false;
 	return ranges.current() && pci->configRead32(4) == command;
@@ -111,6 +112,11 @@ const char *xtxRuntime(Regs &regs, const rp_result &res, const XtxRanges &ranges
 {
 	auto pci = OSDynamicCast(IOPCIDevice, ranges.pci);
 	if (!pci || mb != 24560 || msg != 0x80000000u || !ranges.vga) return "runtime-profile";
+	// The same refusal reason can describe different pipe controls.
+	// Require the exact snapshot from the refusing pass before mapping.
+	for (unsigned n = 0; n < XTX_PIPES; ++n)
+		if (owner.refusal.hubp[n] != (0xf000au | (n << 4)) || owner.refusal.otg[n] != 0x300)
+			return "runtime-profile";
 	const UInt32 command = pci->configRead32(4);
 	for (int i = 0; i < res.count; ++i)
 		if (res.block[i].hw_id == 255 && res.block[i].num_base != 5) return "runtime-profile";
