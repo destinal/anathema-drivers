@@ -46,15 +46,21 @@ static void pm_seed_metadata(void)
 	pm.device.pm.no_fan = !!(pm_profile & 1);
 }
 
+/* A raw table can already be visible when the board lookup fails. */
+static bool pm_metadata_seeded(void)
+{
+	const struct smu_context *s = &combo_smu;
+	return !s->od_settings && !s->dc_controlled_by_gpio && !s->smu_baco.platform_support &&
+	    !s->smu_baco.maco_support && s->od_enabled == (pm_profile != 3) &&
+	    s->smu_table.thermal_controller_type == 0xff && !!pm.device.pm.no_fan == !!(pm_profile & 1);
+}
+
 static bool pm_metadata(bool published)
 {
 	const struct smu_context *s = &combo_smu;
 	const struct smu_table_context *t = &s->smu_table;
 	if (!published)
-		return !t->power_play_table && !t->power_play_table_size && !s->od_settings &&
-		    !s->dc_controlled_by_gpio && !s->smu_baco.platform_support && !s->smu_baco.maco_support &&
-		    s->od_enabled == (pm_profile != 3) && t->thermal_controller_type == 0xff &&
-		    !!pm.device.pm.no_fan == !!(pm_profile & 1);
+		return !t->power_play_table && !t->power_play_table_size && pm_metadata_seeded();
 	const size_t od = offsetof(struct smu_13_0_0_powerplay_table, overdrive_table);
 	return t->power_play_table == pm.combo.data && t->power_play_table_size == sizeof(reply) &&
 	    s->od_settings == pm.combo.data + od &&

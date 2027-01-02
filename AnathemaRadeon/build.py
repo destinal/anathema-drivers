@@ -491,7 +491,8 @@ def host_test(out, chip=False):
     if chip == 'present':
         return link_present(out, hdir, hbase, cjobs, ren, hobjs)
     if chip:
-        link_psp_test(out, hdir, hbase, cjobs, ren, hobjs)
+        link_psp_test(out, hdir, hbase, cjobs, ren, hobjs, 'xtx_psp_test', 'psp-test')
+        link_psp_test(out, hdir, hbase, cjobs, ren, hobjs, 'xtx_psp_policy', 'psp-policy')
         link_discovery(out, hdir, hbase, cjobs, ren, hobjs)
         link_pmfw(out, hdir, hbase, cjobs, ren, hobjs)
         chip_regs(hdir, drm)
@@ -517,7 +518,8 @@ def link_pmfw(out, hdir, hbase, cjobs, ren, hobjs):
     subprocess.run(['llvm-objcopy', '--redefine-syms=' + ren, obj], check=True)
     subprocess.run(['clang', '-O1', '-g', '-fno-pic', '-no-pie', '-o', os.path.join(out, 'pmfw'),
                     os.path.join(HERE, 'xb', 'xb_host.c'), obj] + hobjs +
-                   ['-lpthread', '-Wl,--wrap=amdgpu_device_rreg,--wrap=amdgpu_device_wreg'], check=True)
+                   ['-lpthread', '-Wl,--wrap=amdgpu_device_rreg,--wrap=amdgpu_device_wreg',
+                    '-Wl,--wrap=amdgpu_atombios_get_data_table'], check=True)
 
 
 def link_discovery(out, hdir, hbase, cjobs, ren, hobjs):
@@ -555,18 +557,20 @@ def link_discovery(out, hdir, hbase, cjobs, ren, hobjs):
                    check=True)
 
 
-def link_psp_test(out, hdir, hbase, cjobs, ren, hobjs):
+def link_psp_test(out, hdir, hbase, cjobs, ren, hobjs, source, target):
     """Use the linked PSP startup routine with synthetic buffers and intercepted I/O."""
     src, psp_obj, extra = next(job for job in cjobs if os.path.basename(job[0]) == 'amdgpu_psp.c')
-    obj = os.path.join(hdir, 'xtx_psp_test.o')
+    obj = os.path.join(hdir, source + '.o')
     subprocess.run(hbase + extra + ['-I' + os.path.dirname(src),
-                                    os.path.join(HERE, 'tests', 'xtx_psp_test.c'), '-o', obj], check=True)
+                                    os.path.join(HERE, 'tests', source + '.c'), '-o', obj], check=True)
     check_licences([psp_obj, obj])
     subprocess.run(['llvm-objcopy', '--redefine-syms=' + ren, obj], check=True)
-    subprocess.run(['clang', '-O1', '-g', '-fno-pic', '-no-pie', '-o', os.path.join(out, 'psp-test'),
+    subprocess.run(['clang', '-O1', '-g', '-fno-pic', '-no-pie', '-o', os.path.join(out, target),
                     os.path.join(HERE, 'xb', 'xb_host.c'), obj] + hobjs +
                    ['-lpthread', '-Wl,--wrap=amdgpu_device_rreg,--wrap=amdgpu_device_wreg,--wrap=amdgpu_device_vram_access',
-                    '-Wl,--wrap=amdgpu_bo_create_kernel,--wrap=amdgpu_bo_free_kernel'], check=True)
+                    '-Wl,--wrap=amdgpu_bo_create_kernel,--wrap=amdgpu_bo_free_kernel'] +
+                   ([os.path.join(HERE, 'tests', 'xtx_psp_policy_host.c'), '-Wl,--wrap=xb_firmware']
+                    if target == 'psp-policy' else []), check=True)
 
 
 def chip_regs(hdir, drm):

@@ -56,6 +56,12 @@ submission-copy function, gate rules and andrm library with test doubles.
   reported error even if the first CPU unmap fails. All four cases
   check that the client attempts every unmap and closes once. If a
   simulated close error follows the timeout, both diagnostics must appear.
+- Replay three waits with repeated busy replies. Advance the client and
+  kernel clocks at different rates and check each deadline before and
+  after the 250 ms limit. The third call has 100 ms left. Complete the
+  copy there, complete it on the final zero-time poll, or stay busy
+  through that poll. Each reply overwrites the request so every retry
+  must restore the original context, fence and engine fields.
 
 ## Read-only inventory
 

@@ -104,10 +104,19 @@ static unsigned board_calls;
 static int board_error;
 static unsigned board_supplied;
 static size_t board_available;
-static struct {
+static struct mock_atom_board {
 	struct atom_common_table_header header;
 	BoardTable_t board;
 } board_fixture;
+
+/* Distinguish adjacent words and the two halves of the synthetic input.
+ * Keep the expected bytes separate from the provider's writable buffer. */
+static void pattern_board(u8 tag)
+{
+	u8 *p = (u8 *)&board_fixture.board;
+	for (size_t i = 0; i < sizeof(board_fixture.board); ++i)
+		p[i] = (u8)(tag ^ i ^ (i >> 8));
+}
 
 int __wrap_amdgpu_atombios_get_data_table(struct amdgpu_device *adev, uint32_t index,
     uint16_t *size, uint8_t *frev, uint8_t *crev, uint8_t **addr)
@@ -225,12 +234,47 @@ static int check_combo_path(void)
 	t->power_play_table = NULL;
 	t->power_play_table_size = 0;
 	reply.smc_pptable.SkuTable.Version = 123;
+	pattern_board(0x47);
+	struct mock_atom_board expected = board_fixture;
 	CHECK(!smu->ppt_funcs->setup_pptable(smu));
+	CHECK(!memcmp(&board_fixture, &expected, sizeof(expected)));
 	CHECK(combo_calls == 4 + n && board_calls == 2 + n && board_supplied == 1);
 	CHECK(t->boot_values.pp_table_id == 3900);
 	CHECK(!memcmp(&extracted.SkuTable, &reply.smc_pptable.SkuTable, sizeof(extracted.SkuTable)));
-	CHECK(!memcmp(&extracted.BoardTable, &board_fixture.board, sizeof(extracted.BoardTable)));
+	CHECK(!memcmp(&extracted.BoardTable, &expected.board, sizeof(extracted.BoardTable)));
 	CHECK(!memcmp(&fixture, &reply, sizeof(reply)) && !unexpected);
+
+	/* Keep the previous result and all its storage live across a failed
+	 * lookup and a retry. A failed setup can already have copied PMFW
+	 * bytes. Only the return code tells us whether setup succeeded. */
+	const unsigned combos = combo_calls, lookups = board_calls, supplied = board_supplied;
+	board_available = observed;
+	board_fixture.header.structuresize = cpu_to_le16(observed);
+	memset(&reply.smc_pptable.SkuTable, 0x26, sizeof(reply.smc_pptable.SkuTable));
+	memset(&reply.smc_pptable.BoardTable, 0x37, sizeof(reply.smc_pptable.BoardTable));
+	expected = board_fixture;
+	CHECK(smu->ppt_funcs->setup_pptable(smu) == -EINVAL);
+	CHECK(!memcmp(&board_fixture, &expected, sizeof(expected)));
+	CHECK(combo_calls == combos + 1 && board_calls == lookups + 1 && board_supplied == supplied);
+	CHECK(t->boot_values.pp_table_id == 3900 && !unexpected);
+
+	/* Distinct patterns throughout each input expose stale tails as
+	 * well as a PMFW board left in place of the synthetic ATOM board. */
+	board_available = full;
+	board_fixture.header.structuresize = cpu_to_le16(full);
+	memset(&reply.smc_pptable.SkuTable, 0x53, sizeof(reply.smc_pptable.SkuTable));
+	memset(&reply.smc_pptable.BoardTable, 0x64, sizeof(reply.smc_pptable.BoardTable));
+	pattern_board(0x75);
+	expected = board_fixture;
+	CHECK(!smu->ppt_funcs->setup_pptable(smu));
+	CHECK(!memcmp(&board_fixture, &expected, sizeof(expected)));
+	CHECK(combo_calls == combos + 2 && board_calls == lookups + 2 && board_supplied == supplied + 1);
+	CHECK(t->boot_values.pp_table_id == 3900 && !unexpected);
+	CHECK(t->power_play_table == &fixture && t->power_play_table_size == sizeof(fixture));
+	CHECK(!memcmp(&fixture, &reply, sizeof(reply)));
+	CHECK(!memcmp(&extracted.SkuTable, &reply.smc_pptable.SkuTable, sizeof(extracted.SkuTable)));
+	CHECK(!memcmp(&extracted.BoardTable, &expected.board, sizeof(extracted.BoardTable)));
+	printf("CPU C8: SMU retry after board refusal matched fresh PMFW and ATOM inputs\n");
 	printf("CPU C8: mock refused %u board records including the 460-byte profile, setup propagated all errors\n", n);
 	printf("CPU C8: linked SMU setup, combo error, board error and both synthetic board paths passed\n");
 	return 0;
