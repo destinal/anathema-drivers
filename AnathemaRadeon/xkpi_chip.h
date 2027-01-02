@@ -18,13 +18,15 @@ struct xkpi_guard_regs {
 };
 extern const struct xkpi_guard_regs xkpi_regs_dcn35, xkpi_regs_dcn21, xkpi_regs_dcn10;
 
-enum { XKPI_GC115 = 115, XKPI_GC9 = 9 };
+extern const struct xkpi_guard_regs xkpi_regs_dcn32, xkpi_regs_dcn315;
+
+enum { XKPI_GC103 = 103, XKPI_GC110 = 110, XKPI_GC115 = 115, XKPI_GC9 = 9 };
 
 struct xkpi_smu_rule;
 
 struct xkpi_chip {
 	uint16_t device;
-	uint8_t gc;			/* XKPI_GC115 or XKPI_GC9 */
+	uint8_t gc;			/* one of XKPI_GC* */
 	const char *name;
 	const struct xkpi_guard_regs *guard;
 	const struct xkpi_smu_rule *smu;	/* the messages that may reach the SMU (xkpi_smu_rules.h); NULL: no filter */

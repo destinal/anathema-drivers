@@ -11,7 +11,8 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
-enum : uint32_t { kDcnSeg2 = 0x34c0, kVramBase = 0x34c0 + 0x493, kVramTop = 0x34c0 + 0x494 };       // DCN_VM_FB_LOCATION_BASE, _TOP: 16 MB units
+enum : uint32_t { kDcnSeg2 = 0x34c0, kVramBase = 0x34c0 + 0x493, kVramTop = 0x34c0 + 0x494,
+                  kVramBase32 = 0x34c0 + 0x475, kVramTop32 = 0x34c0 + 0x476 };       // DCN_VM_FB_LOCATION_BASE, _TOP: 16 MB units
 static const uint32_t kLine = 8192 * 4;
 
 static const uint32_t kSpots = 128;
@@ -99,12 +100,23 @@ bool amdProbe(FBHW *h)
 	if (!(a->lock = IOLockAlloc()) || !(a->line = (uint32_t *)IOMalloc(kLine))) return false;
 	d.io = {h, rd, wr, wait};
 	d.base = kDcnSeg2;
+#if defined(KERNEL) && defined(ANATHEMA_C8_DESKTOP)
+	d.dcn32 = radeonC8Display(0x1002, h->deviceID);
+#endif
+	d.dcn315 = radeonGraniteDisplay(0x1002, h->deviceID);
 	ADResult r = adTakeOver(&d);
 	for (int i = 0; i < 3 && r == kADOk && (r = adMeasure(&d, nowUs)) == kADStuck && i < 2; i++) r = kADOk;
 	if (r != kADOk) { FB_LOG("radeon: no picture of the firmware's to take over (%d)", r); return false; }
-	uint32_t lo = rd(h, kVramBase), hi = rd(h, kVramTop);
-	for (int i = 0; i < 8 && (lo != rd(h, kVramBase) || hi != rd(h, kVramTop)); i++) lo = rd(h, kVramBase), hi = rd(h, kVramTop);
+	const uint32_t lb = d.external() ? kVramBase32 : kVramBase, ub = d.external() ? kVramTop32 : kVramTop;
+	uint32_t lo = rd(h, lb), hi = rd(h, ub);
+	for (int i = 0; i < 8 && (lo != rd(h, lb) || hi != rd(h, ub)); i++) lo = rd(h, lb), hi = rd(h, ub);
 	const uint64_t base = (uint64_t)(lo & 0xffffff) << 24, bytes = (uint64_t)d.strideBytes * d.mode.srcH;
+	const uint64_t end = ((uint64_t)(hi & 0xffffff) + 1) << 24;
+	if (d.external() && (d.fwAddr < base || d.fwAddr >= end || bytes > end - d.fwAddr ||
+	                d.fwAddr - base + bytes > 0xffffffffULL || rd(h, lb) != lo || rd(h, ub) != hi)) {
+		FB_LOG("radeon: DCN 3 firmware surface 0x%llx outside the stable DCN range 0x%llx..0x%llx", d.fwAddr, base, end);
+		return false;
+	}
 	if (lo == 0xffffffffu || hi == 0xffffffffu || !(hi & 0xffffff) || d.fwAddr - base > h->apertureLen ||
 	    bytes > h->apertureLen - (d.fwAddr - base) || d.mode.srcW * 4 > kLine) {
 		FB_LOG("radeon: the picture at 0x%llx is not in the window (memory 0x%x to 0x%x, window %llu)", d.fwAddr, lo, hi, h->apertureLen);
@@ -116,11 +128,15 @@ bool amdProbe(FBHW *h)
 	h->pipe = d.pipe;
 	h->native = d.mode;
 	static_assert(sizeof h->edid == kADEdidMax, "the whole EDID has room");
-	ADEdid e;
-	adEdid(&d, nowUs, h->modes, h->edid, &e);       // none: no size, no name and no sharp sizes, but the picture is as good
+	ADEdid e = {};
+	// Use the live firmware timing on external DisplayPort. DCN 2.1 panel
+	// AUX/DDC and backlight registers do not describe the external connectors.
+	if (!d.external()) adEdid(&d, nowUs, h->modes, h->edid, &e);
 	h->edidLen = e.len;
 	apInit(&a->p, base);
-	FB_LOG("radeon: EDID %u bytes (%d), transmitter %d, %s %d", e.len, e.why, e.port, e.aux ? "aux" : "ddc", e.line);
+	if (d.dcn315) FB_LOG("radeon: DCN 3.1.5 firmware output, address 0x%llx, memory 0x%llx", d.fwAddr, base);
+	else if (d.dcn32) FB_LOG("radeon: DCN 3.2 firmware output, address 0x%llx, memory 0x%llx", d.fwAddr, base);
+	else FB_LOG("radeon: EDID %u bytes (%d), transmitter %d, %s %d", e.len, e.why, e.port, e.aux ? "aux" : "ddc", e.line);
 	const ADEdidTalk &l = e.talk;
 	if (e.aux) FB_LOG("radeon: EDID in %u us: %u requests, later %u+%u (%u in a row), no %u, garbled %u, silent %u, empty %u, short %u, bits %x; last failure: step %d at %u, reply %d, try %u",
 	                  e.us, l.asked, l.defers, l.i2cDefers, l.longest, l.nacks, l.garbled, l.silent, l.empty, l.cut, l.bits, l.step, l.at, l.reply, l.tries);

@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "mes_bits.inc"
-enum { XKPI_GC9 = 9, XKPI_GC115 = 115 };
+enum { XKPI_GC9 = 9, XKPI_GC110 = 110, XKPI_GC115 = 115 };
 enum { AMD_IP_BLOCK_TYPE_GFX = 1, AMD_IP_BLOCK_TYPE_MES };
 struct version { int type; };
 struct amdgpu_ip_block { const struct version *version; struct { int valid; } status; };
@@ -53,8 +53,11 @@ main(void)
 	check("no block at the slot", XKPI_GC115, B_MES, MES_SLOT, -1, 1, 1);
 	check("MES not valid", XKPI_GC115, B_MES, 11, MES_SLOT, 0, 1);
 	check("stage without MES", XKPI_GC115, B_COMMON, 9, MES_SLOT - 2, 1, 0);
+	check("Navi 31 MES in its slot", XKPI_GC110, B_MES, 10, MES_SLOT, 1, 0);
+	check("Navi 31 MES moved up", XKPI_GC110, B_MES, 10, MES_SLOT - 1, 1, 1);
+	check("Navi 31 MES disabled", XKPI_GC110, B_MES, 10, MES_SLOT, 0, 1);
 	check("GC 9 is not asked", XKPI_GC9, B_MES, 9, -1, 1, 0);
 	if (!failed)
-		printf("mes gate: 7 cases ok\n");
+		printf("mes gate: 10 cases ok\n");
 	return (failed);
 }

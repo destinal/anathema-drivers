@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // What AnathemaRadeon (3D), AnathemaFB (screen) and AnathemaGA (accelerator) say to each other about one Radeon: properties on its PCI device.
 #pragma once
 #include <stdint.h>
@@ -21,14 +22,65 @@ static inline bool &radeonBarceloAsked() { static bool asked; return asked; }   
 #endif
 static inline bool radeonBarcelo(uint16_t vendor, uint16_t device) { return vendor == 0x1002 && device == 0x15e7; }
 // The laptop chips with DCN 2.1 whose screen AnathemaFB may take: Cezanne, and Barcelo when asked for
-static inline bool radeonPanelChip(uint16_t vendor, uint16_t device)
+static inline bool radeonLaptopPanel(uint16_t vendor, uint16_t device)
 {
 	return (vendor == 0x1002 && device == 0x1638) || (radeonBarcelo(vendor, device) && radeonBarceloAsked());
 }
+// The three drivers must agree on physical scanout. The usual Navi 31
+// guest has an independent virtual display and only uses the GPU for rendering.
+static inline bool radeonC8Display(uint16_t vendor, uint16_t device)
+{
+#if defined(ANATHEMA_C8_DESKTOP) && (defined(KERNEL) || defined(ANATHEMA_BOARD_TEST))
+	uint32_t guest = 0, dp = 0;
+	return vendor == 0x1002 && device == 0x744c &&
+	    PE_parse_boot_argn("c8desktop", &guest, sizeof(guest)) && guest == 1 &&
+	    PE_parse_boot_argn("c8dp", &dp, sizeof(dp)) && dp == 1;
+#else
+	(void)vendor;
+	(void)device;
+	return false;
+#endif
+}
+static inline bool radeonGraniteAsked()
+{
+#if defined(ANATHEMA_GRANITE) && (defined(KERNEL) || defined(ANATHEMA_BOARD_TEST))
+	uint32_t desktop = 0;
+	return PE_parse_boot_argn("granitedesktop", &desktop, sizeof(desktop)) && desktop == 1;
+#else
+	return false;
+#endif
+}
+static inline bool radeonGraniteDisplay(uint16_t vendor, uint16_t device)
+{
+#if defined(ANATHEMA_GRANITE) && (defined(KERNEL) || defined(ANATHEMA_BOARD_TEST))
+	uint32_t output = 0;
+	return vendor == 0x1002 && device == 0x13c0 && radeonGraniteAsked() &&
+	    PE_parse_boot_argn("r610display", &output, sizeof(output)) && output == 1;
+#else
+	(void)vendor;
+	(void)device;
+	return false;
+#endif
+}
+static inline bool radeonPanelChip(uint16_t vendor, uint16_t device)
+{
+	return radeonLaptopPanel(vendor, device) || radeonC8Display(vendor, device) || radeonGraniteDisplay(vendor, device);
+}
 // What AnathemaRadeon's probe leaves alone even when radeon= names a stage
 static inline bool radeonLeftAlone(uint16_t vendor, uint16_t device) { return radeonBarcelo(vendor, device) && !radeonBarceloAsked(); }
-// The 860M: its screen stays the firmware's, programs get the 3D side with radeon= and radeonapps=
-static inline bool radeonAppsOnlyChip(uint16_t vendor, uint16_t device) { return vendor == 0x1002 && device == 0x1114; }
+// The 860M can offer rendering with the firmware display. Only the C8
+// desktop build can also offer the 7900 XTX. Its probe checks the boot
+// argument and the board before asking whether WindowServer should wait.
+static inline bool radeonAppsOnlyChip(uint16_t vendor, uint16_t device)
+{
+#ifdef ANATHEMA_GRANITE
+	if (vendor == 0x1002 && device == 0x13c0) return radeonGraniteAsked();
+#endif
+#ifdef ANATHEMA_C8_DESKTOP
+	if (vendor == 0x1002 && device == 0x744c) return true;
+#endif
+	return vendor == 0x1002 && device == 0x1114;
+}
 // An accelerator may come: AnathemaAccel keeps its software Metal off the card until that is decided (metal_policy.h)
 static inline bool radeonDeskAsked(uint16_t vendor, uint16_t device, uint32_t apps) { return (radeonPanelChip(vendor, device) || radeonAppsOnlyChip(vendor, device)) && (apps == 1 || apps == 2); }
 // The chips whose panel is ours without a word on the command line; what turns it off: radeon=off or anfb=0. Both leave

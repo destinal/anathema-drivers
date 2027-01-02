@@ -1,9 +1,10 @@
 /* SPDX-License-Identifier: MIT */
-/* The display guard on the hardware (the plan is lkpi/fbguard.c). It only reads registers: the chip's display pipes
+/* The display guard on the hardware (the plan is lkpi/fbguard.c). The survey reads the chip's display pipes
  * (HUBP0-3, OTG0-3) and MMHUB's FB location and apertures (offsets: xkpi_regs_dcn*.c), through a mapping of the
  * register BAR of its own, so it can still compare after amdgpu unmapped its own on an error path.
  * xkpi_guard_setup runs between amdgpu's early_init and ip_init (the stage gate in xkpi_amdgpu.c): it plans the
  * reservation and hands it to amdgpu as the EFI framebuffer (amdgpu_gmc_efifb_size reads it in gmc sw_init).
+ * A separate opt-in clock request runs only after the C8 driver attaches.
  * Built with amdgpu's flags (build.py). */
 #include "amdgpu.h"
 #include "soc15_common.h"
@@ -16,6 +17,13 @@
 #include "lkpi/xkpi_screens.h"
 #include "xkpi_chip.h"
 #include "xkpi_guard_read.h"
+#ifdef ANATHEMA_C8_DESKTOP
+#include "c8_dp_clock.h"
+static int c8_dp_active;
+static uint32_t c8_first_frame;
+static uint64_t c8_first_ns;
+enum { C8_FRAME = 0x34c0 + 0x1b4c }; /* DCN 3.2 OTG0_STATUS_FRAME_COUNT */
+#endif
 
 _Static_assert(XKPI_PIPES == XKPI_FBGUARD_PIPES, "pipes");
 
@@ -46,6 +54,66 @@ rd(uint32_t dw, uint32_t *v)
 	*v = readl((char __iomem *)mmio + 4 * (resource_size_t)dw);
 	return (1);
 }
+
+#ifdef ANATHEMA_C8_DESKTOP
+static uint32_t
+c8_clock_read(void *ctx, uint32_t dw)
+{
+	uint32_t v;
+	(void)ctx;
+	return rd(dw, &v) ? v : 0xffffffffu;
+}
+
+/* The display mailbox belongs to the one firmware output. Never write
+ * a PLL, routing, timing, power table or voltage register here. */
+static void
+c8_clock_write(void *ctx, uint32_t dw, uint32_t value)
+{
+	(void)ctx;
+	if (c8_dp_active && (dw == C8_DAL_MESSAGE || dw == C8_DAL_PARAM || dw == C8_DAL_RESPONSE) &&
+	    ((resource_size_t)dw + 1) * 4 <= mmio_len)
+		writel(value, (char __iomem *)mmio + 4 * (resource_size_t)dw);
+}
+
+static void
+c8_clock_delay(uint32_t us)
+{
+	udelay(us);
+}
+
+static const struct c8_dp_io c8_display_io = { NULL, c8_clock_read, c8_clock_write, c8_clock_delay };
+
+/* Reuse the existing wait for the ring tests. The stream counter is
+ * independent of the desktop's presentations and of the guest's mode. */
+static void
+c8_stream_frame(int begin)
+{
+	uint32_t frame;
+	uint64_t ns;
+
+	if ((!begin && !c8_first_ns) || !rd(C8_FRAME, &frame) || frame >> 24)
+		return;
+	ns = ktime_get_ns();
+	if (begin) {
+		c8_first_frame = frame;
+		c8_first_ns = ns;
+	} else {
+		if (ns > c8_first_ns)
+			printf("AnathemaRadeon: DP0: %u frames in %llu us\n", (frame - c8_first_frame) & 0xffffff,
+			    (unsigned long long)((ns - c8_first_ns) / 1000));
+		c8_first_ns = 0;
+	}
+}
+
+static void
+c8_clock_log(const char *when)
+{
+	uint32_t c[3];
+	if (c8_dp_active && c8_dp_sample(&c8_display_io, c))
+		printf("AnathemaRadeon: DCN clocks %s: DCF %u DPP %u DISP %u kHz, pixel rate control %#x\n",
+		    when, c[0], c[1], c[2], c8_dp_get(&c8_display_io, 0xc0 + 0x80));
+}
+#endif
 
 /* What the firmware set the panel up with, for a later refresh rate change: timing, flip state and the DisplayPort encoder.
  * Reads only. The refresh rate itself is counted: frames between two calls. */
@@ -279,6 +347,10 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 		return (0);
 	}
 	ready = 0;
+#ifdef ANATHEMA_C8_DESKTOP
+	c8_dp_active = 0;
+	c8_first_ns = 0;
+#endif
 	memset(&screens, 0, sizeof(screens));
 	memset(&in, 0, sizeof(in));
 	xkpi_fbguard_set_efifb(0, 0, 0, 0, 0);
@@ -289,8 +361,23 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 			    adev->ip_blocks[i].version->funcs->name);
 			return (0);
 		}
+	/* GMC 10 reads the framebuffer location and UMA carve-out from GFXHUB.
+	 * MMHUB 2.4.1 provides the aperture registers but no get_fb_location. */
+	const int granite = xkpi_chip->gc == XKPI_GC103;
+	if (granite && (!(adev->flags & AMD_IS_APU) || adev->reg_offset[MP1_HWIP][0] == NULL ||
+	    amdgpu_ip_version(adev, GC_HWIP, 0) != IP_VERSION(10, 3, 6) ||
+	    amdgpu_ip_version(adev, SDMA0_HWIP, 0) != IP_VERSION(5, 2, 6) ||
+	    amdgpu_ip_version(adev, DCE_HWIP, 0) != IP_VERSION(3, 1, 5) ||
+	    amdgpu_ip_version(adev, MMHUB_HWIP, 0) != IP_VERSION(2, 4, 1) ||
+	    amdgpu_ip_version(adev, MP0_HWIP, 0) != IP_VERSION(13, 0, 5) ||
+	    amdgpu_ip_version(adev, MP1_HWIP, 0) != IP_VERSION(13, 0, 5))) {
+		printf("AnathemaRadeon: expected Granite Ridge hardware blocks, stopping before init\n");
+		return (0);
+	}
 	if (adev->reg_offset[DCE_HWIP][0] == NULL || adev->reg_offset[MMHUB_HWIP][0] == NULL ||
-	    adev->mmhub.funcs == NULL || adev->mmhub.funcs->get_fb_location == NULL ||
+	    adev->mmhub.funcs == NULL ||
+	    (granite ? !adev->gfxhub.funcs || !adev->gfxhub.funcs->get_fb_location || !adev->gfxhub.funcs->get_mc_fb_offset
+	             : !adev->mmhub.funcs->get_fb_location) ||
 	    adev->nbio.funcs == NULL ||
 	    adev->nbio.funcs->get_memsize == NULL) {
 		printf("AnathemaRadeon: guard: DCN/MMHUB/NBIO not known after early_init, refusing\n");
@@ -318,14 +405,18 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	}
 	/* Before anything is written: such a chip has a running PSP and power controller that this driver can't reset. On the real 1002:1638
 	 * the next start failed at psp-hw, and during the one after that the whole PC hung. */
-	if (xkpi_fbguard_used(xkpi_chip->gc == XKPI_GC9, mmhub_before[4])) {
+	if (xkpi_fbguard_used(xkpi_chip->gc == XKPI_GC9 || granite, mmhub_before[4])) {
 		printf("AnathemaRadeon: guard: the GPU wasn't reset since a driver last ran it (AGP_BOT %#x), left alone; "
 		    "switch the PC off and on for acceleration\n", mmhub_before[4]);
 		return (0);
 	}
-	in.fb_base_mc = adev->mmhub.funcs->get_fb_location(adev);
-	/* FB_OFFSET, in 16 MiB: what get_mc_fb_offset of MMHUB 3.3 and of GC 9's hub (MMHUB 1.0 has none) work out */
-	in.aper_base = (uint64_t)(mmhub_before[2] & 0xffffff) << 24;
+	if (granite) {
+		in.fb_base_mc = adev->gfxhub.funcs->get_fb_location(adev);
+		in.aper_base = adev->gfxhub.funcs->get_mc_fb_offset(adev);
+	} else {
+		in.fb_base_mc = adev->mmhub.funcs->get_fb_location(adev);
+		in.aper_base = (uint64_t)(mmhub_before[2] & 0xffffff) << 24;
+	}
 	in.vram_size = (uint64_t)adev->nbio.funcs->get_memsize(adev) << 20;
 	switch (xb_boot_fb(&gop_addr, &gop_size, &gw, &gh, &grow, &gdepth)) {
 	case 0:
@@ -341,6 +432,10 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	memcpy(in.pipe, before, sizeof(before));
 	in.bar0_base = pci_resource_start(pdev, 0);
 	in.bar0_size = pci_resource_len(pdev, 0);
+	/* A discrete GPU exposes VRAM through BAR0. Its MMHUB FB offset
+	 * is not a host address and a VGA console at 2 GiB is unrelated. */
+	if (xkpi_chip->gc == XKPI_GC110)
+		in.aper_base = in.bar0_base;
 	printf("AnathemaRadeon: guard: BAR0 %#llx+%#llx\n", (unsigned long long)in.bar0_base,
 	    (unsigned long long)in.bar0_size);
 	printf("AnathemaRadeon: guard: VRAM %llu MiB at MC %#llx, CPU %#llx; boot framebuffer %#llx+%#llx (%ux%u, "
@@ -357,8 +452,19 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 		return (0);
 	try_drr_120hz();
 	vram_mc = in.fb_base_mc;
-	/* adisp knows DCN 2.1 only, and one lit pipe */
-	for (i = 0; xkpi_chip->gc == XKPI_GC9 && plan.scanning == 1 && i < XKPI_FBGUARD_PIPES; i++)
+	/* A single firmware scanout. Keep the render-only guest unchanged. */
+	int display = xkpi_chip->gc == XKPI_GC9;
+	if (granite) {
+		char output[8] = { 0 };
+		display = xb_boot_arg("r610display", output, sizeof(output)) > 0 && !strcmp(output, "1");
+	}
+#ifdef ANATHEMA_C8_DESKTOP
+	char dp[8] = { 0 };
+	int direct = xkpi_chip->gc == XKPI_GC110 && gr == &xkpi_regs_dcn32 &&
+	    xb_boot_arg("c8dp", dp, sizeof(dp)) > 0 && strcmp(dp, "1") == 0;
+	display |= direct;
+#endif
+	for (i = 0; display && plan.scanning == 1 && i < XKPI_FBGUARD_PIPES; i++)
 		if (before[i].otg_enabled && !before[i].hubp_blank && before[i].format == 8 && before[i].addr >= vram_mc &&
 		    before[i].addr - vram_mc < plan.reserve_end &&
 		    xkpi_screens_plan(&screens, plan.reserve_end, in.vram_size, before[i].pitch, before[i].height)) {
@@ -367,6 +473,27 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 			    (unsigned long long)screens.room, (unsigned long long)screens.off);
 			break;
 		}
+if (granite && display && (screens.n != 3 || !plan.gop_counted || dcn_base != 0x34c0)) {
+		printf("AnathemaRadeon: expected one protected 610M firmware screen on DCN 3.1.5\n");
+		return (0);
+	}
+#ifdef ANATHEMA_C8_DESKTOP
+	char clock_arg[8] = { 0 };
+	if (direct && screens.n == 3 && plan.gop_counted && dcn_base == 0x34c0 &&
+	    in.bar0_size == (1ULL << 35) && mmio_len == (1ULL << 20) &&
+	    before[0].otg_enabled && !before[0].hubp_blank && before[0].addr == vram_mc &&
+	    gw == 1920 && gh == 1080 && grow == 7680 && gdepth == 32 && gop_addr == in.bar0_base &&
+	    xb_boot_arg("c8clocks", clock_arg, sizeof(clock_arg)) > 0 && strcmp(clock_arg, "1") == 0) {
+		c8_dp_active = c8_dp_owns_timing(&c8_display_io);
+		printf("AnathemaRadeon: DCN clocks: measured firmware DP profile %s\n",
+		    c8_dp_active ? "matched" : "unrecognized, leaving clocks alone");
+		c8_clock_log("before driver");
+	}
+	if (direct && screens.n != 3) {
+		printf("AnathemaRadeon: XTX display requires one protected firmware scanout, found %d active pipes\n", plan.scanning);
+		return (0);
+	}
+#endif
 	/* amdgpu counts this from its own idea of where VRAM starts, and leaves it out when that isn't the same: in a virtual
 	 * machine that is BAR 0, not the carve-out (gmc_v9_0_mc_init and gmc_v11_0's) */
 	if (plan.reserve_end != 0)
@@ -428,6 +555,41 @@ xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, ui
 	return (1);
 }
 
+#ifdef ANATHEMA_C8_DESKTOP
+/* Called after all hardware and late initialization. Reconfirm the sole surface
+ * and its VRAM reservation, before the GPU is exposed to programs. */
+int xkpi_guard_verify(struct amdgpu_device *adev);
+void xkpi_c8_display_online(struct amdgpu_device *adev);
+void
+xkpi_c8_display_online(struct amdgpu_device *adev)
+{
+	struct c8_dp_result r = { 0 };
+	uint64_t addr, reserved;
+	uint32_t pitch, w, h;
+	int rc;
+
+	if (!c8_dp_active || !ready || !adev || mmio_owner != adev->pdev ||
+	    xkpi_chip->gc != XKPI_GC110 || gr != &xkpi_regs_dcn32)
+		return;
+	c8_clock_log("after successful driver attach");
+	if (!xkpi_guard_scanout(&addr, &pitch, &w, &h, &reserved) ||
+	    !xkpi_guard_verify(adev) || addr != vram_mc || pitch != 1920 || w != 1920 || h != 1080 ||
+	    reserved != plan.reserve_end) {
+		printf("AnathemaRadeon: DCN clocks: no confirmed protected scanout\n");
+		return;
+	}
+	rc = c8_dp_clocks(&c8_display_io, &r);
+	printf("AnathemaRadeon: DCN clocks: DAL result %d FW %#x msg %#x arg %#x response %#x fulfilled %#x\n",
+	    rc, r.fw, r.last_msg, r.last_arg, r.reply, r.status);
+	printf("AnathemaRadeon: DCN clocks: DCF/DPP/DISP range %u-%u/%u-%u/%u-%u MHz, target %u MHz, returned %u/%u/%u\n",
+	    r.minimum[0], r.maximum[0], r.minimum[1], r.maximum[1], r.minimum[2], r.maximum[2],
+	    r.wanted, r.actual[0], r.actual[1], r.actual[2]);
+	c8_clock_log("after display request");
+	if (!rc)
+		c8_stream_frame(1);
+}
+#endif
+
 /* after a stage (or amdgpu's error path): the pipes must scan out what they did before */
 int
 xkpi_guard_check(const char *when)
@@ -442,6 +604,12 @@ xkpi_guard_check(const char *when)
 		printf("AnathemaRadeon: guard %s: DCN unreadable or nonzero viewport origin\n", when);
 		return (0);
 	}
+#ifdef ANATHEMA_C8_DESKTOP
+	if (c8_dp_active && !strcmp(when, "after the stage")) {
+		c8_clock_log(when);
+		c8_stream_frame(0);
+	}
+#endif
 	same = same_or_ours(now);
 	printf("AnathemaRadeon: guard %s: scanout %s\n", when, same ? "unchanged" : "CHANGED");
 	if (!same)

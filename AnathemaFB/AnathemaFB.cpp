@@ -37,6 +37,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "colour_screen.h"
 #include "vmrpc_core.h"
 #include "probe_policy.h"
+#include "../shared/radeon_c8.h"
+#include "../shared/radeon_granite.h"
 #include "sharp.h"
 #include "../AnathemaPlatform/laptop_glue.h"      // edid_external
 #include "irq_client.h"
@@ -469,6 +471,14 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID), device = pci->configRead16(kIOPCIConfigDeviceID);
 	uint32_t flags = 0;
 	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
+#if defined(KERNEL) && defined(ANATHEMA_C8_DESKTOP)
+	if (vendor == 0x1002 && device == 0x744c &&
+	    (!radeonC8Display(vendor, device) || !radeonC8Board(pci))) return nullptr;
+#endif
+#if defined(KERNEL) && defined(ANATHEMA_GRANITE)
+	if (vendor == 0x1002 && device == 0x13c0 &&
+	    (!radeonGraniteDisplay(vendor, device) || !radeonGraniteBoard(pci))) return nullptr;
+#endif
 	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
 	char radeon[8] = "";
 	if (way == kFBWayDefault && radeonDeskDefault(vendor, device) && ((PE_parse_boot_argn("radeon", radeon, sizeof(radeon)) && !strcmp(radeon, "off")) || anxOff("radeon"))) {

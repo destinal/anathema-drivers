@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 /* The first Vulkan program for the Radeon on the machine: a queue submit of a fill, a copy and a compute shader, each
  * checked word by word. Every step is printed before it runs, so a hang or a reset shows where.
- *   vktest [--xtx | --610m] [--library PATH] [--stop-after list|device|fill|copy|compute]
+ *   vktest [--xtx | --610m] [--transfer-only] [--library PATH] [--stop-after list|device|fill|copy|compute]
  * --xtx requires one discrete 1002:744c device. --610m requires one integrated 1002:13c0 device.
  * Both require a complete list. The PCI IDs describe a family. The index is local to this enumeration.
+ * --transfer-only runs fill and copy on a queue with transfer but neither graphics nor compute. No fallback.
  * PATH: a Vulkan loader or a driver (vk_icdGetInstanceProcAddr); the default is the installed RADV, then the loader.
  * On Anathema the GPU must have been started with radeon=sdma radeonapps=1. */
 #include <stdio.h>
@@ -80,17 +81,19 @@ int main(int argc, char **argv)
 {
 	const char *lib = NULL, *stop_after = NULL;
 	void *h = NULL;
-	int xtx = 0, igpu = 0;
+	int xtx = 0, igpu = 0, transfer = 0;
 
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--xtx") == 0)
 			xtx = 1;
 		else if (strcmp(argv[i], "--610m") == 0)
 			igpu = 1;
+		else if (strcmp(argv[i], "--transfer-only") == 0)
+			transfer = 1;
 		else if (strcmp(argv[i], "--library") == 0 && i + 1 < argc) {
 			lib = argv[++i];
 			if (!*lib || !strcmp(lib, "--xtx") || !strcmp(lib, "--610m") || !strcmp(lib, "--library") ||
-			    !strcmp(lib, "--stop-after")) {
+			    !strcmp(lib, "--stop-after") || !strcmp(lib, "--transfer-only")) {
 				printf("vktest: FAIL: missing --library path\n");
 				return 2;
 			}
@@ -103,9 +106,13 @@ int main(int argc, char **argv)
 				return 2;
 			}
 		} else {
-			printf("usage: vktest [--xtx | --610m] [--library PATH] [--stop-after list|device|fill|copy|compute]\n");
+			printf("usage: vktest [--xtx | --610m] [--transfer-only] [--library PATH] [--stop-after list|device|fill|copy|compute]\n");
 			return 2;
 		}
+	}
+	if (transfer && stop_after && !strcmp(stop_after, "compute")) {
+		printf("vktest: FAIL: a transfer-only queue cannot run a compute shader\n");
+		return 2;
 	}
 	if (xtx && igpu) {
 		printf("vktest: FAIL: --xtx and --610m exclude each other\n");
@@ -189,17 +196,24 @@ int main(int argc, char **argv)
 	printf("vktest: selected device %u (%04x:%04x)\n", pick, vendor, device);
 	stop("list", stop_after);
 
-	step("creating a device with a compute queue");
+	step(transfer ? "creating a device with a transfer-only queue" : "creating a device with a compute queue");
 	VkQueueFamilyProperties q[16];
 	uint32_t nq = 16, family = UINT32_MAX;
 	vkGetPhysicalDeviceQueueFamilyProperties(pds[pick], &nq, q);
-	for (uint32_t i = 0; i < nq && family == UINT32_MAX; i++)
-		if (q[i].queueFlags & VK_QUEUE_COMPUTE_BIT)
+	for (uint32_t i = 0; i < nq; i++) {
+		const VkQueueFlags flags = q[i].queueFlags;
+		if (!q[i].queueCount) continue;
+		if (transfer ? ((flags & VK_QUEUE_TRANSFER_BIT) && !(flags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)))
+		             : (flags & VK_QUEUE_COMPUTE_BIT)) {
 			family = i;
+			break;
+		}
+	}
 	if (family == UINT32_MAX) {
-		printf("vktest: FAIL: no compute queue\n");
+		printf("vktest: FAIL: no %s queue\n", transfer ? "transfer-only" : "compute");
 		return 1;
 	}
+	printf("vktest: queue family %u, flags %#x, queue 0 of %u\n", family, q[family].queueFlags, q[family].queueCount);
 	float prio = 1.0f;
 	VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family,
 	    .queueCount = 1, .pQueuePriorities = &prio };
@@ -302,6 +316,10 @@ int main(int argc, char **argv)
 	RUN(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
 	VERIFY(1, i * 2654435761u, "copy");
 	stop("copy", stop_after);
+	if (transfer) {
+		printf("vktest: PASS: transfer-only fill and copy, %u bytes each\n", WORDS * 4);
+		return 0;
+	}
 
 	step("compiling the compute shader");
 	VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,

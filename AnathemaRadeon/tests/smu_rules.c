@@ -7,7 +7,7 @@ static int bad;
 #define T(x) do { if (!(x)) { printf("FAILED line %d: %s\n", __LINE__, #x); bad++; } } while (0)
 
 /* a controller that answers everything with 1 and counts; the driver's side as smu_cmn.c does it */
-enum { MSG = 0x16282, ARG = 0x16292, RESP = 0x1629a };
+static unsigned int MSG = 0x16282, ARG = 0x16292, RESP = 0x1629a;
 static struct xkpi_smu_box box;
 static const struct xkpi_smu_rule *rules;
 static unsigned int resp = 1, arg, got[256], lines;
@@ -43,6 +43,20 @@ send(unsigned int msg)
 	return (rd(RESP) == 1 ? 0 : -1);
 }
 
+static void
+check_messages(const unsigned char *permitted, unsigned int count)
+{
+	for (unsigned int i = 0; i < 256; i++) {
+		unsigned n, allowed = 0;
+		for (n = 0; n < count; ++n)
+			allowed |= permitted[n] == i;
+		got[i] = 0;
+		T(send(i) == 0 && got[i] == allowed);
+		T(!xkpi_smu_allowed(rules, i | 0x10000));
+	}
+	T(send(2) == 0 && got[2] == 2);
+}
+
 int
 main(void)
 {
@@ -71,6 +85,22 @@ main(void)
 	T(!xkpi_smu_allowed(xkpi_smu12_rules, 0x3d) && xkpi_smu_allowed(xkpi_smu10_rules, 0x3d));
 	T(!xkpi_smu_allowed(xkpi_smu12_rules, 0x10031));	/* only the whole value counts */
 	T(!xkpi_smu_allowed(xkpi_smu12_rules, 0));
+	/* Check the whole command space, including upload, tuning and reset. */
+	static const unsigned char navi[] = {1,2,3,12,13,14,15,18,29,30,31,39,41,51};
+	box = (struct xkpi_smu_box){ MSG, RESP };
+	rules = xkpi_navi31_rules;
+	check_messages(navi, sizeof(navi));
+
+	/* MP1 13.0.5 at a nonzero segment base, with a different mailbox and message ABI. */
+	static const unsigned char granite[] = {1,2,4,11,12,13,15,16,23,25};
+	box = (struct xkpi_smu_box){0};
+	xkpi_granite_mailbox(&box, 0x1000);
+	MSG = 0xeaf142;
+	RESP = 0xeaf261;
+	ARG = 0xeaf262;
+	T(box.msg_reg == MSG && box.resp_reg == RESP && box.arg_reg == ARG);
+	rules = xkpi_granite_rules;
+	check_messages(granite, sizeof(granite));
 	printf("smu rules: %s\n", bad ? "FAILED" : "ok");
 	return (bad != 0);
 }

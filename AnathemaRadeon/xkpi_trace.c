@@ -26,6 +26,13 @@
 
 /* ---- registers ---- */
 
+/* Observe the pre-scheduler GMC callback without changing any access or return value. */
+#ifdef ANATHEMA_SDMA6
+void xkpi_c8_tlb_event(struct amdgpu_device *, uint32_t, uint32_t, bool);
+#else
+#define xkpi_c8_tlb_event(...) ((void)0)
+#endif
+
 uint32_t xkpi_real_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags);
 void xkpi_real_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_t acc_flags);
 
@@ -74,7 +81,7 @@ flush_repeats(void)
 	repeats = 0;
 }
 
-/* the SMU's mailbox, known from IP discovery on; the same three registers on SMU 10, 12 and 14 */
+/* The SMU mailbox is available after IP discovery. MP1 13.0.5 uses a different register bank. */
 static struct xkpi_smu_box smu_box;
 
 static bool
@@ -83,6 +90,10 @@ smu_filtered(struct amdgpu_device *adev)
 	if (xkpi_chip == NULL || xkpi_chip->smu == NULL)
 		return (false);
 	if (smu_box.msg_reg == 0 && adev->reg_offset[MP1_HWIP][0] != NULL) {
+		if (xkpi_chip->gc == XKPI_GC103) {
+			xkpi_granite_mailbox(&smu_box, adev->reg_offset[MP1_HWIP][0][0]);
+			return (true);
+		}
 		smu_box.resp_reg = SOC15_REG_OFFSET(MP1, 0, regMP1_SMN_C2PMSG_90);
 		smu_box.msg_reg = SOC15_REG_OFFSET(MP1, 0, regMP1_SMN_C2PMSG_66);
 	}
@@ -100,8 +111,11 @@ amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags)
 
 	if (gc_refused("R", reg))
 		return (0);
-	if (!trace)
-		return (xkpi_real_rreg(adev, reg, acc_flags));
+	if (!trace) {
+		v = xkpi_real_rreg(adev, reg, acc_flags);
+		xkpi_c8_tlb_event(adev, reg, v, false);
+		return (v);
+	}
 	again = reg == last_reg;	/* a poll: only its changes are worth a line */
 	if (!again) {
 		flush_repeats();
@@ -115,6 +129,7 @@ amdgpu_device_rreg(struct amdgpu_device *adev, uint32_t reg, uint32_t acc_flags)
 		printf("AnathemaRadeon: reg R %#x = %#x\n", reg, v);
 	last_reg = reg;
 	last_val = v;
+	xkpi_c8_tlb_event(adev, reg, v, false);
 	return (v);
 }
 
@@ -137,6 +152,7 @@ amdgpu_device_wreg(struct amdgpu_device *adev, uint32_t reg, uint32_t v, uint32_
 			printf("AnathemaRadeon: reg W %#x = %#x\n", reg, v);
 	}
 	xkpi_real_wreg(adev, reg, v, acc_flags);
+	xkpi_c8_tlb_event(adev, reg, v, true);
 }
 
 /* ---- single calls inside amdgpu (build.py RENAMES) ---- */
@@ -260,8 +276,18 @@ dump_state(struct amdgpu_device *adev)
 	xkpi_irq_state(adev);
 	printf("AnathemaRadeon: state: PSP alive %#x, ring %#x written to %#x\n", RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_81),
 	    RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_64), RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_67));
-	printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n", RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66),
-	    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
+	if (adev->reg_offset[MP1_HWIP][0] != NULL) {
+		if (xkpi_chip && xkpi_chip->gc == XKPI_GC103) {
+			struct xkpi_smu_box box = {0};
+			xkpi_granite_mailbox(&box, adev->reg_offset[MP1_HWIP][0][0]);
+			printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n",
+			    RREG32(box.msg_reg), RREG32(box.arg_reg), RREG32(box.resp_reg));
+		} else {
+			printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n",
+			    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82),
+			    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
+		}
+	}
 	if (adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status)
 		printf("AnathemaRadeon: state: MMHUB fault status %#x\n",
 		    RREG32(adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status));
@@ -453,7 +479,8 @@ xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma)
 	}
 	/* Not on GC 9: it has power from the BIOS on, amdgpu sets up GFXHUB before the SMU's turn on Linux as well, and
 	 * gmc_v9_0 takes the carve-out's address from a GC register. A 0 for it would point the CPU at address 0. */
-	if (!has_gfx && xkpi_chip->gc != XKPI_GC9) {
+	/* GFXHUB 2.1 also supplies the UMA base before GFX starts. */
+	if (!has_gfx && xkpi_chip->gc != XKPI_GC9 && xkpi_chip->gc != XKPI_GC103) {
 		if (adev->reg_offset[GC_HWIP][0] == NULL) {
 			printf("AnathemaRadeon: GC's registers are not known, refusing the stage\n");
 			return (0);
