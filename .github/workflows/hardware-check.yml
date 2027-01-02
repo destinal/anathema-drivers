@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: MIT
+name: Hardware Check
+on:
+  push:
+    paths: &paths
+      - tools/hardware-check/**
+      - .github/workflows/hardware-check.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Portable Windows inventory
+    runs-on: windows-latest
+    timeout-minutes: 8
+    defaults:
+      run:
+        working-directory: tools/hardware-check
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the GUI and verify device matching
+        run: |
+          go test ./...
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          go build -trimpath -buildvcs=false -ldflags '-s -w -H windowsgui' -o check.exe .
+      - name: Scan the disposable runner and open its export
+        run: |
+          # Reports remain on this runner. Print no hardware identifiers.
+          $ErrorActionPreference = 'Stop'
+          $scan = Start-Process .\check.exe -ArgumentList '--text first.txt' -Wait -PassThru
+          if ($scan.ExitCode -ne 0) { throw "Inventory failed" }
+          if (-not (Select-String -Quiet -Path first.txt -Pattern '^  PCI ')) {
+            throw "SetupAPI returned no PCI controllers"
+          }
+          $copy = Start-Process .\check.exe -ArgumentList '--input first.txt --text second.txt' -Wait -PassThru
+          if ($copy.ExitCode -ne 0) { throw "Import failed" }
+          if ((Get-FileHash first.txt).Hash -ne (Get-FileHash second.txt).Hash) {
+            throw "The text export changed after opening"
+          }
