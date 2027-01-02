@@ -163,7 +163,7 @@ def edited(src, obj):
     if unit:
         t += f'\n#define XKPI_C8_{unit} 1\n#include "{HERE}/sdma6/xkpi_c8_unit.inc"\n'
     if ttm:  # amdgpu_bo_driver is private to this translation unit.
-        t += f'\n#include "{HERE}/xkpi_c8_ttm.inc"\n'
+        t += f'\n#include "{HERE}/probe/lsdma6/xkpi_c8_ttm.inc"\n'
     f = os.path.join(obj, 'edited', os.path.basename(src))
     os.makedirs(os.path.dirname(f), exist_ok=True)
     if not os.path.exists(f) or open(f).read() != t:     # its time decides whether it is compiled again
@@ -275,7 +275,7 @@ def compile_all(jobs, flags_of, out_tag, outdir, njobs):
         if C8_LOCAL and os.path.basename(src) == 'amdgpu_ttm.c':
             # The generated AMD source includes this file by name. Editing its
             # contents leaves the generated source and the flags unchanged.
-            dep = max(dep, os.path.getmtime(os.path.join(HERE, 'xkpi_c8_ttm.inc')))
+            dep = max(dep, os.path.getmtime(os.path.join(HERE, 'probe/lsdma6/xkpi_c8_ttm.inc')))
         if not fresh and os.path.exists(o) and os.path.getmtime(o) >= dep:
             return None
         os.makedirs(os.path.dirname(o), exist_ok=True)
@@ -330,7 +330,7 @@ def drmkmod_jobs(drm, sysdir, obj_root):
         # ours, built like the module they look into
         for src in {'drm': ['tests/selftest_drm.c'] + (['own/drm_os_freebsd.c'] if BOARD_BUILD else []), 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c', 'xkpi_apps.c', 'xkpi_bomem.c', 'xkpi_sched.c', 'xkpi_block.c', 'xkpi_wipe.c', 'xkpi_present.c', 'xkpi_sleep.c',
                                                                          'xkpi_absent.c', 'xkpi_regs_dcn35.c', 'xkpi_regs_dcn21.c',
-                                                                         'xkpi_regs_dcn10.c'] + (['xkpi_regs_dcn315.c'] if GRANITE else ['xkpi_regs_dcn32.c'] if C8_DESKTOP else ['sdma6/xkpi_c8.c'] if C8_RING_LAB else ['xkpi_c8.c'] if C8_LOCAL else [])}.get(mod, []):
+                                                                         'xkpi_regs_dcn10.c'] + (['xkpi_regs_dcn315.c'] if GRANITE else ['xkpi_regs_dcn32.c'] if C8_DESKTOP else ['sdma6/xkpi_c8.c'] if C8_RING_LAB else ['probe/lsdma6/xkpi_c8.c'] if C8_LOCAL else [])}.get(mod, []):
             jobs.append((mod, os.path.join(HERE, src), os.path.join(obj, 'x_' + os.path.basename(src)[:-2] + '.o'), fl))
     return jobs
 
@@ -787,7 +787,7 @@ def fw_files():
 if C8_LOCAL:
     if any(os.environ.get(v) for v in ('FIRMWARE', 'REQUIRE_FIRMWARE', 'RADEON_CHIPS')):
         sys.exit('Unset FIRMWARE, REQUIRE_FIRMWARE and RADEON_CHIPS for the firmware-free C8 variant')
-    XNU_SRCS += ['probe/radeon_probe.c', 'probe/AnathemaRadeonC8.cpp']
+    XNU_SRCS += ['probe/radeon_probe.c', 'probe/lsdma6/AnathemaRadeonC8.cpp']
 if C8_RING_LAB:
     XNU_SRCS += ['probe/radeon_probe.c', 'probe/AnathemaRadeonSDMA.cpp']
 FW_FILES = [] if C8_LOCAL else fw_files()

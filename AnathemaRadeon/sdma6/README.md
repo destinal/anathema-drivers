@@ -1,7 +1,12 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Physical SDMA6 copies on one RX 7900 XTX
 
-This opt-in driver starts the two SDMA6 engines on a dedicated XFX Navi 31.
+**This lab build requests power calibration (`RunDcBtc`) and then
+enables all firmware power features (`EnableAllSmuFeatures`) on the
+dedicated XFX Navi 31 before starting either SDMA6 queue.** Stopping
+the queues does not restore the previous power state.
+
+This opt-in driver starts the two SDMA6 engines on that board.
 It moves 2 MiB in 512 separate 4 KiB copies within local VRAM and stops both
 queues. It has no rendering clients, scanout, user submission interface,
 interrupt handling, suspend support or dynamic detach. The host display
@@ -78,6 +83,19 @@ standard VGA console, display state, discovery data and firmware directory.
    release the firmware region, stop the command transport and restore
    MMHUB. If quiescence cannot be established, retain the binding and
    end the guest before any retry.
+
+## Host checks
+
+Run `bash tests/run_c8_lab.sh` from AnathemaRadeon. The harness compiles
+the board and startup gates from both lab drivers. It checks each required
+argument independently and verifies the PCI handoff before the worker runs.
+
+A simulated controller records the order of the probe steps and the
+graphics startup path through board readback, calibration, feature
+enable, mask readback and queue entry. It supplies an error at each
+stage and checks for early return. It also exercises stale board data,
+bad acknowledgements, invalid masks and a graphics boot timeout. All
+register reads, firmware calls and queue entry are simulated.
 
 ## Reading the results
 
