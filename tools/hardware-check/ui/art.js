@@ -242,6 +242,40 @@ const Icons = {
       R(11, 3, 1, 1, slate) +
       [7, 9, 11].map((y) => R(5, y, 6, 1, slate)).join(''),
   ],
+  stick: [
+    16,
+    R(5, 0, 6, 5) +
+      R(6, 1, 4, 3, paper) +
+      R(6, 2, 1, 1, slate) +
+      R(9, 2, 1, 1, slate) +
+      R(3, 4, 10, 11) +
+      R(4, 15, 8, 1) +
+      R(4, 5, 8, 9, slate) +
+      R(4, 5, 7, 8, '#eeeadb') +
+      R(4, 5, 7, 1, paper) +
+      R(6, 7, 4, 3) +
+      R(7, 8, 2, 1, mint) +
+      [hot, gold, mint, blue].map((c, i) => R(4 + 2 * i, 11, 2, 2, c)).join(''),
+  ],
+  meter: [
+    16,
+    R(0, 12, 16, 2) +
+      [4, 7, 10]
+        .map(
+          (v, i) => R(1 + 5 * i, 12 - v, 4, v) + R(2 + 5 * i, 13 - v, 2, v - 1, [mint, gold, blue][i]),
+        )
+        .join(''),
+  ],
+  checklist: [
+    16,
+    R(2, 1, 12, 15) +
+      R(3, 2, 10, 13, paper) +
+      R(5, 0, 6, 4) +
+      R(6, 1, 4, 2, slate) +
+      [5, 9, 12]
+        .map((y, i) => R(4, y, 2, 2, i === 2 ? gold : mint) + R(7, y + 1, 5, 1, slate))
+        .join(''),
+  ],
   All: [16, [2, 6, 10].map((y) => R(1, y, 3, 3, blue) + R(6, y + 1, 9, 1)).join('')],
 }
 function icon(key, size = 16) {

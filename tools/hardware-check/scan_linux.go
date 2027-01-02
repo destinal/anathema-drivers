@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -23,6 +24,13 @@ func read(root, file string) string {
 func scan() (inventory, error) {
 	get := func(key string) string { return read("/sys/class/dmi/id", key) }
 	var i inventory
+	i.Arch = runtime.GOARCH
+	if st, err := os.Stat("/sys/firmware/efi"); err == nil && st.IsDir() {
+		i.Firmware = "UEFI"
+		if b, e := os.ReadFile("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"); e == nil && len(b) == 5 {
+			i.SecureBoot = map[byte]string{0: "Off", 1: "On"}[b[4]]
+		}
+	}
 	i.Model = model(get("sys_vendor"), get("product_name"), get("product_version"), get("board_name"))
 	i.BIOS = clean(get("bios_version"))
 	i.OS = "Linux"

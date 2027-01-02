@@ -4,6 +4,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"unsafe"
 
@@ -23,6 +24,20 @@ func reg(sub, key string) string {
 
 func scan() (inventory, error) {
 	var i inventory
+	i.Arch = runtime.GOARCH
+	var firmware uint32
+	ft := windows.NewLazySystemDLL("kernel32.dll").NewProc("GetFirmwareType")
+	if ft.Find() == nil {
+		if ok, _, _ := ft.Call(uintptr(unsafe.Pointer(&firmware))); ok != 0 {
+			i.Firmware = map[uint32]string{1: "Legacy", 2: "UEFI"}[firmware]
+		}
+	}
+	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\SecureBoot\\State", registry.QUERY_VALUE); err == nil {
+		if v, _, e := k.GetIntegerValue("UEFISecureBootEnabled"); e == nil {
+			i.SecureBoot = map[uint64]string{0: "Off", 1: "On"}[v]
+		}
+		k.Close()
+	}
 	get := func(k string) string { return reg("HARDWARE\\DESCRIPTION\\System\\BIOS", k) }
 	i.Model = model(get("SystemManufacturer"), get("SystemProductName"), get("SystemVersion"), get("BaseBoardProduct"))
 	i.CPU = reg("HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString")

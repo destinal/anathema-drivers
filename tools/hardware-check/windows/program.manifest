@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- SPDX-License-Identifier: MIT -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity name="Anathema.HardwareCheck" version="1.0.2.0" type="win32" processorArchitecture="amd64"/>
+  <assemblyIdentity name="Anathema.HardwareCheck" version="1.1.0.0" type="win32" processorArchitecture="amd64"/>
   <description>Anathema Hardware Check</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>

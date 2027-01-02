@@ -45,6 +45,7 @@ function dialog(title, content, buttons) {
   if (!$('panel').open) $('panel').showModal()
   $('content').querySelector('.primary')?.focus()
   $('panel').scrollTop = 0
+  $('content').scrollTop = 0
 }
 function about() {
   dialog(
@@ -59,6 +60,12 @@ function about() {
       data.Devices.length +
       ' devices in this report</p></div></div>' +
       '<p>The scan reads hardware descriptions locally. It does not install drivers or upload your inventory.</p>' +
+      '<p>Make USB uses the official MIT-licensed ' +
+      external(
+        'https://github.com/summythq/anathema/tree/main/crates/anathema-flash',
+        'Anathema writer',
+      ) +
+      '. It downloads only after you request an installer.</p>' +
       '<p>' +
       external(data.Repo + '/tree/' + data.SHA, 'destinal/anathema-drivers') +
       '<br>' +
@@ -89,11 +96,11 @@ function guide() {
     '<h3>How to check your hardware</h3><p>Select any device to see its ID, the evidence and what to check next. Select a status to filter the list.</p><div class="legend">' +
       rows.map(([k, t]) => icon(k, 18) + '<strong>' + k + '</strong><span>' + t + '</span>').join('') +
       '</div>' +
-      '<p>Use <b>Export Text</b> to save the full report, including system devices. The file starts with a prompt for a coding agent. Review it before sharing, or use <b>Copy for AI</b> to paste it yourself. Nothing is sent automatically.</p>' +
+      '<p>See <b>Performance</b> for release limits and <b>Boot Check</b> for items to verify before starting. A driver match may come from development work.</p><p>Use <b>Export Text</b> to save the full report, including system devices. The file starts with a prompt for a coding agent. Review it before sharing, or use <b>Copy for AI</b> to paste it yourself. Nothing is sent automatically.</p>' +
       '<p class="sub">' +
       (data.Static
         ? 'This is a saved report. Open the app on your computer for a new scan.'
-        : 'File → Open Report reads a saved report on this computer. Update List fetches public driver metadata from GitHub for this session only.') +
+        : 'Open Report reads a text file. On launch we check public driver and installer metadata on GitHub unless you used --offline. Use Update List to check again.') +
       '</p>',
     actionBtn('about', 'About') + actionBtn('dismiss', 'OK', true),
   )
@@ -178,15 +185,15 @@ function describe() {
       .join(' · ') || 'Hardware inventory'
   $('scan').hidden = !alive
   $('scan').lastElementChild.textContent = data.Imported ? 'This PC' : 'Rescan'
-  $('refresh').hidden = !alive
+  $('refresh').hidden = !alive || data.Offline
+  $('makeusb').hidden = !alive || data.Offline
   $('repository').href = data.Repo + '/tree/' + data.SHA
   $('source').href = $('repository').href
   $('source').title = 'View the driver list from ' + data.Date
   $('source').textContent = 'Drivers · ' + data.SHA.slice(0, 7)
   $('system').lastChild.textContent = mobile.matches ? 'System' : 'Include system devices'
 }
-function reset() {
-  describe()
+function indexDevices() {
   indexed = data.Devices.map((d, i) => ({
     ...d,
     i,
@@ -194,6 +201,10 @@ function reset() {
       .join(' ')
       .toLowerCase(),
   }))
+}
+function reset() {
+  describe()
+  indexDevices()
   $('showSystem').checked = !indexed.some((d) => d.Category !== 'System')
   $('search').value = ''
   filter = 'All'
@@ -412,6 +423,7 @@ function openMenu(b) {
       ...(alive
         ? [['open', 'Open Report…'], ['scan', data.Imported ? 'Scan This PC' : 'Rescan'], null]
         : []),
+      ...(alive && !data.Offline ? [['usb', 'Make USB…'], null] : []),
       ['preview', 'Preview Text…'],
       ['copy', 'Copy for AI'],
       ['export', 'Export Text'],
@@ -419,10 +431,13 @@ function openMenu(b) {
     ],
     view: [
       ['restore', 'Show Hardware Check'],
+      ['performance', 'Performance…'],
+      ['boot', 'Boot Check…'],
+      null,
       ['system', 'Include System Devices', $('showSystem').checked ? '✓' : ''],
       ['clear', 'Clear Filters'],
       ['zoom', 'Zoom Window'],
-      ...(alive ? [null, ['refresh', 'Update Driver List']] : []),
+      ...(alive && !data.Offline ? [null, ['refresh', 'Update Driver List']] : []),
     ],
     help: [
       ['guide', 'How to Read Results…'],
@@ -469,6 +484,10 @@ async function update(cmd, file) {
     })
     if (!res.ok) throw Error((await res.text()).trim())
     data = await res.json()
+    if (searching) {
+      driverStatus = 'Drivers current'
+      showSources()
+    }
     restore()
     reset()
     notify(
@@ -481,6 +500,10 @@ async function update(cmd, file) {
           : 'Report opened. Driver matches recalculated.',
     )
   } catch (err) {
+    if (searching) {
+      driverStatus = 'Using saved drivers'
+      showSources()
+    }
     notify(
       err instanceof TypeError
         ? 'The local session closed. Reopen Hardware Check to scan again.'
@@ -493,7 +516,7 @@ async function update(cmd, file) {
   }
 }
 function loadFile(file) {
-  if (!file || !alive) return
+  if (!file || !alive || wizardOpen) return
   if (file.size > 1048576) {
     notify('Choose a text report smaller than 1 MiB.')
     return
@@ -511,8 +534,18 @@ document.addEventListener('drop', (e) => {
 })
 async function action(cmd) {
   switch (cmd) {
-    case 'scan':
+    case 'performance':
+    case 'boot':
+      showAssessment(cmd)
+      break
+    case 'usb':
+      openUSB()
+      break
     case 'refresh':
+      if (!wizardOpen && !mediaState?.Busy) sendMedia('check')
+      await update(cmd)
+      break
+    case 'scan':
       await update(cmd)
       break
     case 'open':
@@ -545,7 +578,7 @@ async function action(cmd) {
       $('repository').click()
       break
     case 'dismiss':
-      $('panel').close()
+      if (!lockedWrite()) $('panel').close()
       break
     case 'copy':
       try {
@@ -591,18 +624,23 @@ async function action(cmd) {
       break
     }
     case 'quit':
+      if (lockedWrite()) return
       if (data.Static) {
         action('minimize')
         break
       }
+      if (alive) {
+        try {
+          const res = await fetch('quit', { method: 'POST', keepalive: true })
+          if (!res.ok) {
+            notify((await res.text()).trim())
+            return
+          }
+        } catch {}
+      }
       clearInterval(timer)
       $('end').hidden = false
       $('menus').hidden = $('desktop').hidden = $('toast').hidden = true
-      if (alive) {
-        try {
-          await fetch('quit', { method: 'POST', keepalive: true })
-        } catch {}
-      }
       alive = false
       document.title = 'Hardware Check closed'
       break

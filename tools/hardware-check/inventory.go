@@ -10,7 +10,7 @@ import (
 )
 
 type machine struct {
-	Model, CPU, Memory, OS, BIOS string
+	Model, CPU, Memory, OS, BIOS, Arch, Firmware, SecureBoot string
 }
 type inventory struct {
 	machine
@@ -29,7 +29,8 @@ type report struct {
 	Machine                                           machine
 	Devices                                           []finding
 	SHA, Date, Branch, Repo, Version, Text, PolicySHA string
-	Imported, Static                                  bool
+	Imported, Static, Offline                         bool
+	Assessment                                        assessment
 }
 
 const (
@@ -262,6 +263,7 @@ func analyze(i inventory, c catalog) report {
 		}
 		return 0
 	})
+	r.Assessment = outlook(r)
 	r.Text = plaintext(r)
 	return r
 }

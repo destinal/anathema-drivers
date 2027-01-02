@@ -22,7 +22,7 @@ import (
 const repo = "destinal/anathema-drivers"
 const branch = "agent/drivers-020"
 const repoURL = "https://github.com/" + repo
-const version = "1.0.2"
+const version = "1.1.0"
 
 //go:embed catalog.json
 var builtin []byte
@@ -82,7 +82,7 @@ func loadCatalog() (catalog, error) {
 	return c, c.validate()
 }
 
-// Only public repository metadata is requested.
+// Read-only requests for public repository metadata. No redirects here.
 // Inventory fields never enter the URL, request body, or headers.
 func remote(ctx context.Context, path string) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, path, nil)

@@ -17,11 +17,13 @@ func plaintext(r report) string {
 	line("Anathema Hardware Check %s", version)
 	handoff(r, line)
 	line("System: %s", r.Machine.Model)
-	for _, field := range [][2]string{{"CPU", r.Machine.CPU}, {"RAM", r.Machine.Memory}, {"OS", r.Machine.OS}, {"BIOS", r.Machine.BIOS}} {
+	for _, field := range [][2]string{{"CPU", r.Machine.CPU}, {"RAM", r.Machine.Memory}, {"OS", r.Machine.OS}, {"BIOS", r.Machine.BIOS}, {"Architecture", r.Machine.Arch}, {"Firmware", r.Machine.Firmware}, {"SecureBoot", r.Machine.SecureBoot}} {
 		if field[1] != "" {
 			line("%s: %s", field[0], field[1])
 		}
 	}
+	writeAssessment(r.Assessment, line)
+	line("")
 	line("Driver list: %s/tree/%s (%s)", r.Repo, r.SHA, r.Date)
 	line("Installer policy: %s/tree/%s/%s (0.2.0 development)", coreURL, r.PolicySHA, corePath)
 	line("")
@@ -196,6 +198,12 @@ func parseReport(data []byte) (inventory, error) {
 			i.OS = v
 		case "CPU:", "CPU":
 			i.CPU = v
+		case "Architecture:":
+			i.Arch = v
+		case "SecureBoot:":
+			i.SecureBoot = v
+		case "Firmware:":
+			i.Firmware = v
 		case "RAM:":
 			i.Memory = v
 		case "RAM":
