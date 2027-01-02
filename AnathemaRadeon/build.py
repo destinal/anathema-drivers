@@ -206,7 +206,7 @@ def no_licence_needed(f, text):
     if not text.strip():
         return True  # an empty header (drm-kmod has two): nothing in it to grant
     if re.search(r'/obj/gen/\w+\.h$|/shim/machine/pcpu(_aux)?\.h$|/stubs\.c$', f):
-        return True  # written by this build, from FreeBSD's .m/.src files and by shims.py and make_stubs()
+        return True  # written by this build, from FreeBSD's .m/.src files, by shims and make_stubs()
     tree = os.path.join(os.path.realpath(env('FBSD_SYS')), '')
     if os.path.realpath(f).startswith(tree):
         inner = os.path.realpath(f)[len(tree):]
