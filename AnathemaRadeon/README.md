@@ -95,8 +95,10 @@ sent it is out, the others go on (`xkpi_sched.c`). The whole GPU is never reset:
 treat it exactly as Cezanne, screen and desktop included. amdgpu's sources know no difference between the two but the PCI id. So far only the pretend chip has run as Barcelo (`CEZ_DEVICE=15e7`).
 Their firmware: `fetch_firmware.py OUT green_sardine` (Cezanne and Barcelo), `renoir`, `picasso`, `raven`, `raven2`.
 
-**Licences.** The build fails when the compiler read a file that is GPL only (`check_licences` in build.py). Four such headers of
-drm-kmod are replaced by our own in `own/`, written from the code that uses them.
+**Licences.** The build fails when the compiler read a file that is GPL only, or one that carries no licence at all
+(`check_licences` in build.py; what may say nothing is named there). Four GPL-only headers of drm-kmod and seven without any licence
+are replaced by our own in `own/`, written from the code that uses them; so is its `drm_os_freebsd.c` (`xkpi_drm_os.c`), and its
+`amdgpu_freebsd.c` is left out, nothing here needs it.
 
 The offsets and command numbers named in `probe/xtx_smu_plan.h` and `probe/README.md` come from
 [tinygrad](https://github.com/tinygrad/tinygrad/tree/a65049c3d2c8bb025b05ab706630c6c42f49cc06) (commit a65049c3), MIT

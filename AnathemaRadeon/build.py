@@ -35,12 +35,23 @@ NOT_CONFIGURED = {'si.c', 'gmc_v6_0.c', 'gfx_v6_0.c', 'si_ih.c', 'si_dma.c', 'dc
 # drm-kmod files under GPL only (SPDX GPL-2.0 / GPL-2.0-or-later), left out so the kext has no GPL-only code; what
 # else calls into them gets a panic stub like every other missing function. P1a reaches none of them (no DC, no fbdev).
 GPL_ONLY = {'drm_hdcp_helper.c', 'drm_writeback.c', 'drm_gem_ttm_helper.c'}
+# drm-kmod files that say nothing at all about who may use them. What the DRM core took from the first is in xkpi_drm_os.c;
+# nothing we build takes anything from the second.
+NO_LICENCE = {'drm_os_freebsd.c', 'amdgpu_freebsd.c'}
 # drm-kmod headers under GPL only: the compiler sees ours (own/) at their place through a VFS overlay and never opens them,
 # also where the including file lies next to them (a -I would not do); check_licences() looks at what was really read
 OWN_HEADERS = {'drivers/gpu/drm/amd/amdgpu/amdgpu_vkms.h': 'amdgpu_vkms.h',
                'drivers/gpu/drm/amd/include/ivsrcid/vcn/irqsrcs_vcn_5_0.h': 'irqsrcs_vcn_5_0.h',
                'include/drm/drm_gem_ttm_helper.h': 'drm_gem_ttm_helper.h',
-               'include/drm/drm_format_helper.h': 'drm_format_helper.h'}
+               'include/drm/drm_format_helper.h': 'drm_format_helper.h',
+               # and headers of drm-kmod that say nothing at all about who may use them
+               'drivers/gpu/drm/drm_os_freebsd.h': 'drm_os_freebsd.h',
+               'drivers/gpu/drm/amd/amdgpu/amdgpu_trace_freebsd.h': 'amdgpu_trace_freebsd.h',
+               'include/drm/drm_device.h': 'drm_device.h',
+               'include/drm/drm_gem_framebuffer_helper.h': 'drm_gem_framebuffer_helper.h',
+               'include/drm/ttm/ttm_sysctl_freebsd.h': 'ttm_sysctl_freebsd.h',
+               'linuxkpi/bsd/include/linux/dma-mapping.h': 'dma-mapping.h',
+               'linuxkpi/bsd/include/linux/module.h': 'module.h'}
 # files under a free licence that are nothing without those headers: the virtual display, and VCN and JPEG 5.0, which no chip
 # we drive has. xkpi_absent.c defines the names the rest of amdgpu still takes from them.
 NOT_BUILT = {'amdgpu_vkms.c', 'vcn_v5_0_0.c', 'vcn_v5_0_1.c', 'jpeg_v5_0_0.c', 'jpeg_v5_0_1.c'}
@@ -184,8 +195,29 @@ def overlay(shim):
     return f
 
 
+# what a file says when somebody grants it to us: the SPDX line (GPL alone is refused below), the MIT, HPND and BSD texts
+# (none of them says its own name), and drm-kmod's "Public domain."
+GRANTED = re.compile(r'SPDX-License-Identifier:|Permission is hereby granted|Permission to use, copy, modify'
+                     r'|Redistribution and use in source|Public domain\.')
+
+
+def no_licence_needed(f, text):
+    """the only files that may say nothing about a licence, each for a reason of its own"""
+    if not text.strip():
+        return True  # an empty header (drm-kmod has two): nothing in it to grant
+    if re.search(r'/obj/gen/\w+\.h$|/shim/machine/pcpu(_aux)?\.h$|/stubs\.c$', f):
+        return True  # written by this build, from FreeBSD's .m/.src files and by shims.py and make_stubs()
+    tree = os.path.join(os.path.realpath(env('FBSD_SYS')), '')
+    if os.path.realpath(f).startswith(tree):
+        inner = os.path.realpath(f)[len(tree):]
+        # the tree's COPYRIGHT file (BSD) covers what is FreeBSD's own; contrib/ is other people's and is named one by one:
+        # Concurrency Kit's (BSD) generated header
+        return not inner.startswith('contrib/') or inner == 'contrib/ck/include/gcc/x86_64/ck_f_pr.h'
+    return False
+
+
 def check_licences(objs):
-    """no file the compiler read may say GPL without a choice ("GPL-2.0 OR MIT" is one)"""
+    """no file the compiler read may say GPL without a choice ("GPL-2.0 OR MIT" is one), and none may say nothing"""
     read, bad = set(), []
     for o in objs:
         d = o[:-2] + '.d'
@@ -193,14 +225,16 @@ def check_licences(objs):
             sys.exit(f'{d} missing: cannot tell what {o} was built from')
         read |= {x for x in open(d).read().replace('\\\n', ' ').split() if not x.endswith(':') and os.path.isfile(x)}
     for f in sorted(read):
-        head = open(f, errors='replace').read(6000)
+        head = open(f, errors='replace').read(12000)  # ACPICA's grant begins after 6 KB
         m = re.search(r'SPDX-License-Identifier:[ \t]*([^\n*]*)', head)
         if m and 'GPL' in m[1] and not re.search(r'\sOR\s', m[1], re.I):
             bad.append(f'{f}: {m[1].strip()}')
         elif not m and 'GNU General Public License' in head and 'Permission is hereby granted' not in head and 'Redistribution and use' not in head:
             bad.append(f'{f}: GPL text')
+        elif not GRANTED.search(re.sub(r'[\s*/#]+', ' ', head)) and not no_licence_needed(f, head):
+            bad.append(f'{f}: no licence on it')
     if bad:
-        sys.exit('GPL-only files in the build:\n  ' + '\n  '.join(bad))
+        sys.exit('files in the build that nobody granted us:\n  ' + '\n  '.join(bad))
     return len(read)
 
 
@@ -251,7 +285,7 @@ def drmkmod_jobs(drm, sysdir, obj_root):
                 sys.exit(f'{mod}: {s} not found')
             if mod == 'amd/amdgpu' and ('/display/' in src or s in NOT_CONFIGURED):
                 continue  # P1a: no display core (dc=0); the panel stays on GOP / the NVIDIA proxy
-            if os.path.basename(s) in GPL_ONLY | NOT_BUILT:
+            if os.path.basename(s) in GPL_ONLY | NO_LICENCE | NOT_BUILT:
                 continue
             extra = []
             for v in per.get(s, []):
@@ -262,7 +296,7 @@ def drmkmod_jobs(drm, sysdir, obj_root):
                     extra += ['-include', os.path.join(HERE, FIRST[os.path.basename(s)])]
             jobs.append((mod, edited(src, obj), os.path.join(obj, s[:-2] + '.o'), fl + extra))
         # ours, built like the module they look into
-        for src in {'drm': ['tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c', 'xkpi_apps.c', 'xkpi_bomem.c', 'xkpi_sched.c', 'xkpi_block.c', 'xkpi_wipe.c', 'xkpi_present.c', 'xkpi_sleep.c',
+        for src in {'drm': ['xkpi_drm_os.c', 'tests/selftest_drm.c'], 'amd/amdgpu': ['xkpi_amdgpu.c', 'xkpi_guard.c', 'xkpi_trace.c', 'xkpi_gate.c', 'xkpi_apps.c', 'xkpi_bomem.c', 'xkpi_sched.c', 'xkpi_block.c', 'xkpi_wipe.c', 'xkpi_present.c', 'xkpi_sleep.c',
                                                                          'xkpi_absent.c', 'xkpi_regs_dcn35.c', 'xkpi_regs_dcn21.c',
                                                                          'xkpi_regs_dcn10.c']}.get(mod, []):
             jobs.append((mod, os.path.join(HERE, src), os.path.join(obj, 'x_' + os.path.basename(src)[:-2] + '.o'), fl))
@@ -843,7 +877,7 @@ def main():
     bad = compile_all(ljobs, lambda src: layer_flags(base, sysdir, src) if src else base, 'layer', ldir, njobs)
     report_bad(out, 'layer', bad)
     objs = [o for _, o, _ in ljobs[:1]] + [o for _, _, o, _ in jobs] + [o for _, o, _ in ljobs[1:]]
-    print(f'licences: {check_licences(objs)} files read by the compiler, none of them GPL only')
+    print(f'licences: {check_licences(objs)} files read by the compiler, none GPL only, none without a licence')
     gs = [o for o in objs if re.search(r'%gs(?!:0x100\b)', subprocess.run(['llvm-objdump', '-d', '--no-show-raw-insn', o],
                                                                         capture_output=True, text=True).stdout)]
     if gs:

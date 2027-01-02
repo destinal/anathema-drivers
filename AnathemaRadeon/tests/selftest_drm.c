@@ -7,6 +7,8 @@
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_managed.h>
+#include <linux/cdev.h>
+#undef cdev	/* the header renames Linux's */
 #include <linux/pci.h>
 #include <linux/firmware.h>
 #include "selftest.h"
@@ -50,6 +52,9 @@ st_drm_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	}
 	r = drm_dev_register(&s->drm, 0);
 	ST(r == 0);
+	/* the minor knows the /dev node made for it, and not another minor's (xkpi_drm_os.c) */
+	ST(r != 0 || (s->drm.primary->bsd_device != NULL &&
+	    s->drm.primary->bsd_device == linux_find_cdev("drm", DRM_MAJOR, s->drm.primary->index)->cdev));
 	st_registered = r == 0;
 	return (r);
 }
