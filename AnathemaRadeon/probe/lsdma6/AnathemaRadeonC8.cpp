@@ -13,21 +13,21 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSNumber.h>
 #include <pexpert/pexpert.h>
-#include "../xb/aks.h"
-#include "../../shared/anx_off.h"
+#include "../../xb/aks.h"
+#include "../../../shared/anx_off.h"
 extern "C" {
-#include "../xkpi_c8.h"
+#include "xkpi_c8.h"
 void xb_xnu_init(void);
 int xb_guarded_call(int (*)(void *), void *, int *);
 void xkpi_thread_release(void);
 }
 
 extern "C" {
-#include "radeon_probe.h"
+#include "../radeon_probe.h"
 }
 
-#include "dcn32_log.h"
-#include "version_report.h"
+#include "../dcn32_log.h"
+#include "../version_report.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaRadeonC8: " fmt "\n", ##__VA_ARGS__)
 
@@ -98,7 +98,7 @@ int aper(void *c, uint64_t pos, uint8_t *buf, size_t len)
 	return 0;
 }
 
-#include "xtx_probe.inc"
+#include "../xtx_probe.inc"
 
 // Match the precise observed virtual placement before enabling MMIO decode.
 // No fallback to a different board, adapter or guest layout.

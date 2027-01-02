@@ -3,7 +3,7 @@
  * No character device, user addresses, scheduler, display or system DMA.
  * The driver owns both BOs for the entire boot, including a timeout. */
 #include "amdgpu.h"
-#include "xb/xb.h"
+#include "../../xb/xb.h"
 #include "xkpi_c8.h"
 #include <drm/drm_drv.h>
 #include <drm/drm_managed.h>
