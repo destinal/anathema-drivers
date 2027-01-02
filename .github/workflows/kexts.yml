@@ -37,6 +37,15 @@ jobs:
           persist-credentials: false
       # The Metal source check uses git ls-files --recurse-submodules. Register this checkout without replacing it.
       - run: git -C main submodule init -- tools/m27/kext
+      - name: Linker and emulator for the diskless AnathemaGbE test
+        run: |
+          if ! command -v ld.lld || ! command -v qemu-system-x86_64; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld qemu-system-x86
+          fi
+          clang++ --version
+          ld.lld --version
+          qemu-system-x86_64 --version
       - run: main/tools/ci/kext-host-tests.sh
       # PROPOSAL, not on: a pull request runs every normal test, but of AnathemaWiFi's planted faults only those of the makers it touches
       # (all as soon as it touches anything shared); the full lists run each night. A list left out is printed as NOT RUN, by name.
