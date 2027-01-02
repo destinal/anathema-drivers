@@ -700,6 +700,45 @@ inputs(void)
 	assert(run() == XTX_GUARD_BAD_FB_LOCATION);
 }
 
+/* Compare distinct records that agree on the same inconsistent data.
+ * An edit to valid alone also tests each endpoint independently. */
+static void
+saved_idle(const struct xtx_offscreen_sample *sample)
+{
+	struct xtx_offscreen_sample a = *sample, b = *sample;
+	const uint32_t before = reads;
+
+	a.valid = 2;
+	assert(!xtx_offscreen_stable(&a, sample));
+	assert(!xtx_offscreen_stable(sample, &a));
+#define REFUSE_PAIR(change) do { \
+	a = *sample; \
+	change; \
+	b = a; \
+	assert(!xtx_offscreen_stable(&a, &b)); \
+} while (0)
+	REFUSE_PAIR(a.valid = -1);
+	REFUSE_PAIR(a.memory.boot_fb_bytes = 0);
+	REFUSE_PAIR(a.memory.bar0_bytes = 256 * MIB);
+	REFUSE_PAIR(a.memory.boot_fb = a.memory.bar0);
+	REFUSE_PAIR(a.state.fb_top |= 1u << 24);
+	REFUSE_PAIR(a.state.fb_top = a.state.fb_base);
+	for (unsigned n = 0; n < XTX_PIPES; ++n) {
+		REFUSE_PAIR(a.controls.hubp[n] &= ~1u);
+		REFUSE_PAIR(a.controls.otg[n] |= XTX_OTG_CURRENT);
+		REFUSE_PAIR(a.state.pipe[n].blank = 2);
+		REFUSE_PAIR(a.state.pipe[n].running = 1);
+		REFUSE_PAIR(a.state.pipe[n].timing ^= 1);
+		/* The same TTU setting may persist across two idle captures. */
+		a = *sample;
+		a.controls.hubp[n] ^= XTX_HUBP_TTU_DISABLE;
+		b = a;
+		assert(xtx_offscreen_stable(&a, &b));
+	}
+#undef REFUSE_PAIR
+	assert(reads == before);
+}
+
 /* Replay the C8 memory geometry independently of the display decision.
  * The console here is synthetic and lives on a different adapter. */
 static void
@@ -723,6 +762,7 @@ wide_window(void)
 
 	assert(xtx_offscreen_capture(&b, &io, &memory));
 	assert(xtx_offscreen_stable(&a, &b));
+	saved_idle(&a);
 	for (n = 0; n < XTX_PIPES; ++n) {
 		/* Both captures can be idle despite a changed pipe control. */
 		*hubp(n, XTX_HUBP_CNTL) ^= XTX_HUBP_TTU_DISABLE;

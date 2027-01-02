@@ -462,7 +462,10 @@ still requires an explicit blank request on every plane. Either a current or
 a requested running timing generator prevents a pass. Even when both
 samples independently appear idle, a change in any of the four HUBP or
 OTG control words reports `changed`. An old surface address on a blanked
-pipe may vary without invalidating the observation.
+pipe may vary without invalidating the observation. The comparison checks
+each saved sample against its pipe controls and memory geometry without
+additional register reads. Matching records alone cannot establish when
+or where they were captured.
 An absent APU may mean it has not yet published. Refusals do not establish
 which GPU is active. The probe compares the IOKit addresses against PCI
 configuration for XTX BAR0 and BAR5 and the selected console BAR0. It checks memory

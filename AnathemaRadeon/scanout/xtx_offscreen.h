@@ -34,11 +34,18 @@ xtx_control_issue(const struct xtx_pipe_controls *raw)
 	return 0;
 }
 
+static inline int
+xtx_offscreen_empty_plan(const struct xtx_guard_state *state, const struct xtx_guard_memory *mem)
+{
+	struct xtx_guard_plan plan;
+	return xtx_guard_make_plan(state, mem, &plan) == XTX_GUARD_OK &&
+	    !plan.boot_fb_here && !plan.lit && !plan.keep_bytes && !plan.training_overlap;
+}
+
 static inline const char *
 xtx_offscreen_issue(struct xtx_offscreen_sample *out, const struct xtx_guard_regs *io,
     const struct xtx_guard_memory *mem)
 {
-	struct xtx_guard_plan plan;
 	const struct xtx_pipe_controls empty = { { 0 }, { 0 } };
 	const char *issue;
 
@@ -50,9 +57,7 @@ xtx_offscreen_issue(struct xtx_offscreen_sample *out, const struct xtx_guard_reg
 	if (xtx_guard_observe(io, &out->state, &out->controls) != XTX_GUARD_OK) return "display-unreadable";
 	issue = xtx_control_issue(&out->controls);
 	if (issue) return issue;
-	if (xtx_guard_make_plan(&out->state, mem, &plan) != XTX_GUARD_OK ||
-	    plan.boot_fb_here || plan.lit || plan.keep_bytes || plan.training_overlap)
-		return "unsafe-memory";
+	if (!xtx_offscreen_empty_plan(&out->state, mem)) return "unsafe-memory";
 	out->memory = *mem;
 	out->valid = 1;
 	return (0);
@@ -65,10 +70,28 @@ xtx_offscreen_capture(struct xtx_offscreen_sample *out, const struct xtx_guard_r
 	return (xtx_offscreen_issue(out, io, mem) == 0);
 }
 
+/* Recheck stored data without reading registers. Neither the valid bit
+ * nor a second identical record proves that these fields agree. */
+static inline int
+xtx_offscreen_consistent(const struct xtx_offscreen_sample *s)
+{
+	if (!s || s->valid != 1 || !s->memory.boot_fb_bytes ||
+	    s->memory.bar0_bytes < s->memory.vram_bytes ||
+	    (s->state.fb_base | s->state.fb_top | s->state.fb_offset) > 0xffffffu ||
+	    xtx_control_issue(&s->controls))
+		return 0;
+	for (unsigned n = 0; n < XTX_PIPES; ++n) {
+		const struct xtx_guard_pipe *p = &s->state.pipe[n];
+		if (p->blank != 1 || p->running || p->timing != ((s->controls.hubp[n] >> 4) & 15u))
+			return 0;
+	}
+	return xtx_offscreen_empty_plan(&s->state, &s->memory);
+}
+
 static inline int
 xtx_offscreen_stable(const struct xtx_offscreen_sample *a, const struct xtx_offscreen_sample *b)
 {
-	if (!a || !b || a == b || !a->valid || !b->valid) return 0;
+	if (a == b || !xtx_offscreen_consistent(a) || !xtx_offscreen_consistent(b)) return 0;
 	/* Two idle samples can disagree on TTU disable or other control
 	 * bits outside the decoded route. Ignore stale surfaces as before. */
 	for (unsigned n = 0; n < XTX_PIPES; ++n)

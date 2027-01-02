@@ -100,23 +100,13 @@ xtx_blank_matches(const struct xtx_blank_record *r, const struct xtx_memory_reco
 	if (!r || !m) return 0;
 	const struct xtx_blank_snapshot *d = &r->display;
 	const struct xtx_offscreen_sample *s = &m->sample;
-	struct xtx_guard_plan plan;
 	if (r->session != m->session || r->device != m->device || r->sequence != m->sequence ||
-	    d->owner != m->owner || d->epoch != m->epoch || d->desktop_owner != m->desktop_owner ||
-	    s->valid != 1 || !s->memory.boot_fb_bytes || s->memory.bar0_bytes < s->memory.vram_bytes ||
-	    (s->state.fb_base | s->state.fb_top | s->state.fb_offset) > 0xffffffu)
+	    d->owner != m->owner || d->epoch != m->epoch || d->desktop_owner != m->desktop_owner)
 		return 0;
-	/* Recheck the decoded fields against the original raw pipe words.
-	 * An old valid bit, even on two identical records, is insufficient. */
-	for (unsigned n = 0; n < XTX_PIPES; ++n) {
-		const struct xtx_guard_pipe *p = &s->state.pipe[n];
-		if (d->controls.hubp[n] != s->controls.hubp[n] || d->controls.otg[n] != s->controls.otg[n] ||
-		    p->blank != 1 || p->running || p->timing != ((s->controls.hubp[n] >> 4) & 15u))
+	for (unsigned n = 0; n < XTX_PIPES; ++n)
+		if (d->controls.hubp[n] != s->controls.hubp[n] || d->controls.otg[n] != s->controls.otg[n])
 			return 0;
-	}
-	return !xtx_control_issue(&s->controls) &&
-	    xtx_guard_make_plan(&s->state, &s->memory, &plan) == XTX_GUARD_OK &&
-	    !plan.boot_fb_here && !plan.lit && !plan.keep_bytes && !plan.training_overlap;
+	return xtx_offscreen_consistent(s);
 }
 
 /* The initial missing request is an offscreen refusal. Match the two
