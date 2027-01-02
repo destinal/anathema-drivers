@@ -67,8 +67,8 @@ int main() {
     { Chip c(0xc802, 0x0003); HushedWake h; unsigned n = c.writes; h.hush(c); h.giveBack(c); assert(!h.reg && c.writes == n); }   // off: stays off
     { Chip c(0xc802, 0x0103); HushedWake h; h.hush(c); c.there = false; unsigned n = c.writes; h.giveBack(c); assert(c.writes == n && !h.reg); }
 
-    { EarlyWakes e; assert(!e.ended(true, 1) && !e.ended(true, 5) && e.ended(true, 3) && e.given && !e.ended(true, 0) && e.given); }
-    { EarlyWakes e; assert(!e.ended(true, 1) && !e.ended(true, 1) && !e.ended(true, 6) && !e.ended(true, 1) && !e.ended(true, 1) && !e.given); }
+    { EarlyWakes e; assert(!e.ended(true, 1) && !e.ended(true, 2) && e.ended(true, 2) && e.given && !e.ended(true, 0) && e.given); }
+    { EarlyWakes e; assert(!e.ended(true, 1) && !e.ended(true, 1) && !e.ended(true, 3) && !e.ended(true, 1) && !e.ended(true, 1) && !e.given); }
     { EarlyWakes e; assert(!e.ended(true, 1) && !e.ended(true, 1) && !e.ended(false, 1) && !e.ended(true, 1) && !e.given); }
     { EarlyWakes e; for (int i = 0; i < 9; i++) assert(!e.ended(true, -5)); assert(!e.given); }          // the clock was set
     for (int i = 0; i <= kWakeRefused; i++) assert(*usbWakeText((UsbWake)i));

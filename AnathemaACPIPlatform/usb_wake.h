@@ -89,10 +89,10 @@ struct HushedWake {
 };
 
 // Boards exist whose USB controllers report a wake as soon as the machine sleeps. Three sleeps in a row that such a report
-// ended within seconds (the firmware's way up counted in): that controller is left alone until the next start. One or two
-// can be somebody trying the keyboard.
+// ended at once: that controller is left alone until the next start. The limit is short on purpose: with 5 s somebody trying
+// the keyboard three times lost it (seen in the VM).
 struct EarlyWakes {
-    enum { kSoon = 5, kMost = 3 };
+    enum { kSoon = 2, kMost = 3 };
     int early = 0;
     bool given = false;         // given up
     // after a sleep for which it was armed; true: the moment to give up
