@@ -337,6 +337,36 @@ Use the default fetch to add it to the same source directory.
     tests/fetch_sources.sh SRC
     tests/run.sh SRC OUT
 
+### Runtime policy before PSP startup
+
+The chip test build also produces `psp-policy`. It gives the offline
+decoder and the linked PSP 13.0.0 software initializer the same synthetic
+directory. The test deliberately refuses the first buffer allocation
+after the lookups, expects `-ENOMEM` there and checks all ten empty
+cleanup slots. It runs without firmware files or hardware initialization.
+
+Run `psp-policy unknown` for the status word 0x40000000 and missing boot
+record observed on one Navi 31 C8. The linked code sets the enable flag
+and requests training. The decoder flags an unknown status.
+`unknown-gecc` adds a boot record with only GECC set. The request stays
+clear on a fresh device. The other fresh cases are `no-boot`,
+`zero-boot`, `gecc`, `two-stage`, `disabled`, `error` and `unknown-boot`.
+
+`psp-policy replay` repeats software initialization and cleanup on the
+same simulated device, rebuilding the directory for each call.
+
+| Case | Boot record | Linked mask | Training request |
+| --- | --- | ---: | ---: |
+| `gecc` | 1 | 1 | 0 |
+| `unknown` | absent | 1 | 1 |
+| `zero-boot` | 0 | 0 | 1 |
+
+On this pinned revision the second call retains the first mask. The
+third reads a zero mask and retains the second request. Run `unknown`
+and `zero-boot` separately to see a zero mask on both and a request only
+on the first. These observations describe software fields. They establish
+neither a valid hardware policy nor execution of memory training.
+
 ### PSP startup observations on the host
 
 The chip test build also produces `psp-test`. Run it with one of `alloc`,

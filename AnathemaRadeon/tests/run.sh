@@ -172,6 +172,11 @@ rm -f "$out"/*.failed "$out"/*.voided "$out"/*.again
   voided always onlyonce
   [ -e "$out/always.failed" ] && [ ! -e "$out/onlyonce.failed" ] && [ -e "$out/always.void2.log" ]
 ) >"$out/voidrule.txt" 2>&1 || { cat "$out/voidrule.txt"; echo "the rule for void runs is broken"; exit 1; }
+echo "== PSP 13.0.0 runtime policy in RAM, before the first buffer allocation"
+for policy in unknown unknown-gecc no-boot zero-boot gecc two-stage disabled error unknown-boot replay; do
+  "$out/chip/psp-policy" "$policy"
+done
+
 echo "== PSP 13.0.0 boot staging and KM failure cleanup in RAM"
 for stage in kdb spl sys sos pre km alloc toc tmr status; do
   "$out/chip/psp-test" "$stage"
