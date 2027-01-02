@@ -213,11 +213,68 @@ static bool pm_parsed(bool updated)
 	return true;
 }
 
-static bool pm_complete(int rc)
+static bool pm_transferred(void)
 {
-	return !rc && !pm.device.no_hw_access && !unexpected && pm.before == 1 &&
+	return !pm.device.no_hw_access && !unexpected && pm.before == 1 &&
 	    pm.writes == 3 && pm.after == 2 && pm.reply == 1 &&
 	    pm.invalidations == 1 && pm.fresh == 1;
+}
+
+static bool pm_complete(int rc)
+{
+	return !rc && pm_transferred();
+}
+
+static struct pm_buffer board_input;
+static unsigned board_calls;
+static bool expect_board;
+
+static bool pm_raw_ready(void)
+{
+	const struct smu_table_context *t = &combo_smu.smu_table;
+	return pm_placed() && pm_transferred() && !pm.diagnostics &&
+	    t->boot_values.pp_table_id == 3900 && t->driver_pptable == &pm.parsed.table &&
+	    t->driver_table.cpu_addr == pm.driver.data && t->driver_table.size == PM_BYTES &&
+	    t->combo_pptable == pm.combo.data &&
+	    t->power_play_table == pm.combo.data && t->power_play_table_size == sizeof(reply) &&
+	    !memcmp(&pm.incoming, &board_input, sizeof(board_input)) &&
+	    !memcmp(&pm.driver, &board_input, sizeof(pm.driver)) &&
+	    !memcmp(&pm.combo, &board_input, sizeof(pm.combo)) && pm_parsed(true);
+}
+
+/* Refuse the board lookup only after the linked setup has received and
+ * parsed the PMFW bytes. No ROM data is supplied by this test. */
+int __wrap_amdgpu_atombios_get_data_table(struct amdgpu_device *adev, uint32_t index,
+    uint16_t *size, uint8_t *frev, uint8_t *crev, uint8_t **addr)
+{
+	++board_calls;
+	if (!expect_board || board_calls != 1 || adev != &pm.device || adev->scpm_enabled ||
+	    index != 2 || size || frev || crev || !addr || !pm_raw_ready() || !pm_metadata_seeded())
+		unexpected++;
+	return -EINVAL;
+}
+
+/* Two fresh processes offer identical mock data. A successful transfer
+ * does not guarantee a successful setup or published overdrive settings. */
+static int pm_board_case(bool scpm)
+{
+	struct smu_context *smu = &combo_smu;
+	pm.device.scpm_enabled = scpm;
+	pm_make_reply(1);
+	board_input = pm.incoming;
+	pm_seed_metadata();
+	memset(&pm.parsed, 0xa5, sizeof(pm.parsed));
+	pm.previous = pm.reply = 1;
+	CHECK(!unexpected && !board_calls && pm_placed() && pm_metadata(false));
+	expect_board = !scpm;
+	int rc = smu->ppt_funcs->setup_pptable(smu);
+	expect_board = false;
+	CHECK(!unexpected && pm.device.scpm_enabled == scpm && board_calls == !scpm);
+	CHECK(rc == (scpm ? 0 : -EINVAL) && pm_raw_ready());
+	CHECK(scpm ? pm_metadata(true) : pm_metadata_seeded());
+	printf("CPU PMFW: scpm=%u fresh=%u board_calls=%u setup=%d\n",
+	    (unsigned)scpm, pm.fresh, board_calls, rc);
+	return 0;
 }
 
 /* Exercise the low-level API's no-access behavior separately. Some
@@ -293,7 +350,9 @@ static int pm_transfer(u32 previous, u32 reply_code, int expected)
 int main(int argc, char **argv)
 {
 	const bool explicit_failure = argc == 2 && !strcmp(argv[1], "command-failed");
-	if (argc != 1 && !explicit_failure) return 2;
+	const bool refused = argc == 2 && !strcmp(argv[1], "board-refused");
+	const bool skip = argc == 2 && !strcmp(argv[1], "board-skip");
+	if (argc != 1 && !explicit_failure && !refused && !skip) return 2;
 	static u32 segments[8] = {0x16000};
 	static const struct amdgpu_asic_funcs ops = { .invalidate_hdp = pm_invalidate };
 	struct smu_context *smu = &combo_smu;
@@ -332,6 +391,10 @@ int main(int argc, char **argv)
 	memset(&reply.smc_pptable.BoardTable, 0x51, sizeof(reply.smc_pptable.BoardTable));
 	pm_make_reply(0);
 	for (size_t i = sizeof(reply); i < PM_BYTES; ++i) pm.incoming.data[i] = (u8)(i ^ 0x73);
+	if (refused || skip) {
+		CHECK(!pm_board_case(skip));
+		goto cleanup;
+	}
 	CHECK(!pm_transfer(1, 1, 0));
 	CHECK(!pm_suppressed());
 	/* The same bytes are valid again only after a fresh transaction. */
@@ -377,6 +440,7 @@ int main(int argc, char **argv)
 		CHECK(!location.accepted);
 		CHECK(pm_staging_matches());
 	}
+cleanup:
 	mutex_destroy(&smu->message_lock);
 	t->driver_table.mc_address = 0;
 	t->driver_table.cpu_addr = NULL;

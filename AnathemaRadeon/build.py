@@ -483,7 +483,8 @@ def link_pmfw(out, hdir, hbase, cjobs, ren, hobjs):
     subprocess.run(['llvm-objcopy', '--redefine-syms=' + ren, obj], check=True)
     subprocess.run(['clang', '-O1', '-g', '-fno-pic', '-no-pie', '-o', os.path.join(out, 'pmfw'),
                     os.path.join(HERE, 'xb', 'xb_host.c'), obj] + hobjs +
-                   ['-lpthread', '-Wl,--wrap=amdgpu_device_rreg,--wrap=amdgpu_device_wreg'], check=True)
+                   ['-lpthread', '-Wl,--wrap=amdgpu_device_rreg,--wrap=amdgpu_device_wreg',
+                    '-Wl,--wrap=amdgpu_atombios_get_data_table'], check=True)
 
 
 def link_discovery(out, hdir, hbase, cjobs, ren, hobjs):

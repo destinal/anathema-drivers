@@ -74,6 +74,8 @@ python3 -I "$R/build.py" --twin-mistakes "$out/chip"
 echo "== SMU 13.0.0 combo-table mailbox (CPU only)"
 "$out/chip/pmfw"
 "$out/chip/pmfw" command-failed
+"$out/chip/pmfw" board-refused
+"$out/chip/pmfw" board-skip
 
 echo "== the same programs in a Mac without the chip"
 bash "$T/cez/run_nochip.sh" "$DRMKMOD" "$out/nochip"
