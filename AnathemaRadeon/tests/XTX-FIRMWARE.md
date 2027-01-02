@@ -102,6 +102,29 @@ changes one byte in each image in turn. Each failed intake must expose
 zero loans and free every allocation. An unchanged reload must succeed.
 The test does not modify the supplied files or contact a GPU.
 
+The optional check compares three header fields with values recorded
+from one RX 7900 XTX (1002:744c revision C8, subsystem 1eae:7901) on
+Fedora. Two captures using AMDGPU_INFO_FW_VERSION on the render node
+for that PCI function agreed. Both used IP instance 0. The names below
+refer to the public amdgpu_drm.h interface.
+
+| Firmware query | Fedora report | Pinned file field |
+|---|---|---|
+| AMDGPU_INFO_FW_SDMA, indices 0 and 1 | Version 0x1b | SDMA v2.0 byte 16 |
+| AMDGPU_INFO_FW_SDMA, indices 0 and 1 | Feature 0x3c | SDMA v2.0 byte 32 |
+| AMDGPU_INFO_FW_SMC, index 0 | Version 0x4e8700 | SMU 2.1 parsed version |
+
+AMDGPU_INFO_HW_IP_COUNT reported two DMA instances. The IP info query for
+instance 0 reported SDMA 6.0, available ring mask 0x3 and indirect buffer
+alignments of 256 bytes for the start and 4 bytes for the size. Querying
+instance 1 separately returned EINVAL. A ring bit and a firmware index
+do not establish an independently queryable IP instance.
+
+These are comparisons with one host. Matching version fields cannot
+identify the exact bytes running on a GPU, prove a power table response
+or establish that an Anathema ring works. The checks apply only to the
+pinned files in this optional test. They impose no driver version policy.
+
 Overlapping loans have distinct addresses. Release each loan exactly once
 with its original name, address and size. The interface cannot distinguish
 a stale release after an address has been reused. The test covers the

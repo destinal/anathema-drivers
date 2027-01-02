@@ -140,13 +140,15 @@ struct ChipLock {
 
 // Gen7 hangs the machine when two CPUs access registers of one cache line at the same moment (i915: intel_uncore.h,
 // intel_de.h). The cursor, a mode set and the interrupt run on different CPUs, so one lock serializes them all.
+// A panic: one processor is left, and one of those that were stopped may hold the lock. Never set back
+volatile bool gPanic;
 struct RegLock {
 	Intel *in;
 	IOInterruptState st;
 	bool took;
 	explicit RegLock(FBHW *h) : in(I(h) ? I(h)->lead : nullptr), st(0), took(false)
 	{
-		if (!in || !in->lock || in->owner == current_thread()) return;
+		if (gPanic || !in || !in->lock || in->owner == current_thread()) return;
 		st = IOSimpleLockLockDisableInterrupt(in->lock);
 		in->owner = current_thread();
 		took = true;
@@ -1015,6 +1017,19 @@ void intelFlipHome(FBHW *h, bool program)
 	IOLockUnlock(in->flipLock);
 }
 
+// Panic context. The flip's own state may be half changed under another processor's lock: only the register says what is shown
+bool intelPanicHome(FBHW *h)
+{
+	Intel *in = I(h);
+	if (!in) return false;
+	gPanic = true;
+	if (!planeRuns(h)) return false;
+	const uint32_t r = PLANE_SURF + pipeOff(h->pipe), home = in->flip.n ? in->flip.home : (uint32_t)h->surfOffset, is = rd32(h, r);
+	if (is == 0xffffffffu) return false;             // no chip
+	if ((is ^ home) & ~0xfffu) planeSet(h, home);
+	return !((rd32(h, r) ^ home) & ~0xfffu);
+}
+
 void intelFlipCheck(FBHW *h)
 {
 	Intel *in = I(h);
@@ -1042,6 +1057,16 @@ IOMemoryDescriptor *intelFlipMemory(FBHW *h)
 }
 
 uint64_t intelFlipHanded(FBHW *h) { return I(h) ? I(h)->flipHanded : 0; }
+// one of the pipe's screens is what was asked for last
+bool intelFlipped(FBHW *h)
+{
+	Intel *in = I(h);
+	if (!in || !in->flipLock) return false;
+	IOLockLock(in->flipLock);
+	const bool ours = in->flip.n && in->flip.front >= 0;
+	IOLockUnlock(in->flipLock);
+	return ours;
+}
 uint64_t intelFlipFrames(FBHW *h) { return I(h) ? I(h)->flip.seq + I(h)->copied : 0; }
 
 // The accelerator has copied a frame that show() declined into what intelFlipMemory gave: that is what has to be on the screen
@@ -1289,7 +1314,7 @@ bool intelWake(FBHW *h, bool lit)
 	if (in) othersMemory(h);
 	if (lit || !in) return intelPower(h, true);
 	// macOS and the programs run on in a dark wake and draw: the memory has to be there. The output is for the display's own wake
-	if (!in->setsModes) return h->staysLit || idRest(&in->d);
+	if (!in->setsModes) return h->staysLit || idRest(&in->d) || idShows(&in->d);     // one that doesn't go off has its power: its interrupts are wanted
 	memoryBack(h);
 	return intelPower(h, false);
 }
@@ -1312,6 +1337,14 @@ uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000
 bool intelLooking(FBHW *h) { return I(h) && I(h)->lead->asking; }
 bool intelIrqCheck(FBHW *h) { if (intelLooking(h)) return false; ChipLock c(h); RegLock l(h); return I(h) && idIrqCheck(&I(h)->d); }
 const char *intelGoneNews(FBHW *h) { if (intelLooking(h)) return nullptr; ChipLock c(h); RegLock l(h); return I(h) ? idGoneNews(&I(h)->d) : nullptr; }
+uint32_t intelNobody(FBHW *h, uint32_t *bits, uint32_t *all)
+{
+	if (!I(h) || I(h)->lead != I(h)) return 0;             // the chip counts for all its outputs: one of them tells it
+	const IDChip *c = idChip(&I(h)->d);
+	*bits = c->nobodyBits;
+	*all = c->irqs;
+	return c->nobody;
+}
 uint32_t intelDry(FBHW *h) { return I(h) ? I(h)->d.dry : 0; }
 const uint32_t *intelIrqSaw(FBHW *h) { return idChip(&I(h)->d)->irqSaw; }
 
@@ -1669,7 +1702,9 @@ int intelColour(FBHW *h, const AnaRamp *t, bool all)
 	if (t) I(h)->colourNone = false;
 	return r;
 }
-PanelIO intelPanelIO(FBHW *h) { return PanelIO{h, ioRd, ioWr}; }
+static uint32_t rawRd(void *c, uint32_t r) { return rd32((FBHW *)c, r); }
+static void rawWr(void *c, uint32_t r, uint32_t v) { wr32((FBHW *)c, r, v); }
+PanelIO intelPanelIO(FBHW *h, bool panic) { return panic ? PanelIO{h, rawRd, rawWr} : PanelIO{h, ioRd, ioWr}; }
 
 void intelStop(FBHW *h)
 {

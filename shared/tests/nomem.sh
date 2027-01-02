@@ -30,7 +30,7 @@ for n in "${@:-usbconsole usbmap cppc acpiplatform hsw}"; do for n in $n; do
   sed -nE 's/^#include <([^>]*\/[^>]*)>.*/\1/p' "$src" $([ -e "$src.h" ] && echo "$src.h") | while read -r h; do mkdir -p "$O/$n/$(dirname "$h")"; : > "$O/$n/$h"; done
   # the processor's own instructions go (but for cppc.h's question who made it), and an address here is no kernel's
   sed 's/^    __asm__.*cpuid.*/    r[0] = 0x80000008; r[1] = leaf ? 1u << 27 : 0x68747541;/; /__asm__/d; s/< 0xffffff8000000000ull/< 4096/' "$src" > "$O/$n/driver.inc"
-  ${CXX:-clang++} $F -I"$O/$n" -I"$d" -o "$O/$n/t" "nomem_$n.cpp" "${more[@]}"
+  ${CXX:-clang++} $F -I"$O/$n" -I"$d" -o "$O/$n/t" "nomem_$n.cpp" "${more[@]}" || { rc=1; echo "$n: the test DOESN'T COMPILE, nothing was tested"; continue; }
   ASAN_OPTIONS=detect_leaks=0:hard_rss_limit_mb=3000 "$O/$n/t" || { rc=1; echo "$n: FAILED"; }
 done; done
 exit $rc

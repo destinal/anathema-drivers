@@ -47,7 +47,7 @@ static bool bootArg(const char *n, void *v, int size) { uint64_t x; if (!strcmp(
 struct proc; typedef struct vnode *vnode_t; struct vnode_attr { uint64_t va_fileid; uint32_t va_fsid; };
 #define VATTR_INIT(a) (void)0
 #define VATTR_WANTED(a, f) (void)0
-static int proc_self() { return 1; } static bool proc_exiting(int) { return false; } static void proc_rele(int) {} static int proc_selfpid() { return 1; } static int proc_issignal(int, int) { return 0; }
+static int proc_self() { return 1; } static bool proc_exiting(int) { return false; } static void proc_rele(int) {} static int proc_selfpid() { return 1; } static void proc_name(int, char *to, int n) { if (n > 0) { strncpy(to, "a program", n - 1); to[n - 1] = 0; } } static int proc_issignal(int, int) { return 0; }
 static int kauth_cred_get() { return 0; } static int kauth_cred_getuid(int) { return 501; } static int kauth_cred_getruid(int) { return 501; } static int kauth_cred_getsvuid(int) { return 501; }
 static int vnode_getattr(vnode_t, vnode_attr *, void *) { return 1; } static void *vfs_context_current() { return nullptr; } static void vnode_put(vnode_t) {}
 #define cs_get_cdhash(p) ((uint8_t *)nullptr)

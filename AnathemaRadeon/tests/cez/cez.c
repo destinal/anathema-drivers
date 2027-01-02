@@ -1,8 +1,15 @@
 /* SPDX-License-Identifier: MIT */
 /* The pretend Cezanne's registers, memory and page tables, interrupt ring, security processor (PSP) and power controller (SMU).
- * The command processors are in cez_cp.c. File names in comments are amdgpu's, all MIT-licensed. */
+ * The command processors are in cez_cp.c, the display in cez_dcn.c. File names in comments are amdgpu's, all MIT-licensed. */
 #define CEZ_REG_TABLE
+#include <stddef.h>
 #include "cez_int.h"
+#ifdef CEZ_MUTANTS
+#include "cez_dcn_mutants.h"
+#define M(x) (cez_mutant == MUT_##x)
+#else
+#define M(x) 0
+#endif
 
 #define HUB(p) { p##_MC_VM_FB_LOCATION_BASE, p##_MC_VM_FB_LOCATION_TOP, p##_MC_VM_FB_OFFSET, p##_MC_VM_SYSTEM_APERTURE_LOW_ADDR, \
 	p##_MC_VM_SYSTEM_APERTURE_HIGH_ADDR, p##_MC_VM_MX_L1_TLB_CNTL, p##_VM_CONTEXT0_CNTL, p##_VM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32, \
@@ -11,17 +18,67 @@
 	p##_VM_L2_PROTECTION_FAULT_ADDR_LO32, p##_VM_L2_PROTECTION_FAULT_ADDR_HI32 }
 const struct hub cez_hubs[2] = { HUB(GC), HUB(MMHUB) };
 
+/* the text without its numbers; those inside names (OTG0_OTG_CONTROL) stay, so that each register is a kind of its own */
+static void
+kind_key(const char *s, char *key)
+{
+	int name = 0;
+
+	while (*s) {
+		if (!name && *s >= '0' && *s <= '9' && !M(KIND_BY_NUMBER)) {
+			s += s[0] == '0' && s[1] == 'x' ? 2 : 0;
+			s += strspn(s, "0123456789abcdef");
+			*key++ = '#';
+			continue;
+		}
+		name = (*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') || *s == '_';
+		*key++ = *s++;
+	}
+	*key = 0;
+}
+
 void
 cez_err(struct cez *c, const char *fmt, ...)
 {
-	char s[300];
+	char s[300], key[300];
+	unsigned int i;
 	va_list ap;
 
-	c->st.errors++;
 	va_start(ap, fmt);
 	vsnprintf(s, sizeof(s), fmt, ap);
 	va_end(ap);
+	if (c->main != NULL) {	/* pipe 1 runs pipe 0's code */
+		static const char *const unit[] = { "OTG0_", "HUBP0_", "HUBPREQ0_", "HUBPRET0_" };
+		char *p;
+
+		for (i = 0; i < 4; i++)
+			if ((p = strstr(s, unit[i])) != NULL)
+				p[strlen(unit[i]) - 2] = '1';
+		cez_err(c->main, "pipe 1: %s", s);
+		return;
+	}
+	kind_key(s, key);
+	for (i = 0; i < c->st.kinds && strcmp(c->kind[i].key, key) != 0 && !M(ONE_KIND); i++)
+		;
+	if (i == KINDS)		/* the last one takes all that have no room */
+		i--;
+	if (i == c->st.kinds) {
+		c->st.kinds++;
+		snprintf(c->kind[i].key, sizeof(key), "%s", key);
+		snprintf(c->kind[i].first, sizeof(c->kind[i].first), "%s%s", i == KINDS - 1 ? "(and other kinds) " : "", s);
+	}
+	c->st.errors++;
+	c->st.same = ++c->kind[i].n;
 	c->op.error(c->ctx, s);
+}
+
+unsigned int
+cez_complaint(struct cez *c, unsigned int i, const char **first)
+{
+	if (i >= c->st.kinds)
+		return (0);
+	*first = c->kind[i].first;
+	return (c->kind[i].n);
 }
 
 const char *
@@ -462,6 +519,10 @@ cez_rreg(struct cez *c, uint32_t reg)
 
 	if (!usable(c, reg, "read"))
 		return (0xffffffff);
+	if (c->blk[reg] == B_DCN + 1 || c->blk[reg] == B_DPCS + 1)
+		return (cez_dcn_read(c, reg));
+	if (c->blk[reg] == B_CLK + 1)
+		return (cez_clk_read(c, reg));
 	if ((b = banked(c, reg)) != NULL)
 		return (*b);
 	switch (reg) {
@@ -558,8 +619,12 @@ cez_wreg(struct cez *c, uint32_t reg, uint32_t v)
 		return;
 	if (!c->blk[reg])
 		return;
-	if (c->blk[reg] == B_DCN + 1) {
-		cez_err(c, "write to the display: %s = %#x", cez_reg_name(reg), v);
+	if (c->blk[reg] == B_DCN + 1 || c->blk[reg] == B_DPCS + 1) {
+		c->st.writes += (unsigned int)cez_dcn_write(c, reg, v);
+		return;
+	}
+	if (c->blk[reg] == B_CLK + 1) {	/* rn_clk_mgr.c only reads them; a clock is changed by a message */
+		cez_err(c, "write to a clock: %s = %#x", cez_reg_name(reg), v);
 		return;
 	}
 	if (reg != NBIO_MM_INDEX && reg != NBIO_MM_INDEX_HI && reg != NBIO_PCIE_INDEX2)
@@ -630,13 +695,13 @@ cez_wreg(struct cez *c, uint32_t reg, uint32_t v)
 uint32_t
 cez_mmio_read(struct cez *c, uint32_t off)
 {
-	return (c->how & CEZ_GONE ? ~0u : cez_rreg(c, off / 4));
+	return (c->gone ? 0xffffffff : cez_rreg(c, off / 4));
 }
 
 void
 cez_mmio_write(struct cez *c, uint32_t off, uint32_t v)
 {
-	if (!(c->how & CEZ_GONE))
+	if (!c->gone)
 		cez_wreg(c, off / 4, v);
 }
 
@@ -645,7 +710,7 @@ cez_doorbell(struct cez *c, uint32_t off, uint64_t v, int size)
 {
 	uint32_t ih = c->r[OSSSYS_IH_DOORBELL_RPTR];
 
-	if (c->how & CEZ_GONE)
+	if (c->gone)
 		return;
 	if (!(c->r[NBIO_RCC_DOORBELL_APER_EN] & 1))
 		cez_err(c, "doorbell %#x while the aperture is shut", off);
@@ -658,7 +723,97 @@ cez_doorbell(struct cez *c, uint32_t off, uint64_t v, int size)
 	cez_ring_doorbell(c, off, v);
 }
 
-void cez_break(struct cez *c, unsigned int how) { c->how = how; }
+void
+cez_break(struct cez *c, unsigned int how)
+{
+	if ((c->how ^ how) & CEZ_GONE)
+		c->gone = (how & CEZ_GONE) != 0;	/* the panel's switch gone= sets the same */
+	c->how = how;
+}
+
+/* ---- the state written down and read back ----
+ * Both struct cez (the second is display pipe 1) as they lie in memory, so a new member is in it by itself. The pointers are left out: cez_new has set the
+ * first chip's, the rest is made anew from numbers. All times in it are now_ns's, so whatever is under way goes on where it was, if that clock does. */
+
+struct cez_head { uint32_t magic, size; uint8_t two, there[NRING]; };
+
+static void
+no_pointers(struct cez *c)
+{
+	int i;
+
+	memset(&c->op, 0, sizeof(c->op));
+	c->ctx = NULL;
+	c->vram = NULL;
+	c->main = NULL;
+	for (i = 0; i < NRING; i++) {
+		c->ring[i].name = NULL;
+		c->ring[i].hq = NULL;
+	}
+}
+
+size_t cez_state_size(void) { return (sizeof(struct cez_head) + 2 * sizeof(struct cez)); }
+
+void
+cez_save(const struct cez *c, void *to)
+{
+	struct cez_head h;
+	struct cez *t = malloc(2 * sizeof(*t));
+	int i;
+
+	memset(&h, 0, sizeof(h));
+	h.magic = 0x325a4543;	/* "CEZ2" */
+	h.size = sizeof(struct cez);
+	h.two = c[1].main != NULL;
+	for (i = 0; i < NRING; i++)
+		h.there[i] = c->ring[i].name != NULL;
+	memcpy(t, c, 2 * sizeof(*t));
+	no_pointers(&t[0]);
+	no_pointers(&t[1]);
+	memcpy(to, &h, sizeof(h));
+	memcpy((uint8_t *)to + sizeof(h), t, 2 * sizeof(*t));
+	free(t);
+}
+
+const char *
+cez_load(struct cez *c, const void *from)
+{
+	struct cez_head h;
+	struct cez_ops op = c->op;
+	void *ctx = c->ctx;
+	uint8_t *vram = c->vram;
+	uint64_t fb_pa = c->fb_pa;
+	int i, k;
+
+	memcpy(&h, from, sizeof(h));
+	if (h.magic != 0x325a4543 || h.size != sizeof(struct cez))
+		return ("the state of another model");
+	memcpy(c, (const uint8_t *)from + sizeof(h), 2 * sizeof(*c));
+	no_pointers(&c[0]);	/* what was saved there is nothing to follow */
+	no_pointers(&c[1]);
+	if (c->fb_pa != fb_pa)
+		return ("the card's memory was at another address");
+	for (k = 0; k <= !!h.two; k++) {
+		c[k].op = op;
+		c[k].ctx = ctx;
+		c[k].vram = vram;
+	}
+	if (h.two)
+		c[1].main = c;
+	for (i = 0; i < NRING; i++) {
+		struct ring *r = &c->ring[i];
+
+		if (!h.there[i])
+			continue;
+		if (r->me < 0 || r->me > 3 || r->pipe < 0 || r->pipe > 3 || r->q < 0 || r->q > 7 || r->depth < 0 || r->depth > IBDEPTH ||
+		    r->type != (i == 0 ? R_GFX : i == NRING - 1 ? R_SDMA : R_COMPUTE))
+			return ("a ring that cannot be");
+		r->name = i == 0 ? "graphics" : i == NRING - 1 ? "copy" : r->me == 2 ? "kernel queue" : "compute";
+		if (r->type == R_COMPUTE)
+			r->hq = &c->hq[r->me][r->pipe][r->q];
+	}
+	return (NULL);
+}
 const struct cez_stats *cez_stats(struct cez *c) { return (&c->st); }
 
 /* ---- what the BIOS leaves ---- */
@@ -749,6 +904,8 @@ power_on(struct cez *c)
 	c->blk[0x16a25] = c->blk[0x16a26] = B_SMUIO + 1;	/* GOLDEN_TSC_COUNT_*_Renoir: named in gfx_v9_0.c only */
 	c->blk[0x161b9] = c->blk[0x161ba] = B_MP + 1;	/* MP0_MISC_CGTT_CTRL0, _LIGHT_SLEEP_CTRL: named in soc15.c only */
 	c->off[B_SDMA0] = 1;
+	c->r[CLK_CLK1_CLK0_BYPASS_CNTL] = c->r[CLK_CLK1_CLK1_BYPASS_CNTL] = c->r[CLK_CLK1_CLK3_BYPASS_CNTL] = 3;	/* as the real chip after its firmware */
+	c->r[CLK_CLK1_CLK2_BYPASS_CNTL] = c->r[CLK_CLK1_CLK3_DS_CNTL] = 4;
 	c->r[NBIO_RCC_CONFIG_MEMSIZE] = CEZ_VRAM >> 20;
 	c->r[NBIO_BIOS_SCRATCH_7] = 1 << 9;		/* the BIOS has set the chip up */
 	c->r[MP_MP0_SMN_C2PMSG_33] = 0x80000000;	/* the BIOS has finished */
@@ -763,38 +920,50 @@ power_on(struct cez *c)
 	c->r[GC_GB_ADDR_CONFIG] = 0x24000042;
 	for (i = 0; i < 18; i++)
 		c->r[cez_hubs[0].sem + i] = c->r[cez_hubs[1].sem + i] = 1;
-	/* the firmware's picture: pipe 0 shows 1920x1080 from the start of the carve-out, the others are blank */
-	c->r[DCN_OTG0_OTG_CONTROL] = 1;
-	c->r[DCN_HUBP1_DCHUBP_CNTL] = c->r[DCN_HUBP2_DCHUBP_CNTL] = c->r[DCN_HUBP3_DCHUBP_CNTL] = 1;
-	c->r[DCN_HUBP0_DCSURF_SURFACE_CONFIG] = 8;
-	c->r[DCN_HUBP0_DCSURF_PRI_VIEWPORT_DIMENSION] = 1080 << 16 | 1920;
-	c->r[DCN_HUBPREQ0_DCSURF_SURFACE_PITCH] = 1919;
-	c->r[DCN_HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH] = 0xf4;
 	discovery(c);
 }
 
 struct cez *
 cez_new(const struct cez_ops *ops, void *ctx, uint8_t *vram, uint64_t fb_pa)
 {
-	struct cez *c = calloc(1, sizeof(*c));
+	struct cez *c = calloc(2, sizeof(*c));	/* the second for display pipe 1 */
 
 	c->op = *ops;
 	c->ctx = ctx;
 	c->vram = vram;
 	c->fb_pa = fb_pa;
 	power_on(c);
+	cez_out_new(c);
+	cez_dcn_start(c, 0);
 	return (c);
 }
 
 void
 cez_power_lost(struct cez *c)
 {
-	struct cez *n = cez_new(&c->op, c->ctx, c->vram, c->fb_pa);
-
-	n->st = c->st;
-	n->how = c->how;
+	cez_reset(c, 1);
 	if (c->how & CEZ_NO_POST)
-		n->r[NBIO_BIOS_SCRATCH_7] = 0;
-	*c = *n;
-	free(n);
+		c->r[NBIO_BIOS_SCRATCH_7] = 0;
+}
+
+void
+cez_reset(struct cez *c, int slept)
+{
+	memset(c->r, 0, offsetof(struct cez, how) - offsetof(struct cez, r));	/* registers, rings, page table cache, processors */
+	c->st.hung = 0;
+	power_on(c);
+	cez_dcn_start(c, (int)c->dcn.set[slept ? P_S3 : P_DARK]);
+	if (slept)
+		cez_dcn_woke(c);
+}
+
+/* PHY B's registers are there only with display pipe 1 (cez_dig.c), the other PHYs' never */
+void
+cez_phy_there(struct cez *c, int there)
+{
+	unsigned int i;
+
+	for (i = 0; i < sizeof(cez_regdefs) / sizeof(cez_regdefs[0]); i++)
+		if (cez_regdefs[i].block == B_DPCS)
+			c->blk[cez_regdefs[i].reg] = there && cez_dig_mine(cez_regdefs[i].reg) ? B_DPCS + 1 : 0;
 }

@@ -111,6 +111,23 @@ int main(void) {
     // Even with a prior successful record in scratch, reading must succeed again.
     fixture(); m.no_window=1; assert(!check());
     fixture(); m.corrupt=1; assert(!check());
+    // Advertise a sixth block just beyond the IP table. Both checksums
+    // still match and all five expected blocks fit before the error.
+    fixture();
+    put(m.table+176+2,6);
+    put(m.table+14,sum(m.table+96,144));
+    exclusions(1,0,0);
+    memset(scratch.block,0,sizeof scratch.block);
+    scratch.count=valid.count;
+    assert(!check() && m.reads==1 && m.status==4 && m.snapshots==5);
+    assert(!scratch.count);
+    for (int i=0; i<5; ++i) {
+        assert(scratch.block[i].hw_id==ids[i]);
+        assert(scratch.block[i].base0==valid.block[i].base0);
+    }
+    char error[64]={0};
+    assert(rp_parse_discovery(buf,sizeof buf,&scratch,error,sizeof error)==-22);
+    assert(!strcmp(error,"ip entry outside the ip table"));
     fixture(); m.reset=1; assert(!check() && m.snapshots==4 && m.status==2);
     fixture(); m.reset=2; assert(!check() && m.snapshots==6 && m.status==4);
     fixture(); m.reset=3; assert(!check() && m.snapshots==4 && m.status==2);

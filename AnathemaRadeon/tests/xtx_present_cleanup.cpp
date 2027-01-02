@@ -9,7 +9,8 @@
 
 using IOByteCount = uint64_t;
 using IOReturn = int;
-enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnNotReady, kIOReturnBadArgument, kIOReturnError };
+enum { kIOReturnSuccess, kIOReturnUnsupported, kIOReturnNotReady, kIOReturnBadArgument, kIOReturnError,
+    kIOReturnNotFound, kIOReturnAborted };
 enum { PAGE_SIZE = 4096, kIODirectionOut = 1, kIOMemoryMapperNone = 0 };
 #define IOLog(...) ((void)0)
 
@@ -124,7 +125,8 @@ static bool *presentLock = &locked;
 static void IOLockLock(bool *p) { assert(p == &locked && !locked); locked = true; }
 static void IOLockUnlock(bool *p) { assert(p == &locked && locked); locked = false; }
 struct OSSymbol {
-    bool isEqualTo(const char *s) const { return !std::strcmp(s, "AnathemaRadeonPresent"); }
+    const char *name = "AnathemaRadeonPresent";
+    bool isEqualTo(const char *s) const { return !std::strcmp(s, name); }
 };
 struct IOService {
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) {
@@ -134,8 +136,54 @@ struct IOService {
 struct AnathemaRadeon : IOService {
     IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *);
 };
+// The surface twins (twins.h) as the caller sees them; what they do themselves is run_twins.sh's. Without one the frame takes the way above.
+enum { TWINS_SCREEN = 1 };
+static constexpr uint32_t surface = 0x1234;
+static bool haveTwin, twinOld, screenDark;
+static unsigned twinFrames;
+static void twins_dark(int who, bool dark) { assert(who == TWINS_SCREEN); screenDark = dark; }
+static bool twins_missed(uint32_t sid) { assert(sid == surface); return haveTwin; }
+static bool twins_present(uint32_t sid, uint32_t row, uint32_t w, uint32_t h, uint64_t to, int *out)
+{
+    assert(locked && sid == surface && row == 20 && w == 5 && h == 1 && to == 0x700000);
+    if (!haveTwin) return false;
+    ++twinFrames;
+    *out = twinOld ? ESTALE : 0;
+    return true;
+}
 IOReturn
 #include "present_call.inc"
+
+// A twin's frame needs none of the surface's pages, an old one is refused and not copied, and without a twin the same call copies
+static void twins()
+{
+    IOMemoryDescriptor md;
+    AnathemaRadeon service;
+    OSSymbol name, twin{"AnathemaRadeonTwin"};
+    auto present = [&] {
+        return service.callPlatformFunction(&name, true, &md,
+            reinterpret_cast<void *>((uint64_t(surface) << 32) | (PAGE_SIZE - 4)),
+            reinterpret_cast<void *>((0x700000ULL << 32) | 20),
+            reinterpret_cast<void *>((1ULL << 32) | 5));
+    };
+    auto tell = [&](uintptr_t what) {
+        return service.callPlatformFunction(&twin, true, reinterpret_cast<void *>(what), reinterpret_cast<void *>(uintptr_t(surface)), nullptr, nullptr);
+    };
+
+    md.base = 2 * PAGE_SIZE;
+    expectedSource = &md;
+    haveTwin = true;
+    assert(present() == kIOReturnSuccess && !locked && !copies && !binds && twinFrames == 1);
+    twinOld = true;
+    assert(present() == kIOReturnAborted && !locked && !copies && !binds && twinFrames == 2);
+    assert(tell('miss') == kIOReturnSuccess);
+    haveTwin = false;
+    assert(tell('miss') == kIOReturnNotFound);
+    assert(present() == kIOReturnSuccess && !locked && copies == 1 && binds == 1 && twinFrames == 2);
+    assert(tell('dark') == kIOReturnSuccess && screenDark);
+    assert(tell('lit ') == kIOReturnSuccess && !screenDark);
+    std::printf("Host presentation twins: shown without a copy, old ones refused, none: copied\n");
+}
 
 static void retention(const char *path)
 {
@@ -148,7 +196,7 @@ static void retention(const char *path)
         copyResult = result;
         expectedSource = &md[i];
         const auto r = service.callPlatformFunction(&name, true, &md[i],
-            reinterpret_cast<void *>(PAGE_SIZE - 4),
+            reinterpret_cast<void *>((uint64_t(surface) << 32) | (PAGE_SIZE - 4)),
             reinterpret_cast<void *>((0x700000ULL << 32) | 20),
             reinterpret_cast<void *>((1ULL << 32) | 5));
         assert(r == want && !locked && !pending && !allocation);
@@ -177,7 +225,8 @@ static void retention(const char *path)
 int main(int argc, char **argv)
 {
     if (argc == 2) {
-        retention(argv[1]);
+        if (!std::strcmp(argv[1], "twins")) twins();
+        else retention(argv[1]);
         return 0;
     }
     constexpr size_t slots = sizeof(sources) / sizeof(sources[0]);

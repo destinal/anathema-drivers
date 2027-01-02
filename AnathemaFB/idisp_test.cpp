@@ -607,6 +607,12 @@ static void testIrq()
 	CHECK(idIrq(&d) == kIDEvHotplug && !s.r[0xC4008] && s.r[0xC4030] == 0x101010 && s.r[0xC400C] == 0xE00000 && d.plugSeen == 2, "hot plug");
 	s.r[0x44008] = 1u << 28; s.r[0xC4008] = 1u << 23; s.r[0xC4030] = 0x121010;
 	CHECK(idIrq(&d) == kIDEvHotplug && d.plugSeen == 10 && !s.r[0xC4008], "hot plug in another socket");
+	// 3D interrupts nobody handles: left on by the firmware, and switched on later by whoever
+	s.r[0x4401C] = 0x1001; s.r[0x4402C] = 0x10;
+	idIrqEnable(&d, true, true);
+	CHECK(!s.r[0x4401C] && !s.r[0x4402C], "the firmware's 3D interrupts stay on");
+	s.r[0x4401C] = 1; s.r[0x4402C] = 0x10;
+	CHECK(idIrq(&d) == 0 && !s.r[0x4401C] && !s.r[0x4402C] && d.nobody == 1 && s.r[0x4400C] == 0x90000001, "a 3D interrupt nobody handles comes again and again");
 	// the 3D driver's part: called with the master bit off, also when only it wants interrupts
 	static uint32_t inGT, masterThen;
 	static Sim *sim;
@@ -656,8 +662,9 @@ static void testIrq()
 	idIrqDisable(&d);
 	CHECK(s.r[0x4400C] == 1u << 31 && s.r[0x44004] == ~0u, "the 3D driver's interrupt went with the display's");
 	CHECK(idIrq(&d) == 0 && inGT == 1 && !masterThen && s.r[0x4400C] == 1u << 31, "%u calls", inGT);
+	s.r[0x4401C] = 0x1001; s.r[0x4402C] = 0x10;
 	idIrqGT(&d, nullptr, nullptr);
-	CHECK(s.r[0x4400C] == 0 && s.r[0x4401C] == 0 && s.r[0x44014] == ~0u && idIrq(&d) == 0 && inGT == 1, "still on");
+	CHECK(s.r[0x4400C] == 0 && s.r[0x4401C] == 0 && !s.r[0x4402C] && s.r[0x44014] == ~0u && idIrq(&d) == 0 && inGT == 1, "still on");
 }
 
 // Gen9's PLL maths only (i915's values; no hardware has run them), and that Gen9 is refused mode sets

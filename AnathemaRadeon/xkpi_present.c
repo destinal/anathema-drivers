@@ -7,6 +7,7 @@
 #include "amdgpu.h"
 #include "amdgpu_ttm.h"
 #include "amdgpu_gart.h"
+#include "amdgpu_res_cursor.h"
 #include <drm/drm_mm.h>
 #include <drm/ttm/ttm_range_manager.h>
 #include <linux/dma-fence.h>
@@ -148,6 +149,144 @@ xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t
 	if (r != 0) {
 		smp_store_release(&present_dev, NULL);
 		printf("AnathemaRadeon: present: copy failed (%d), no more of them\n", r);
+	}
+	return (r);
+}
+
+/* ---- twins: the display server's picture in a buffer of the chip's own, no processor in between (twins.h) ---- */
+
+struct twin {
+	struct amdgpu_bo *bo;	/* a reference; the buffer may move */
+	uint64_t off;
+	int resets;		/* the memory's content doesn't outlive a reset */
+};
+
+int xkpi_gate_buffer(void *cookie, uint64_t va, uint64_t size, struct amdgpu_bo **out, uint64_t *off);	/* xkpi_gate.c */
+
+/* the buffer at a GPU address of the program, a whole screen in the screen's rows. Returns a positive errno */
+int xkpi_twin_get(void *client, uint64_t va, uint64_t size, uint32_t row, void **out);
+int
+xkpi_twin_get(void *client, uint64_t va, uint64_t size, uint32_t row, void **out)
+{
+	struct amdgpu_device *adev = smp_load_acquire(&present_dev);
+	struct twin *t;
+	int r;
+
+	if (adev == NULL)
+		return (ENXIO);
+	va &= AMDGPU_GMC_HOLE_MASK;
+	if (row != panel_row || size < panel_size || (va & (AMDGPU_GPU_PAGE_SIZE - 1)) != 0)
+		return (EINVAL);
+	t = kzalloc(sizeof(*t), GFP_KERNEL);
+	if (t == NULL)
+		return (ENOMEM);
+	t->resets = atomic_read(&adev->gpu_reset_counter);
+	r = xkpi_gate_buffer(client, va, size, &t->bo, &t->off);
+	if (r != 0) {
+		kfree(t);
+		return (r);
+	}
+	*out = t;
+	return (0);
+}
+
+/* a copy that still runs is in the buffer's reservation object: TTM waits for it before the memory goes to anybody */
+void xkpi_twin_put(void *cookie);
+void
+xkpi_twin_put(void *cookie)
+{
+	struct twin *t = cookie;
+
+	drm_gem_object_put(&t->bo->tbo.base);
+	kfree(t);
+}
+
+/* bo reserved, nothing of the chip's under way in it. *fence: the last copy's, also after an error if one was handed over */
+static int
+twin_submit(struct amdgpu_device *adev, struct twin *t, uint64_t to, struct dma_fence **fence)
+{
+	struct amdgpu_bo *bo = t->bo;
+	struct amdgpu_res_cursor cur;
+	uint64_t done = 0, base;
+	int r;
+
+	r = dma_resv_reserve_fences(bo->tbo.base.resv, 1);
+	if (r == 0 && bo->tbo.resource->mem_type == TTM_PL_TT)
+		r = amdgpu_ttm_alloc_gart(&bo->tbo);
+	if (r != 0)
+		return (ENOMEM);
+	if (bo->tbo.resource->mem_type == TTM_PL_VRAM)
+		base = adev->gmc.vram_start;
+	else if (bo->tbo.resource->mem_type == TTM_PL_TT && bo->tbo.resource->start != AMDGPU_BO_INVALID_OFFSET)
+		base = adev->gmc.gart_start;
+	else
+		return (EBUSY);		/* moved out for want of memory */
+	mutex_lock(&adev->mman.gtt_window_lock);
+	for (amdgpu_res_first(bo->tbo.resource, t->off, panel_size, &cur); cur.remaining != 0; ) {
+		struct dma_fence *next = NULL;
+		const uint32_t n = (uint32_t)cur.size;
+
+		r = amdgpu_copy_buffer(adev->mman.buffer_funcs_ring, base + cur.start, adev->gmc.vram_start + to + done, n, NULL,
+		    &next, false, false, 0);
+		if (r != 0 || next == NULL) {
+			r = r == -ENOMEM ? ENOMEM : EIO;
+			break;
+		}
+		dma_fence_put(*fence);
+		*fence = next;
+		done += n;
+		amdgpu_res_next(&cur, n);
+	}
+	mutex_unlock(&adev->mman.gtt_window_lock);
+	/* the program's next job draws only once this has read the picture (amdgpu_sync.c: a fence without an owner is always waited for) */
+	if (*fence != NULL)
+		dma_resv_add_fence(bo->tbo.base.resv, *fence, DMA_RESV_USAGE_BOOKKEEP);
+	return (r);
+}
+
+/* Like xkpi_present_copy, out of a twin. Everything the program has handed to the chip for its buffers is over first. EBUSY, ESTALE,
+ * ENOMEM: not this picture; the copy engine is fine. Returns a positive errno. */
+int xkpi_twin_copy(void *cookie, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
+int
+xkpi_twin_copy(void *cookie, uint32_t row, uint32_t w, uint32_t h, uint64_t to)
+{
+	struct amdgpu_device *adev = smp_load_acquire(&present_dev);
+	struct twin *t = cookie;
+	struct dma_resv *resv = t->bo->tbo.base.resv;
+	const unsigned long until = jiffies + HZ / 4;
+	struct dma_fence *fence = NULL;
+	int r;
+
+	if (adev == NULL)
+		return (ENXIO);
+	if (row != panel_row || w != panel_w || h != panel_h || !xkpi_screens_ours(&screens, 0, to))
+		return (EINVAL);
+	for (;;) {
+		const long left = (long)(until - jiffies);
+
+		if (left <= 0 || dma_resv_wait_timeout(resv, DMA_RESV_USAGE_BOOKKEEP, false, left) <= 0)
+			return (EBUSY);
+		if (amdgpu_bo_reserve(t->bo, true) != 0)
+			return (EBUSY);
+		if (dma_resv_test_signaled(resv, DMA_RESV_USAGE_BOOKKEEP))
+			break;
+		amdgpu_bo_unreserve(t->bo);	/* another job came in between */
+	}
+	/* under the reservation: a job the reset ended counts as over, too */
+	r = t->resets != atomic_read(&adev->gpu_reset_counter) ? ESTALE : twin_submit(adev, t, to, &fence);
+	amdgpu_bo_unreserve(t->bo);
+	if (fence != NULL) {
+		const long left = dma_fence_wait_timeout(fence, false, HZ / 2);
+
+		if (left <= 0)
+			r = ETIMEDOUT;
+		else if (fence->error != 0)
+			r = EIO;
+		dma_fence_put(fence);
+	}
+	if (r == ETIMEDOUT || r == EIO) {
+		smp_store_release(&present_dev, NULL);
+		printf("AnathemaRadeon: twin: copy failed (%d), no more of them\n", r);
 	}
 	return (r);
 }

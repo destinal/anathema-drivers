@@ -20,7 +20,7 @@ static int bad;
 typedef int IOReturn;
 typedef uint64_t IOPhysicalAddress;
 typedef int task_t;
-enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnNotReady = 2, kIOReturnError = 3, kIOReturnTimeout = 4, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress5 = 0x24, kIOMapWriteCombineCache = 2, kIODirectionOut = 2, kIODirectionInOut = 3 };
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnNotReady = 2, kIOReturnError = 3, kIOReturnTimeout = 4, kIOReturnAborted = 5, kIOReturnNotFound = 6, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress5 = 0x24, kIOMapWriteCombineCache = 2, kIODirectionOut = 2, kIODirectionInOut = 3 };
 static const task_t TASK_NULL = 0;
 static const uint64_t page_size = 4096;
 static std::string logged;

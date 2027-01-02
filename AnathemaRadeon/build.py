@@ -511,6 +511,8 @@ def host_test(out, chip=False):
         hobjs.append(r)
     stub_o, stubs = make_stubs(hobjs, False, hdir, [x for x in hbase if x != '-w'] + ['-c'])
     hobjs.insert(-1, stub_o)  # before lset_end
+    if chip == 'mistakes':
+        return link_mistakes(out, hdir, hbase, drm, cjobs, ren, hobjs, len(stubs))
     if chip is True:
         link_nbio(out, hdir, hbase, cjobs, ren, hobjs)
     if chip == 'present':
@@ -519,6 +521,7 @@ def host_test(out, chip=False):
         link_psp_test(out, hdir, hbase, cjobs, ren, hobjs)
         link_discovery(out, hdir, hbase, cjobs, ren, hobjs)
         link_pmfw(out, hdir, hbase, cjobs, ren, hobjs)
+        chip_regs(hdir, drm)
         return link_chip(out, hdir, drm, hobjs, len(stubs))
     exe = os.path.join(hdir, 'selftest')
     cc = ['clang', '-O1', '-g', '-fno-pic', '-no-pie', '-I' + os.path.join(HERE, 'xb')]
@@ -593,19 +596,69 @@ def link_psp_test(out, hdir, hbase, cjobs, ren, hobjs):
                     '-Wl,--wrap=amdgpu_bo_create_kernel,--wrap=amdgpu_bo_free_kernel'], check=True)
 
 
-def link_chip(out, hdir, drm, hobjs, nstubs):
-    cez = os.path.join(HERE, 'tests', 'cez')
-    exe = os.path.join(out, 'cez')
-    regs = os.path.join(hdir, 'cez_regs.h')
-    sys.path[:0] = [cez]
+def chip_regs(hdir, drm):
+    sys.path[:0] = [os.path.join(HERE, 'tests', 'cez')]
     import gen_regs
-    gen_regs.write(os.path.join(drm, 'drivers/gpu/drm/amd/include'), regs)
+    gen_regs.write(os.path.join(drm, 'drivers/gpu/drm/amd/include'), os.path.join(hdir, 'cez_regs.h'))
+
+
+def link_chip(out, hdir, drm, hobjs, nstubs, name='cez'):
+    cez = os.path.join(HERE, 'tests', 'cez')
+    exe = os.path.join(out, name)
     rc, txt = run(['clang', '-O1', '-g', '-Wall', '-Wno-unused-function', '-fno-pic', '-no-pie', '-I' + os.path.join(HERE, 'xb'), '-I' + cez, '-I' + HERE, '-I' + hdir,
-                   '-D__user=', '-idirafter', os.path.join(drm, 'include/uapi/drm'),                    '-o', exe] + [os.path.join(cez, f) for f in ('cez.c', 'cez_cp.c', 'cez_host.c', 'cez_vbios.c', 'cez_progs.c', 'cez_test.c')] + hobjs + ['-lpthread', '-Wl,--wrap=dma_fence_init,--wrap=dma_fence_add_callback',
+                   '-D__user=', '-idirafter', os.path.join(drm, 'include/uapi/drm'),                    '-o', exe] + [os.path.join(cez, f) for f in ('cez.c', 'cez_cp.c', 'cez_dcn.c', 'cez_out.c', 'cez_i2c.c', 'cez_two.c', 'cez_dig.c', 'cez_host.c', 'cez_vbios.c', 'cez_progs.c', 'cez_test.c')] + hobjs + ['-lpthread', '-Wl,--wrap=dma_fence_init,--wrap=dma_fence_add_callback',
                    '-Wl,--wrap=xkpi_soft_recovery,--wrap=linux_queue_work_on'])
     if rc:
         sys.exit(txt)
     print(f'chip test: {exe}, {len(hobjs)} objects, {nstubs} panic stubs')
+
+
+# who owns a twin's memory: each of these is a rule taken away, and tests/run.sh says which case of the pretend chip must fail then
+LOOKUP = '		if (o->pid != c->pid || !o->system)\n			continue;\n'
+TWIN_MISTAKES = {
+    'anyprogram': [('xkpi_gate.c', LOOKUP, LOOKUP.replace('o->pid != c->pid || ', ''))],
+    'anyconnection': [('xkpi_gate.c', LOOKUP, LOOKUP.replace(' || !o->system', ''))],
+    'anybody': [('xkpi_gate.c', '	if (!c->system)\n		return (EPERM);\n	if (size == 0 || va + size < va)', '	if (size == 0 || va + size < va)')],
+    'pastend': [('xkpi_gate.c', ' && (va + size - 1) / AMDGPU_GPU_PAGE_SIZE <= m->last)', ')')],
+    'noreference': [('xkpi_gate.c', '				drm_gem_object_get(&bo->tbo.base);\n				*out = bo;', '				*out = bo;'),
+                    ('xkpi_present.c', '	drm_gem_object_put(&t->bo->tbo.base);\n	kfree(t);', '	kfree(t);')],
+    'nofence': [('xkpi_present.c', '	if (*fence != NULL)\n		dma_resv_add_fence(', '	if (0)\n		dma_resv_add_fence(')],
+    # a job that hung is cut off, and its program isn't told
+    'nottold': [('xkpi_sched.c', '		dma_fence_set_error(fence, -ENODATA);	/* the scheduler has', '		(void)0;	/* the scheduler has')],
+    # the buffer found last is remembered by program and address
+    'remembered': [('xkpi_gate.c', '	mutex_lock(&clients_lock);\n	list_for_each_entry(o, &clients, all) {\n		struct amdgpu_vm *vm',
+                    '	static struct { struct amdgpu_bo *bo; uint64_t va, off; int pid; } last;\n\n'
+                    '	if (last.bo != NULL && last.va == va && last.pid == c->pid) {\n'
+                    '		drm_gem_object_get(&last.bo->tbo.base);\n		*out = last.bo;\n		*off = last.off;\n		return (0);\n	}\n'
+                    '	mutex_lock(&clients_lock);\n	list_for_each_entry(o, &clients, all) {\n		struct amdgpu_vm *vm'),
+                   ('xkpi_gate.c', '				*off = at;\n				r = 0;',
+                    '				*off = at;\n				last.bo = bo, last.va = va, last.off = at, last.pid = c->pid;\n				r = 0;')],
+}
+
+
+def link_mistakes(out, hdir, hbase, drm, cjobs, ren, hobjs, nstubs):
+    """One pretend chip per entry of TWIN_MISTAKES: out/mistake-NAME, the files of the entry compiled with the mistake in them."""
+    def one(name):
+        linked, edits = list(hobjs), {}
+        for f, old, new in TWIN_MISTAKES[name]:
+            text = edits.get(f) or open(os.path.join(HERE, f)).read()
+            if text.count(old) != 1:
+                sys.exit(f'mistake {name}: {f} has its text {text.count(old)} times, not once')
+            edits[f] = text.replace(old, new)
+        for f, text in edits.items():
+            (src, old, extra), = (j for j in cjobs if os.path.basename(j[0]) == f)
+            d = os.path.join(hdir, 'mistake-' + name)
+            os.makedirs(d, exist_ok=True)
+            open(os.path.join(d, f), 'w').write(text)
+            obj = os.path.join(d, f[:-2] + '.o')
+            subprocess.run(hbase + extra + ['-iquote', os.path.dirname(src), os.path.join(d, f), '-o', obj], check=True)
+            subprocess.run(['llvm-objcopy', '--redefine-syms=' + ren, obj], check=True)
+            linked[linked.index(old[:-2] + '.r.o')] = obj
+        link_chip(out, hdir, drm, linked, nstubs, 'mistake-' + name)
+    chip_regs(hdir, drm)     # once, before the compilers that read it
+    import concurrent.futures
+    with concurrent.futures.ThreadPoolExecutor(int(os.environ.get('JOBS', os.cpu_count()))) as pool:
+        list(pool.map(one, TWIN_MISTAKES))
 
 
 def link_nbio(out, hdir, hbase, cjobs, ren, hobjs):
@@ -891,6 +944,8 @@ def main():
         return host_test(os.path.abspath(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == '--present-test':
         return host_test(os.path.abspath(sys.argv[2]), chip='present')
+    if len(sys.argv) == 3 and sys.argv[1] == '--twin-mistakes':
+        return host_test(os.path.abspath(sys.argv[2]), chip='mistakes')
     if len(sys.argv) == 3 and sys.argv[1] == '--chip-test':
         return host_test(os.path.abspath(sys.argv[2]), chip=True)
     out = os.path.abspath(sys.argv[1]) if len(sys.argv) == 2 else sys.exit('usage: build.py [--host-test] OUT')

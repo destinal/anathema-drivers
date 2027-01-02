@@ -113,7 +113,7 @@ s[i].unplug && =>
 return looked && => return
 seconds - looked <= kLookedWithin => true
 seconds - looked <= kLookedWithin => seconds - looked < kLookedWithin
-if (policy.closed != 1) return; open = 0; => return;
+if (policy.closed != 1) return h.pace(1000); open = 0; => return h.pace(1000);
 && !s[i].firmware =>
 (count > 1 || !s[i].builtIn) => true
 (count > 1 || !s[i].builtIn) => !s[i].builtIn
@@ -135,6 +135,48 @@ i < x[2]; i += n + 1 => i < x[2]; i++
 && x[i + 3] == 0x00) return true; => ) return true;
 x[i + 1] == 0x03 && =>
 x[i + 2] == 0x0c && =>
+if (policy.closed != 1) return h.pace(1000); => if (policy.closed != 1) return;
+if (policy.closed != 1) return h.pace(1000); => if (policy.closed != 1) return h.pace(3000);
+h.pace(policy.settling(h.seconds()) ? 1000 : 0); =>
+h.pace(policy.settling(h.seconds()) ? 1000 : 0); => h.pace(1000);
+h.pace(policy.settling(h.seconds()) ? 1000 : 0); => h.pace(policy.settling(h.seconds()) ? 2000 : 0);
+if (state != told || (awoke && tell)) => if (awoke && tell)
+late.lid(closed && seenOpen); => late.lid(closed);
+late.lid(closed && seenOpen); => late.lid(closed && tell);
+late.lid(closed && seenOpen); =>
+if (!closed) late.answer(h); =>
+kLate = 3500 => kLate = 3000
+kMost = 15000 => kMost = 60000
+kAgain = 100 => kAgain = 1000
+kLimit = 30000000 => kLimit = 3500000
+"anlid_wait" => "anlid_hold"
+!timer ? 0 : =>
+answer(h);                              // one =>                              // one
+!ref || !__atomic => !__atomic
+!__atomic_load_n(&shut, __ATOMIC_SEQ_CST) || h.external() => h.external()
+|| h.external()) return 0; => ) return 0;
+h.later(ms - (uint32_t)past); =>
+h.later(ms - (uint32_t)past); => h.later(ms);
+h.later(ms - (uint32_t)past); => h.later(ms * 2);
+if (past >= ms) return 0; =>
+if (past >= ms) return 0; => if (past > ms) return 0;
+if (past >= ms) return 0; => if (past) return 0;
+past = from ? h.clock() - from : 0; => past = h.clock() - from;
+was = anew ? 0 : => was =
+!is ? 0 : was ? was : h.clock() => was ? was : h.clock()
+!is ? 0 : was ? was : h.clock() => !is ? 0 : h.clock()
+late.dark(h, !other && (!lit || what == kLidDark), awoke || what == kLidDark); =>
+late.dark(h, !other && => late.dark(h,
+(!lit || what == kLidDark), => true,
+(!lit || what == kLidDark), => !lit,
+awoke || what == kLidDark); => what == kLidDark);
+awoke || what == kLidDark); => awoke);
+if (!__atomic_load_n(&shut, __ATOMIC_SEQ_CST)) answer(h); =>
+__atomic_exchange_n(&held, (void *)nullptr, __ATOMIC_SEQ_CST) => __atomic_load_n(&held, __ATOMIC_SEQ_CST)
+if (!ref || h.acknowledge(ref)) return true; => h.acknowledge(ref); return true;
+if (!ref || h.acknowledge(ref)) return true; => if (!ref) return true; h.acknowledge(ref); return true;
+if (__atomic_compare_exchange_n(&held, &none, ref, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) h.later(kAgain); =>
+if (__atomic_compare_exchange_n(&held, &none, ref, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) h.later(kAgain); => __atomic_store_n(&held, ref, __ATOMIC_SEQ_CST);
 "anlid_sleep" => "anlid_dark"
 maySleep = may != 0; => maySleep = may == 0;
 if (!h.lid(&open)) { => h.lid(&open); if (false) {
@@ -154,6 +196,9 @@ before == 1 ? kRootOpened : kRootOpen => kRootOpened
 told = state; =>
 awoke = false;\n        if => if
 if (what == kLidLight) h.darken(false); =>
+if (what == kLidLight) h.wipe(); =>
+if (what == kLidLight) h.wipe(); => h.wipe();
+if (what == kLidLight) h.darken(false); => if (what == kLidLight) { h.darken(false); h.wipe(); }
 == acpi_power.h
 (!i->full_mah || => (false ||
 || (uint64_t)i->full_mah * 2 > (uint64_t)i->design_mah * 3); =>);

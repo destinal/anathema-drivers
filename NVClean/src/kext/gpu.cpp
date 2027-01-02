@@ -249,6 +249,7 @@ NVCleanGPU *NVCleanGPU::create(IOPCIDevice *pci, const nvc_gpu_desc *desc)
     if (!g->init()) { g->release(); return nullptr; }
     g->pci = pci;
     g->desc = *desc;
+    g->desc.mailbox = &g->mailbox;
     g->setName("NVCleanGPU");
     return g;
 }

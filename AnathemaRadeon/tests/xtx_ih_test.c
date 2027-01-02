@@ -145,8 +145,11 @@ static int hold_ibs(void)
 		CHECK(ib.sa_bo && ib.flags == AMDGPU_IB_FLAG_EMIT_MEM_SYNC);
 		CHECK((void *)ib.ptr == storage + (1+i)*SLICE && ib.gpu_addr == p->gpu_addr + i*SLICE);
 		memset(ib.ptr, 0x30+i, SLICE);
+		/* The test and the fence driver each have one reference.
+		 * The allocator keeps its own until the slice is reclaimed. */
+		CHECK(kref_read(&pending[i]->refcount) == 2);
 		amdgpu_ib_free(&ib, pending[i]);
-		CHECK(!ib.sa_bo);
+		CHECK(!ib.sa_bo && kref_read(&pending[i]->refcount) == 3);
 	}
 	return 0;
 }
@@ -185,6 +188,8 @@ static int reuse_first(void)
 	amdgpu_ib_free(&one, NULL); /* no submission for this allocation */
 	recycled = 1u << first;
 	CHECK(!one.sa_bo && !retained_ibs(recycled));
+	CHECK(kref_read(&pending[first]->refcount) == 1);
+	CHECK(kref_read(&pending[1-first]->refcount) == 3);
 	return 0;
 }
 
@@ -198,6 +203,10 @@ static int reclaim_ibs(void)
 	CHECK((void *)joined.ptr == storage + SLICE && joined.gpu_addr == p->gpu_addr);
 	amdgpu_ib_free(&joined, NULL);
 	CHECK(!joined.sa_bo && list_empty(&p->base.olist) && !retained_ibs(3));
+	for (unsigned i = 0; i < ARRAY_SIZE(p->base.flist); ++i)
+		CHECK(list_empty(&p->base.flist[i]));
+	for (unsigned i = 0; i < ARRAY_SIZE(pending); ++i)
+		CHECK(kref_read(&pending[i]->refcount) == 1);
 	drm_suballoc_manager_fini(&p->base);
 	p->cpu_ptr = NULL;
 	p->gpu_addr = 0;

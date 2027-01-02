@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-#if defined(KERNEL) && defined(ANATHEMA_C8_DESKTOP)
+#if defined(ANATHEMA_C8_DESKTOP) && (defined(KERNEL) || defined(ANATHEMA_BOARD_TEST))
+#ifdef KERNEL
 #include <IOKit/pci/IOPCIDevice.h>
+#endif
 
-// Both drivers validate the assigned guest function before enabling it.
+// Check the guest function before enabling memory or publishing a desktop.
 static inline bool radeonC8Board(IOPCIDevice *pci)
 {
 	if (!pci || pci->getBusNumber() != 1 || pci->getDeviceNumber() || pci->getFunctionNumber() ||

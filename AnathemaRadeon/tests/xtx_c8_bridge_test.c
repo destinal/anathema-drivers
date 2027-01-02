@@ -291,6 +291,7 @@ static int check_local(const char *path)
         assert(!xtx_c8_bridge_fini(&bridge) && !locks && !allocations);
         goto done;
     }
+    unsigned sdma_checked = 0, smu_checked = 0;
     assert(xtx_c8_bridge_count(&bridge) == XTX_C8_COUNT);
     for (size_t i = 0; i < XTX_C8_COUNT; ++i) {
         const struct xtx_fw_pin *pin = &xtx_c8_pins[i];
@@ -301,16 +302,29 @@ static int check_local(const char *path)
         uint8_t hash[32];
         anx_fw_sha256(p, n, hash);
         assert(!memcmp(hash, pin->sha256, sizeof(hash)));
-        if (!strcmp(pin->name, image)) assert(xtx_c8_sdma_layout(p, n));
+        if (!strcmp(pin->name, image)) {
+            const uint8_t *sdma = p;
+            assert(xtx_c8_sdma_layout(sdma, n));
+            /* The v2.0 layout check requires the full 64-byte header.
+             * Compare this pin with the C8 observation in XTX-FIRMWARE.md. */
+            assert(xtx_c8_le32(sdma + 16) == 0x1b);
+            assert(xtx_c8_le32(sdma + 32) == 0x3c);
+            ++sdma_checked;
+        }
         if (!strcmp(pin->name, "amdgpu/psp_13_0_0_sos.bin") ||
             !strcmp(pin->name, "amdgpu/smu_13_0_0.bin")) {
             struct rp_xtx_layout l;
             enum rp_xtx_kind kind = !strcmp(pin->name, "amdgpu/psp_13_0_0_sos.bin") ? RP_XTX_SOS : RP_XTX_SMU;
             assert(!rp_xtx_layout_read(kind, p, n, &l));
+            if (kind == RP_XTX_SMU) {
+                assert(l.version == 0x4e8700);
+                ++smu_checked;
+            }
             printf("%s: %u parts\n", pin->name, l.count);
         }
         assert(!xtx_c8_bridge_release(&bridge, pin->name, p, n));
     }
+    assert(sdma_checked == 1 && smu_checked == 1);
     {
         const char *sos = "amdgpu/psp_13_0_0_sos.bin", *smu = "amdgpu/smu_13_0_0.bin";
         const void *a, *b;

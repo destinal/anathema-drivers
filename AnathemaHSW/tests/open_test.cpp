@@ -25,6 +25,14 @@ static std::atomic<int> fails{0};
 #define CHECK(c) do { if (!(c)) { printf("FAIL open:%d %s\n", __LINE__, #c); fflush(stdout); fails++; } } while (0)
 static uint64_t now() { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
 static double ms(uint64_t ns) { return (double)ns / 1e6; }
+// How long a call had to wait for the driver's work: without the time this thread only waited for a processor, and never more than all threads together worked meanwhile. By the clock alone a full
+// computer failed the sync objects' cases: 121 to 227 ms while nobody held the lock for more than 0.4 ms of work (2027-01-01)
+struct Waited {
+	uint64_t t = now(), cpu = work(), q = queued();
+	static uint64_t work() { timespec c; clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &c); return (uint64_t)c.tv_sec * 1000000000ull + (uint64_t)c.tv_nsec; }
+	static uint64_t queued() { static thread_local FILE *f = fopen("/proc/thread-self/schedstat", "r"); unsigned long ran, wait = 0; if (f) { rewind(f); fflush(f); if (fscanf(f, "%lu %lu", &ran, &wait) != 2) wait = 0; } return wait; }
+	double end() const { const uint64_t all = now() - t, w = queued() - q, c = work() - cpu; return ms(std::min(all > w ? all - w : 0, c)); }
+};
 
 // ---- the kernel
 void *kern_alloc(size_t n) { return calloc(1, n); }
@@ -99,7 +107,8 @@ int mk_thread_start(mk_thread_fn *fn, void *arg) { std::thread([=] { fn(arg); })
 IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *) { return kIOReturnUnsupported; }        // as gpu.cpp
 void scan_twin_gone(const void *) {}
 static std::atomic<uint64_t> marks;
-IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool) { if (!task || !sid || !seq) { printf("FAIL: a mark without a task, a surface or a number\n"); abort(); } marks++; return kIOReturnNotPrivileged; }
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool, uint64_t, uint64_t *) { if (!task || !sid || !seq) { printf("FAIL: a mark without a task, a surface or a number\n"); abort(); } marks++; return kIOReturnNotPrivileged; }
+IOReturn scan_feeds(const void *task, uint32_t sid, uint32_t target) { if (!task || !sid || !target || sid == target) { printf("FAIL: a feeder without a task or a surface\n"); abort(); } return kIOReturnNotPrivileged; }
 void program_id(uint8_t id[20], uint64_t *process) { memset(id, 0, 20); *process = 0; }
 bool nvc_desktop_card(void) { return false; }
 extern "C" int mk_desktop_offered(void) { return 1; }
@@ -175,7 +184,7 @@ static void chain(uint32_t n)
 	const double build = ms(now() - t0);
 	program = (task_t)3; test_uid = 88; Conn d; CHECK(!d.rc); const uint64_t mine = d.sync();
 	std::atomic<bool> stop{false}; double worst = 0;
-	std::thread v([&] { program = (task_t)3; while (!stop) { const uint64_t t = now(); uint32_t hs = (uint32_t)mine; uint64_t val; d.call(AGPU_SYNC_QUERY, {}, &hs, 4, nullptr, 0, &val, 8); worst = std::max(worst, ms(now() - t)); usleep(200); } });
+	std::thread v([&] { program = (task_t)3; while (!stop) { const Waited t; uint32_t hs = (uint32_t)mine; uint64_t val; d.call(AGPU_SYNC_QUERY, {}, &hs, 4, nullptr, 0, &val, 8); worst = std::max(worst, t.end()); usleep(200); } });
 	usleep(20000); agpu_sync_point p = {(uint32_t)s[0], 0, 1}; const uint64_t t1 = now(); CHECK(!a.call(AGPU_SYNC_SIGNAL, {}, &p, sizeof p)); const double sig = ms(now() - t1);
 	stop = true; v.join();
 	printf("chain of %7u objects (%4u MiB of the account), built in %6.0f ms: one signal takes %6.0f ms; another user's program asks for a value of its own: waits %6.0f ms\n", n, n >> 8, build, sig, worst);
@@ -185,7 +194,7 @@ static void chain(uint32_t n)
 // What everybody needs for a moment, asked for again and again by another user's program: a value of its own, and room for a sync object
 struct Asks { std::atomic<bool> stop{false}; double worst = 0, sum = 0; int n = 0; std::thread t;
 	struct As88 { As88() { program = (task_t)3; test_uid = 88; } } as88; Conn d; uint64_t mine;
-	Asks() { mine = d.sync(); t = std::thread([this] { program = (task_t)3; while (!stop) { const uint64_t t0 = now(); uint32_t hs = (uint32_t)mine; uint64_t val; d.call(AGPU_SYNC_QUERY, {}, &hs, 4, nullptr, 0, &val, 8); const double x = ms(now() - t0); worst = std::max(worst, x); sum += x; n++; usleep(200); } }); program = (task_t)2; test_uid = 501; }
+	Asks() { mine = d.sync(); t = std::thread([this] { program = (task_t)3; while (!stop) { const Waited t0; uint32_t hs = (uint32_t)mine; uint64_t val; d.call(AGPU_SYNC_QUERY, {}, &hs, 4, nullptr, 0, &val, 8); const double x = t0.end(); worst = std::max(worst, x); sum += x; n++; usleep(200); } }); program = (task_t)2; test_uid = 501; }
 	void end(const char *what) { stop = true; t.join(); printf("%-86s another user's program asks for a value: mean %6.2f ms, worst %6.1f\n", what, sum / n, worst); } };
 // Twelve programs with empty jobs, real threads, and a change of client that takes as long as on the HD 4600: who changes the client holds the driver's lock meanwhile
 // (in macOS, 2026-12-23: a desktop's EXEC took 1.5 ms beside them, its job 0.03). So no program's EXEC may change it, only the worker

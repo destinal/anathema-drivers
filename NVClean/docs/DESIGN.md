@@ -221,8 +221,8 @@ and waits on top of the resource manager's objects (`nvc_rmapi_op`).
 - The record also carries a trace of the OS-layer calls (`mk_trace`): a ring of 320 lines under a spin lock that
   only copies text, where a line with the same format as the previous one replaces it and counts a repeat, and a line
   identical to one of the last four only counts there, so a polling loop of a few calls stays a few lines. (RM's PBI
-  mailbox poll after start, config 0xb8 with a 1 ms delay up to 100 times and then the mutex at 0xc4, filled the
-  ring on the test PC.) Error lines are also kept apart (the first 12 and the last 12), so the polling cannot push the
+  mailbox poll, config 0xb8 with a 1 ms delay up to 1300 times and then the mutex at 0xc4, filled the
+  ring on the test PC; since then it is asked before the GSP starts, src/nvos/mailbox.h.) Error lines are also kept apart (the first 12 and the last 12), so the polling cannot push the
   first error out, and the BARs, windows and MCFG are pinned in a section of their own. A flusher thread writes the
   record every 250 ms while the card starts and puts a progress line on the console every 2 s.
 - A writer thread does all the writing the start waits for: the file system needs 4 KiB of stack, and NVIDIA's calls nest

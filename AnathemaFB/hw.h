@@ -80,6 +80,7 @@ struct FBHW {
 
 	uint32_t flags;                // anfb boot-arg bits
 	bool powerStays;               // Radeon: the chip keeps its power, mode and memory while macOS sleeps (shared/radeon_sleep.h)
+	bool textOnly;                 // Radeon: nobody has opened the screen, it holds the kernel's text: that stays through a sleep
 	bool powerGoes;                // Radeon: it is off meanwhile (radeonsleep=3). The panel comes back only if the firmware lights it (amdWake)
 	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
@@ -166,7 +167,7 @@ int virtioReplug(FBHW *h);                                          // under IOF
 bool virtioRefresh(FBHW *h, bool *sent = nullptr);      // *sent: the framebuffer had changed and went out
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
 IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
-void virtioServer(FBHW *h, const void *task);                      // the task that has the framebuffer open
+void virtioServer(FBHW *h, const void *task, int pid);             // the task that has the framebuffer open
 bool virtioSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);      // "AnathemaFBSurfaceBusy" (ANVGPU_TWIN_BUSY marks, AnaBusyMarks.h)
 IOReturn virtioPipeShow(FBHW *h, void *frame);                     // a VPipeFrame from the display pipe: flip to it
 void virtioPipeCopy(FBHW *h);
@@ -198,6 +199,7 @@ IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool amdFlipDone(FBHW *h, uint64_t seq);
 void amdFlipPush(FBHW *h);                                         // the pipe has copied a frame into amdFlipMemory's
 void amdFlipHome(FBHW *h);
+bool amdPanicHome(FBHW *h);                                        // as intelPanicHome
 void amdFlipServer(FBHW *h, bool gpu);                             // WindowServer: the display pipe draws, or software
 uint32_t amdLook(FBHW *h);                                         // called again after so many ms
 
@@ -216,7 +218,7 @@ void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
 bool intelPower(FBHW *h, bool on);
-struct PanelIO intelPanelIO(FBHW *h);  // the display registers, for the panel's light (panel_light.h)
+struct PanelIO intelPanelIO(FBHW *h, bool panic = false);  // the display registers, for the panel's light (panel_light.h). panic: without our lock
 bool intelFenceBack(FBHW *h);     // Broadwell's tiled picture: true where there is none
 bool intelWake(FBHW *h, bool lit);  // out of a system sleep. lit: intelPower(on), else all is ready for it and the output stays off (a dark wake)
 bool intelShows(FBHW *h);         // the chip sends a picture, whatever this driver believes. Only reads
@@ -245,6 +247,7 @@ bool intelSocketsChanged(FBHW *h);
 IOMemoryDescriptor *intelFlipMemory(FBHW *h);                      // not retained; null: no pipe here
 IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool intelFlipDone(FBHW *h, uint64_t seq);
+bool intelFlipped(FBHW *h);                                        // the plane is on one of the pipe's own screens
 uint64_t intelFlipFrames(FBHW *h);                                 // shown since the start
 void intelCopied(FBHW *h);                                         // the accelerator copied one into software's screen
 uint64_t intelFlipHanded(FBHW *h);                                 // given to intelFlipShow while the screen was on, shown or not
@@ -255,8 +258,10 @@ void intelMarksReset(FBHW *h);                                     // another Wi
 void intelFlipHome(FBHW *h, bool program);                         // software's screen again
 bool intelIrqCheck(FBHW *h);
 const char *intelGoneNews(FBHW *h);      // once a second: a line for the log, or nullptr
+uint32_t intelNobody(FBHW *h, uint32_t *bits, uint32_t *all);      // interrupt causes nobody handles, switched off so far: how often; which; interrupts in all
 uint32_t intelDry(FBHW *h);               // frames with a FIFO underrun so far
 const uint32_t *intelIrqSaw(FBHW *h);     // the six words it found, for the log
+bool intelPanicHome(FBHW *h);                                      // the kernel panics: software's screen, past every lock. false: nobody sees a picture
 void intelFlipCheck(FBHW *h);                                      // once a second: the plane shows what was asked for
 // Gen12 (Xe-LP), hw_gen12.cpp: the firmware's mode, and the display pipe's surfaces shown where they are
 bool gen12Probe(FBHW *h);
@@ -265,6 +270,7 @@ bool gen12SetMode(FBHW *h, uint32_t idx);
 IOReturn gen12Flip(FBHW *h, IOMemoryDescriptor *md, OSObject *surface, uint64_t off, uint32_t w, uint32_t rows,
                    uint32_t stride, uint64_t *seq);
 bool gen12FlipDone(FBHW *h, uint64_t seq);
+bool gen12PanicHome(FBHW *h);                                // as intelPanicHome
 void gen12FlipRestore(FBHW *h);                              // the firmware surface again (the pages stay bound)
 void gen12FlipRelease(FBHW *h);                              // restore, then unbind and release every surface
 bool gen12BacklightProbe(FBHW *h);                         // true when the panel has a PWM backlight we can drive

@@ -119,6 +119,9 @@ struct IDChip {
 	uint32_t irqSaw[6];            // what idIrqCheck() found wrong: master, mask, enable, event of the pipe; mask, enable of the sockets
 	uint64_t irqSince;             // a cause that doesn't clear: events since then (ms), too many a second turn the interrupt off
 	uint32_t irqCount, irqAll;     // the display's, and all of them
+	uint32_t irqRow, gtRow;        // interrupts in a row that left the pipe's or socket's cause, and the 3D driver's, standing
+	uint64_t irqRowAt, gtRowAt;    // when that row began (ms)
+	uint32_t nobody, nobodyBits;   // causes nobody handles, switched off: how often, and which master bits (Haswell: 1)
 	bool irqOff;
 	uint8_t gtOff, gtPause;        // the 3D part is off after a storm: seconds until it gets another try, and how long the last pause was
 	void (*gt)(void *ctx);            // the 3D driver's part of the interrupt: idIrq() calls it with the master bit off

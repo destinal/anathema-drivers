@@ -44,6 +44,19 @@ AnathemaFB has the GGTT entries below the length of BAR 2 and the display regist
 the render engine's registers. It never touches 0x44000-0x4403f outside the function it will register with AnathemaFB's
 `AnathemaIntelGTInterrupt`, and resets the render engine only, never the whole chip.
 
+## When the desktop on the chip failed
+`/private/var/db/anathema-hsw.accel` (AnathemaBDW: `anathema-bdw.accel`) carries over from start to start (`../NVClean/src/kext/accelstate.h`, `accelkeep.cpp`; `ACCEL_RETRY` in build.sh). A file that is missing, damaged or of another build of the driver counts as none.
+- The driver gave up and macOS went on (chip silent, desktop lost): the next start tries the chip again. Still the same fault, so before WindowServer was offered the chip: counted once, and the next start tries again. After that the
+  chip rests for 3 good starts in software, then 6, 12 and 24, and is never given up. A good start in software is one in which one WindowServer had the screen for three minutes; no clock is asked. One good start on the chip and all is forgotten.
+- The start itself died on the chip (hang, panic, reset, power cut): the next one is in software, the one after tries once more. A second one, or one together with a failure of the first kind, turns the chip off until another build
+  of the driver, another card, or "Try Again" in the companion app, which deletes the file: a try could cost a start each time.
+- A WindowServer that is gone within 90 s, twice in a row, is a failure of the first kind. A log out is not, however quick and however often: WindowServer gives up the display pipe itself before it goes
+  ("from accelerated", `kIntelDeskLeft` in `../shared/intel_desk.h`), which one that crashes does not. An AnathemaFB of another build may not
+  have that word: the log says so once, and every end counts as before the two kexts had it (Broadwell: each short life, Haswell: none that had shown a picture).
+- The log has one line on it: `desktop: software in this start (WHY): off after 2 failures, tried again after 3 good starts in software`.
+
+Host test: `tests/record.sh` (each start a process of its own, the file all they share); `tests/record_mut.py` takes the rules out one by one.
+
 ## Batches
 The kernel copies each batch into memory that only it and the engine reach, checks every command of the copy against a list with exact lengths, and
 runs the copy, still without privilege. Anything not on the list, a register outside the list or an address outside the client's 2 GB refuses the whole job
@@ -74,24 +87,30 @@ program's dispatches are split in up to 64 for the next half minute, and there i
 - `anhswcut=1` is for tests only: a job stops at every dispatch and draw, each dispatch is split in four, and at each cut the engine goes through a whole change of program with clearing. A state that doesn't survive that shows as a wrong result.
 
 ## Jobs that don't end
-Looked at in `hgtPump`. Stopped is a job, or a part of a long one, that runs for 3 s, counted from when somebody else began to wait or from when something last went on the ring: that holds for a job and for all that the program
-has on the ring together, four jobs at most, since what is there can't be taken back. When nobody waits a job has 10 s. A program that has exited or was killed keeps the same 3 s for the part that runs, 3 s from
+Looked at in `hgtPump`. Stopped is a job, or a part of a long one, that runs for 2.2 s (Broadwell: 3 s), counted from when somebody else began to wait or from when something last went on the ring: that holds for a job and for all that the program
+has on the ring together, four jobs at most, since what is there can't be taken back. When nobody waits a job has 10 s. A program that has exited or was killed keeps the same time for the part that runs, 3 s from
 then on when nobody waits: one long dispatch can't be interrupted, and ending it takes a reset of the engine (until 0.1.6 that came after 50 or 200 ms, at every exit with such work).
 The engine is reset, that client's connection is dead, nobody else had work on the ring.
 
-**Nobody is refused.** Instead each user has an account of the time that others lost to its programs' jobs that were stopped, or that nobody could expect: longer than 100 ms and longer than twice what
-the program's long jobs have taken lately. A second of it wears off in half a minute, and it holds 9 s at most. With more than 6 s on it (two jobs stopped at the limit) a job of that user's gets only what could be
-expected: 100 ms, or twice what its program's long jobs took. After a stopped job the engine is kept for short jobs for half a second. WindowServer (uid 88) has no account: a job of its own is stopped after 3 s,
-and it may connect again at once. When the chip fails and not a job, only the time that this took is counted.
-- What a user's other programs notice while its account is over the limit: those with short jobs, or with long ones known from before, nothing. One that nobody knows is stopped if a job of its takes more
-  than 100 ms while others wait. That ends 90 s after the last bad job at the latest. A bad program that keeps on can keep it so for its own user, never for another.
-- What an attacker can still do: make each picture of the desktop wait for one job of up to 100 ms, as any program may; half of the time with jobs of up to 3 s that end in time; a stop of 3 s now
-  and then, 3 % of the time. The figures by strategy: `DESIGN.md` 11 (host simulator).
+**Nobody is refused.** Instead each program of a user has an account of the time that others lost to its jobs that were stopped, or that nobody could expect: longer than 100 ms and longer than twice what its
+long jobs that came to an end have taken in the last 30 s. It belongs to the program and not to the process: one that is started again finds its account, and what it is known for. A second of it wears off in
+half a minute. With more than two and a quarter times the limit on it a job gets only what could be expected: 100 ms, or twice what its program's long jobs took. A job stopped for its own program's debt isn't counted, one stopped for the user's is, and no
+account holds more than 1.5 s over what is free: 45 s after the last job stopped at the full limit a program is as good as new, however often it has tried meanwhile. After a stopped job the engine is kept for
+short jobs for half a second. WindowServer (uid 88) has no account: a job of its own is stopped at the limit, and it may connect again at once. When the chip fails and not a job, only the time that this took is
+counted.
+- The user's other programs don't pay for it. But a program chooses itself what it is called, so the user has an account too, with what its programs' accounts took: with twice as much on it as is free for one,
+  all of that user's programs are held to what could be expected. One program alone never gets there.
+- Ten endless jobs in a row from a program that is started again each time: the desktop stands for 2.2 s three times, then for 0.1 s, 7.3 s in all (host simulator; with 3 s and the account of before 9.7 s).
+- A program that is known for long jobs and owes may have two more of them stopped, then it gets 100 ms like any other until it owes nothing. Without that one job of 1.1 s that ends would pay for hangs of 2.2 s
+  for half a minute: the desktop stood 99 % of the time.
+- What an attacker can still do: make each picture of the desktop wait for one job of up to 100 ms, as any program may; half of the time with long jobs that end in time; and stops at the full limit now and then.
+  Two minutes of nothing but hangs, the time in waits over 250 ms (`tests/fair_test.cpp`, `bound`): 3 to 14 % by strategy, 3 to 22 % with Broadwell's 3 s. With the account of before it was 0 to 7 %: that is the
+  price for forgiving sooner and for what a program is known for.
 Before 2026-12-23 programs and users were refused for minutes by a count of points. Sixty programs that hung one after another still took the whole engine, one bad program could keep its user's others out
 for as long as it liked, and WindowServer could put itself out.
 
-The limit of 3 s was raised from 0.5 s without progress because of `t1_15_atomics`, a correct test that took 1.9 s: the driver kept atomics out of the level 3 cache. They are on since 2026-12-23, only
-after the cache has taken a split with a part for data, and it takes no longer than a trivial test. The 3 s stay all the same: i915 gives 2.5 to 5 s on this chip, a job that is stopped costs its program the
+The limit was raised from 0.5 s to 3 s without progress because of `t1_15_atomics`, a correct test that took 1.9 s: the driver kept atomics out of the level 3 cache. They are on since 2026-12-23, only
+after the cache has taken a split with a part for data, and it takes no longer than a trivial test. It stays above 2 s all the same: i915 gives 2.5 to 5 s on this chip, a job that is stopped costs its program the
 connection, and what a bad program can take in all is bounded by the account and no longer by the limit of one job.
 macOS, 2026-12-23: mixed run of 45 minutes with these rules: 1,304 programs killed, 102 endless shaders of one user (73 stopped after 100 ms because of the account), 6 system sleeps; nobody else's job was stopped.
 Eight programs that hang at once, each started again at once, for a minute: 248 stops, an honest program of the same user passed. With the rules before these: 50 programs killed and 50 that left while their shader turned for ever: no memory, no GGTT entry and no connection left over.

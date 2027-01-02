@@ -77,6 +77,15 @@ int main()
         d.wake(io, 0);
         CHECK(io.did.empty() && !d.dark);
     }
+    {
+        DisplaySleep d; Io io;                                   // the display comes on in a wake in the background: two screens, both drawn on
+        io.lit = false;
+        d.lit(io, 3, [&] { io.dark(false); });
+        CHECK(io.did == "f0f1Lg0g1" && io.lit && !io.shownOld);
+        io.did.clear();
+        d.lit(io, 0, [&] { io.dark(true); });                    // the wake in the background itself: nothing to forget
+        CHECK(io.did == "D" && !io.lit);
+    }
     printf("displaysleep: %s\n", bad ? "FAILED" : "ok");
     return bad;
 }

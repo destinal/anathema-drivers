@@ -18,6 +18,22 @@ by_thread() {
 	done
 	return 1
 }
+# A driver with a thread of its own that lives as long as the device (AnathemaBTVirt): what IOKit calls sets a flag and wakes the thread, the
+# thread sleeps on that very thing, looks at that very flag, and closes the device. $1 = those functions with their helpers, $2 = the file
+by_own_thread() {
+	local life does flag woken
+	for life in $(grep -oE 'kernel_thread_start\(\[\].*->[a-zA-Z_]+\(\); \}' "$2" | sed -E 's/.*->([a-zA-Z_]+)\(\); \}/\1/' | sort -u); do
+		does=$(awk -v fn="^[a-zA-Z].*::$life[(][)]" '{ sub(/\/\/.*/, "") } $0 ~ fn { on = 1 } on { print } on && /^\}/ { exit }' "$2")
+		grep -q -e 'dev->close(this)' <<< "$does" || continue
+		for woken in $(grep -oE 'IOLockWakeup\([a-z]+, &[a-zA-Z_]+' <<< "$1" | sed 's/.*&//' | sort -u); do
+			grep -qE "IOLockSleep\([a-z]+, &$woken," <<< "$does" || continue
+			for flag in $(grep -oE '\b[a-zA-Z_]+ = ([a-zA-Z_]+ = )*true' <<< "$1" | tr -d ' ' | sed 's/=true$//' | tr '=' ' '); do
+				grep -qE "!$flag\b" <<< "$does" && return 0
+			done
+		done
+	done
+	return 1
+}
 while IFS= read -r f; do
 	n=$((n + 1))
 	# one that only looks at the device in probe(), and closes it there, holds nothing afterwards (AnathemaDriveGuard)
@@ -37,7 +53,8 @@ while IFS= read -r f; do
 	# the functions that IOKit calls then, up to the closing brace, or a helper of ours that they call; not stop() and free(), which come too late
 	gone=$(body 'didTerminate|willTerminate|shutDownGated' "$f")
 	helpers=$(grep -oE '\b[A-Za-z_]+\(' <<< "$gone" | tr -d '(' | sort -u | grep -vxE 'didTerminate|willTerminate|stop|free|start|probe|close|if|for|while|switch|return' | paste -sd '|')
-	{ echo "$gone"; [ -z "$helpers" ] || body "$helpers" "$f"; } | grep -q 'close(this)' || by_thread "$gone" "$f" ||
+	all=$(echo "$gone"; [ -z "$helpers" ] || body "$helpers" "$f")
+	grep -q 'close(this)' <<< "$all" || by_thread "$gone" "$f" || by_own_thread "$all" "$f" ||
 		{ echo "$f: closes its device only in stop()"; bad=1; }
 done < <(grep -rlE --include='*.cpp' -e '->open\(this' Anathema*/)
 # Unloaded by hand, a card on bus 0 is found again only if detach() asks for the reset macOS has marked (shared/pci_again.h)

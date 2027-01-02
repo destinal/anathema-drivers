@@ -15,6 +15,9 @@ struct HswDesk {
 	uint64_t openAt, goneAt;        // the last WindowServer's own time, with a monitor or without
 	int openPid;
 	uint32_t shortLives;
+	int leftPid;                    // the WindowServer that took its picture off the display pipe itself (kIntelDeskLeft), set before each look
+	bool piped;                     // the last one opened a display pipe and had a monitor,
+	uint64_t frames;                // and the pictures that had come through by its open
 	uint64_t handedBefore;          // pictures given to the screens when this wait began
 	uint64_t handedAt;              // when the first of this wait was
 };
@@ -77,29 +80,33 @@ template <class F> static inline int hswDeskMarkAll(uint32_t n, bool start, int 
 	return r;
 }
 
+// What the end of WindowServer `pid` counts as when AnathemaFB can't tell (it is from another build): as before the two had a word for it. On Broadwell
+// every one that lived briefly counts, on Haswell none that had shown a picture: counted, two log outs took the desktop off an HD 4600
+static inline int hswDeskLeft(IntelEnd end, int pid) { return end == kIntelEndItself || (end == kIntelEndUnknown && HGT_GEN != 8) ? pid : 0; }
+
 // WindowServer that ends again and again within seconds never comes to the limit for its first picture, as each one's wait begins anew: the
 // person would see a black screen for good. The rule is NVClean's (accelServerGone). It is asked when another one opens: the same one may
-// close and open, and the last one of a shutdown has no next. One that draws in software doesn't end because of the chip
+// close and open, and the last one of a shutdown has no next. One that draws in software doesn't end because of the chip, and a log out
+// (accelLoggedOut) isn't the chip's fault either
 static inline bool hswDeskAgain(HswDesk *d, const IntelDesk &now, uint64_t t)
 {
 	if (!now.serverAt) {
 		if (d->openAt && !d->goneAt) d->goneAt = t;
 		return false;
 	}
-	if (d->openAt && now.pid == d->openPid) { d->goneAt = 0; return false; }
+	if (d->openAt && now.pid == d->openPid) { d->goneAt = 0; d->piped |= now.pipe && !now.dark; return false; }
 	const uint64_t end = d->goneAt ? d->goneAt : now.serverAt;
-	const bool loops = d->openAt && !d->plain && accelServerGone(d->shortLives, end - d->openAt);
-	d->openAt = now.serverAt, d->openPid = now.pid, d->goneAt = 0;
+	const bool loops = d->openAt && !d->plain && accelServerGone(d->shortLives, end - d->openAt, accelLoggedOut(d->leftPid == d->openPid, d->piped, now.frames != d->frames));
+	d->openAt = now.serverAt, d->openPid = now.pid, d->goneAt = 0, d->piped = now.pipe && !now.dark, d->frames = now.frames;
 	return loops;
 }
 
-// Broadwell has two rules more: a WindowServer that ends again and again, and a black screen that lasts no longer than the chip has a reason for.
-// Haswell keeps the times its desktop was tested with
+// Broadwell has one rule more: a black screen that lasts no longer than the chip has a reason for. Haswell keeps the times its desktop was tested with
 static inline HswDeskSays hswDeskLook(HswDesk *d, const IntelDesk &now, uint64_t t, const AccelJobs &jobs, uint64_t handed, uint32_t jobLimitMs)
 {
 	// Without a monitor WindowServer draws nothing: as good as not there. Else a PC whose monitor is switched on after some minutes, or
 	// that is switched off at its button because the screen is black, would lose the chip for that
-	if (HGT_GEN == 8 && hswDeskAgain(d, now, t)) return kDeskLoops;
+	if (hswDeskAgain(d, now, t)) return kDeskLoops;
 	const bool dark = now.serverAt && now.dark;
 	if (!now.serverAt || dark) {
 		const bool was = (d->here || (dark && !d->dark)) && !d->good && !d->plain;
@@ -130,3 +137,4 @@ static inline HswDeskSays hswDeskLook(HswDesk *d, const IntelDesk &now, uint64_t
 	d->plain = true;                                // the shared cache or com.apple.CoreDisplay.plist make it draw in software: nothing against the chip
 	return kDeskPlain;
 }
+

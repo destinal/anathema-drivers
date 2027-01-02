@@ -20,7 +20,7 @@ struct AppleTrackpad {
     enum : uint8_t { kInactive = 0, kStart = 3, kActive = 4, kStop = 7 };    // near = 2, transition = 1, contact = 4
     // a Magic Trackpad 2: its surface, and the rectangle its sensor covers of it, in 0.01 mm. A finger's place is in 0.02 mm
     enum : int { kWidth = 15600, kHeight = 11040, kLeft = -7356, kRight = 7869, kBottom = -174, kTop = 9956,
-                 kFingerBottom = -4956, kFingerTop = 5174 };
+                 kMiddle = 2500 };                                       // macOS takes a finger's y 0 for 50 mm above the edge, whatever the size
     enum : uint16_t { kVendor = 0x5ac, kProduct = 0x340 };                   // "Trackpad Intel MT2" of AppleTopCaseDriverV2
     enum : uint32_t { kLongestGap = 2000 };                                  // 200 ms in 100 us ticks
 
@@ -36,6 +36,13 @@ struct AppleTrackpad {
     uint16_t lastScan = 0;
     uint32_t ticks = 0;                 // 100 us since the first frame
     int16_t lastX[16] = {}, lastY[16] = {};
+
+    /* What the pad says of itself: its feature report DB, which Apple's driver asks an Apple pad for. learn() takes it whole or not at
+     * all: half of one pad and half of another is a pad nobody has tried. Without it macOS hears of a Magic Trackpad 2 scaled to this size */
+    enum : unsigned { kParts = 5, kPartMost = 17 };
+    uint8_t part[kParts][kPartMost] = {}, partLength[kParts] = {};      // as kPart, each with its ID first
+    bool learned = false;
+    static int partOf(uint8_t id) { return id == 0xd1 ? 0 : id == 0xd3 ? 1 : id == 0xd0 ? 2 : id == 0xa1 ? 3 : id == 0xd9 ? 4 : -1; }
 
     /* What the device says it sends, written from the HID specification (1.11, sections 6.2.2 and 5.6) and from frame() below:
      *   report 2      a mouse with the one button frame() sets, x and y, then the 3 bytes and the state, which only Apple's driver
@@ -90,6 +97,11 @@ struct AppleTrackpad {
             {13, 0xd3, 0x01, 0x16, 0x1e, 0x03, 0x95, 0x00, 0x14, 0x1e, 0x62, 0x05, 0x00, 0x00},
             {7, 0xa1, 0x00, 0x00, 0x05, 0x00, 0xfc, 0x01},
         };
+        if (learned && partOf(id) >= 0) {
+            const int k = partOf(id);
+            for (unsigned i = 0; i < partLength[k]; i++) out[i] = part[k][i];
+            return partLength[k];
+        }
         if (id == 0xd9) {                                   // the surface, and the sensor's rectangle on it
             for (unsigned i = 0; i < 17; i++) out[i] = 0;
             out[0] = id;
@@ -124,17 +136,59 @@ struct AppleTrackpad {
         return 5;
     }
 
-    // ---- fingers: the pad's edges are the sensor's
+    static int s16(const uint8_t *p) { const int v = p[0] | p[1] << 8; return v < 0x8000 ? v : v - 0x10000; }
+    static bool about(int v, int known, int off) { return v >= known - off && v <= known + off; }
+    /* b: the pad's answer to DB, {db, 1, then each report behind its length}. True: taken. Places stay numbers of 0.01 mm only if the
+     * pad's rectangle is the range its reports are known to have, so that is asked of it, and a surface near the known one */
+    bool learn(const uint8_t *b, size_t n) {
+        learned = false;
+        if (n < 2 || b[0] != 0xdb) return false;
+        for (uint8_t &l : partLength) l = 0;
+        for (size_t at = 2; at < n;) {
+            if (n - at < 3) return false;
+            const size_t len = b[at] | (size_t)b[at + 1] << 8;
+            at += 2;
+            if (!len || len > n - at) return false;
+            const int k = partOf(b[at]);
+            if (k >= 0) {
+                if (len > kPartMost || partLength[k]) return false;
+                for (size_t i = 0; i < len; i++) part[k][i] = b[at + i];
+                partLength[k] = (uint8_t)len;
+            }
+            at += len;
+        }
+        if (partLength[0] != 2 || partLength[1] != 13 || partLength[3] != 7 || partLength[4] != 17) return false;
+        const uint8_t *d3 = part[1], *d0 = part[2], *d9 = part[4];
+        const unsigned rows = d3[2], columns = d3[3];
+        if (!part[0][1] || rows < 4 || rows > 64 || columns < 4 || columns > 64) return false;
+        if (partLength[2] < 9 || partLength[2] != 2 + 7 * d0[1]) return false;          // regions: kind, first row, rows, step, first column, columns, step
+        for (unsigned i = 2; i < partLength[2]; i += 7)
+            if (!d0[i + 2] || !d0[i + 5] || d0[i + 1] + d0[i + 2] > rows || d0[i + 4] + d0[i + 5] > columns) return false;
+        if (d9[3] || d9[4] || d9[7] || d9[8]) return false;                             // four bytes each, and no pad is 65 cm wide
+        const int w = d9[1] | d9[2] << 8, h = d9[5] | d9[6] << 8;
+        if (!about(w, (int)pad.width, (int)pad.width / 10) || !about(h, (int)pad.height, (int)pad.height / 10)) return false;
+        enum { kOff = 100 };
+        if (!about(s16(d9 + 9), pad.minX, kOff) || !about(s16(d9 + 11), pad.minY, kOff) ||
+            !about(s16(d9 + 13), pad.maxX, kOff) || !about(s16(d9 + 15), pad.maxY, kOff)) return false;
+        return learned = true;
+    }
+
+    /* ---- fingers: the pad's edges are the sensor's. A pad that said what it is: its places as they are
+     * The height is counted from the front edge, not from the middle of the pad: scaled with the pad it told macOS that every finger on a
+     * pad 70 mm high is 17 mm further up than it is, and a thumb or a palm resting at the edge was then a finger like any other */
     static int between(int v, int from, int to, int low, int high) {
         v = v < from ? from : v > to ? to : v;
         return low + (int)((int64_t)(v - from) * (high - low) / (to - from));
     }
     static int limit(int v) { return v < -4095 ? -4095 : v > 4095 ? 4095 : v; }     // 13 bits
-    int unitsX(int x) const { return limit(between(x, pad.minX, pad.maxX, wide(kLeft) / 2, wide(kRight) / 2)); }
-    int unitsY(int y) const { return limit(between(y, pad.minY, pad.maxY, high(kFingerTop) / 2, high(kFingerBottom) / 2)); }
+    int unitsX(int x) const { return learned ? limit(x / 2) : limit(between(x, pad.minX, pad.maxX, wide(kLeft) / 2, wide(kRight) / 2)); }
+    int unitsY(int y) const { return learned ? limit((pad.minY + pad.maxY - y) / 2 - kMiddle) : limit(between(y, pad.minY, pad.maxY, high(kTop) / 2 - kMiddle, high(kBottom) / 2 - kMiddle)); }
 
-    struct Finger { uint8_t id, state; int16_t x, y; };
+    struct Finger { uint8_t id, state; int16_t x, y; uint8_t wide, across; };    // wide 0: the pad tells no size
 
+    // Measured in 26C62 (2027-01-01): with one size for every finger the pointer went up to 15 points further while the finger left the
+    // pad, and a tap whose finger slipped 2.4 mm in leaving was lost. With the contact's own size, which shrinks then, neither happens
+    static uint8_t size(unsigned v) { v = (v * 2 + 12) / 25; return v < 1 ? 1 : v > 255 ? 255 : (uint8_t)v; }   // in 0.01 mm: a usual finger gets about 47 and 42
     static void frame(Reports &r, const Finger *f, unsigned nf, uint32_t ms, bool button, bool zero) {
         if (r.count >= kMaxReports) return;
         uint8_t *b = r.bytes[r.count];
@@ -152,7 +206,8 @@ struct AppleTrackpad {
             const uint32_t v = (uint32_t)(f[i].x & 0x1fff) | (uint32_t)(f[i].y & 0x1fff) << 13 | (uint32_t)type << 26 |
                                (uint32_t)(zero ? kInactive : f[i].state) << 29;
             p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-            if (touching) { p[4] = p[5] = 20; p[6] = 10; p[7] = button ? 120 : 5; }     // a finger's size and pressure: this makes the click, not b[1]
+            if (touching) { p[4] = f[i].wide ? f[i].wide : 20; p[5] = f[i].wide ? f[i].across : 20; p[6] = f[i].wide ? (uint8_t)((p[4] + p[5] + 2) / 4) : 10;
+                            p[7] = button ? 120 : 5; }     // a finger's size and pressure: this makes the click, not b[1]
             p[8] = (uint8_t)((f[i].id + 1) & 15) | (4 << 5);    // contact ID, and an angle of a quarter turn
         }
         r.length[r.count++] = (uint8_t)(kHeader + kFinger * nf);
@@ -163,13 +218,15 @@ struct AppleTrackpad {
     void convert(const TouchFrame &in, Reports &out) {
         out.count = 0;
         uint16_t cur = 0;
-        int x[16] = {}, y[16] = {};
+        int x[16] = {}, y[16] = {}; uint8_t wide[16] = {}, across[16] = {}, going[16] = {};
         for (unsigned i = 0; i < in.count; ++i) {
             const auto &f = in.finger[i];
             if (!f.tip || f.palm || f.id > 15) continue;
             cur |= (uint16_t)(1u << f.id);
             x[f.id] = unitsX(f.x);
             y[f.id] = unitsY(f.y);
+            if (f.touch) { wide[f.id] = size(f.touch); across[f.id] = size(f.across); }
+            going[f.id] = f.going;
         }
         const uint32_t gap = started ? (uint16_t)(in.scan - lastScan) : 0;
         lastScan = in.scan;
@@ -183,11 +240,11 @@ struct AppleTrackpad {
         for (unsigned id = 0; id < 16 && nf < kFrameFingers; ++id) {
             const uint16_t bit = (uint16_t)(1u << id);
             if (cur & bit) {
-                f[nf++] = {(uint8_t)id, (uint8_t)(mask & bit ? kActive : kStart), (int16_t)x[id], (int16_t)y[id]};
+                f[nf++] = {(uint8_t)id, (uint8_t)(!(mask & bit) ? kStart : going[id] ? going[id] : kActive), (int16_t)x[id], (int16_t)y[id], wide[id], across[id]};
                 lastX[id] = (int16_t)x[id];
                 lastY[id] = (int16_t)y[id];
             } else if (leaving & bit) {
-                f[nf++] = {(uint8_t)id, kStop, lastX[id], lastY[id]};
+                f[nf++] = {(uint8_t)id, kStop, lastX[id], lastY[id], 0, 0};
             }
         }
         frame(out, f, nf, ticks / 10, in.button, false);
@@ -205,7 +262,7 @@ struct AppleTrackpad {
         Finger f[kFrameFingers];
         unsigned nf = 0;
         for (unsigned id = 0; id < 16 && nf < kFrameFingers; ++id)
-            if (mask & (1u << id)) f[nf++] = {(uint8_t)id, kStop, lastX[id], lastY[id]};
+            if (mask & (1u << id)) f[nf++] = {(uint8_t)id, kStop, lastX[id], lastY[id], 0, 0};
         frame(out, f, nf, ticks / 10, false, false);
         ended(out, f, nf, false);
         pressed = false;

@@ -717,16 +717,20 @@ void scan_twin_gone(const void *task)
 // into with its submission number until it is done. The accelerator holds a frame of a marked surface back (it asks the
 // framebuffer: "AnathemaFBSurfaceBusy"). A mark older than 1 s (a lost IDLE) is gone.
 static const uint64_t kBusyStaleNs = 1000000000ULL;
-IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
+IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start, uint64_t how, uint64_t *state)
 {
+    uint64_t none;
+    if (!state) state = &none;
+    *state = 0;
     if (!pipeLock) return kIOReturnNotPrivileged;       // no server known either
     IOReturn rc = kIOReturnSuccess;
+    bool fed = false;
     IOLockLock(pipeLock);
     if (!task || task != theServer) rc = kIOReturnNotPrivileged;
     else if (!seq) rc = kIOReturnBadArgument;
     else {
         // every screen gets the mark: which of them is handed the surface shows only later. But one of them must have shown it
-        // lately (AnaBusyMarks.h: nothing holds back a program that reads any other surface); a window is mostly on one alone
+        // lately, or a surface drawn from it, for a caller that knows what that means (AnaBusyMarks.h); a window is mostly on one alone
         uint32_t n = 0, marked = 0;
         bool shown = !start;
         for (int i = 0; !shown && i < SCAN_PIPES; i++) {
@@ -734,15 +738,17 @@ IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
             if (!p) continue;
             IOLockLock(p->lock);
             shown = p->busy.isShown(sid, mk_now_ns(), kBusyStaleNs);
+            fed |= p->busy.isFed(sid, mk_now_ns(), kBusyStaleNs);
             IOLockUnlock(p->lock);
         }
+        fed = !shown && fed && how == AGPU_TWIN_KNOWS;
         for (int i = 0; i < SCAN_PIPES; i++) {
             ScanPipe *p = pipes[i];
             if (!p) continue;
             n++;
             IOLockLock(p->lock);
             if (!start) p->busy.remove(sid, seq);
-            else if (shown && p->busy.put(sid, seq, mk_now_ns(), kBusyStaleNs)) marked |= 1u << i;
+            else if ((shown || fed) && p->busy.put(sid, seq, mk_now_ns(), kBusyStaleNs)) marked |= 1u << i;
             else rc = kIOReturnNoResources;
             IOLockUnlock(p->lock);
         }
@@ -753,6 +759,23 @@ IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
             pipes[i]->busy.remove(sid, seq);
             IOLockUnlock(pipes[i]->lock);
         }
+    }
+    IOLockUnlock(pipeLock);
+    if (!rc && fed) *state = AGPU_TWIN_SOURCE;
+    return rc;
+}
+
+IOReturn scan_feeds(const void *task, uint32_t sid, uint32_t target)
+{
+    if (!pipeLock) return kIOReturnNotPrivileged;
+    IOReturn rc = kIOReturnNotFound;
+    IOLockLock(pipeLock);
+    if (!task || task != theServer) rc = kIOReturnNotPrivileged;
+    for (ScanPipe *p : pipes) {
+        if (!p || rc == kIOReturnNotPrivileged) continue;
+        IOLockLock(p->lock);
+        if (p->busy.feeds(sid, target, mk_now_ns(), kBusyStaleNs)) rc = kIOReturnSuccess;
+        IOLockUnlock(p->lock);
     }
     IOLockUnlock(pipeLock);
     return rc;

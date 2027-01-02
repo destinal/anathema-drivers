@@ -132,6 +132,7 @@ struct Chip {
 	{
 		uint32_t m = get(0x44200) & 1u << 31;
 		for (int p = 0; p < 3; p++) if (get(0x44408 + 0x10 * p) & get(0x4440C + 0x10 * p)) m |= 1u << (16 + p);
+		if (get(0x44308) & get(0x4430C)) m |= 1;
 		return m;
 	}
 	bool irq() { const uint32_t m = master(); return m >> 31 && m << 1; }
@@ -304,6 +305,19 @@ void interrupts()
 	idIrqDisable(&d);
 	c.event(0, 1);
 	CHECK(!c.irq() && !(c.get(0x44200) >> 31), "still on");
+	// the 3D part, which the firmware or a driver switched on and nobody handles: off at the start, or at its first interrupt
+	c.r[0x44308] = 1; c.r[0x4430C] = 1;
+	idIrqEnable(&d, true, false);
+	CHECK(!c.irq() && !c.get(0x4430C), "the firmware's 3D interrupt stays on");
+	c.r[0x44308] = 1; c.r[0x4430C] = 1;
+	CHECK(c.irq() && !idIrq(&d, 6) && !c.irq() && d.nobody == 1, "a 3D interrupt nobody handles comes again and again");
+	idIrqGT(&d, [](void *) {}, nullptr);
+	c.r[0x44308] = 1; c.r[0x4430C] = 1;
+	idIrqGT(&d, nullptr, nullptr);
+	CHECK(!c.irq() && !c.get(0x4430C), "on after the 3D driver went");
+	c.event(0, 1);
+	CHECK(c.irq() && idIrq(&d, 7) == kIDEvVblank && !c.irq(), "the frames go on");
+	idIrqDisable(&d);
 	// a cause that never clears ends with the interrupt off
 	idIrqEnable(&d, true, false);
 	uint32_t ev = 0;

@@ -17,7 +17,7 @@ typedef int IOReturn; typedef uint32_t IOOptionBits, UInt32; typedef uint8_t UIn
 typedef uint64_t clock_sec_t; typedef uint32_t clock_nsec_t, clock_usec_t; typedef int IOHIDReportType;
 enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotFound, kIOReturnNotResponding, kIOReturnTimeout, kIOReturnNoMemory, kIOReturnNotReady };
 enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, IOPMAckImplied = 0, kIORegistryIterateRecursively = 1,
-       kIOACPIMessageDeviceNotification = 77, kIOACPIAddressSpaceIDEmbeddedController = 3, kIODirectionOut = 2, kIOHIDReportTypeInput = 0,
+       kIOACPIMessageDeviceNotification = 77, kIOACPIAddressSpaceIDEmbeddedController = 3, kIODirectionOut = 2, kIODirectionInOut = 3, kIOHIDReportTypeInput = 0,
        kIODisplayPowerStateOff = 0, kIODisplayPowerStateMinUsable, kIODisplayPowerStateOn, kIOPMClamshellClosed = 1, kIOPMClamshellOpened = 2,
        kIOPMMessageClamshellStateChange = 3, kIOPMSleepNow = 64, kClamshellStateBit = 1, kClamshellSleepBit = 2 };
 #define kIODisplayParametersKey "IODisplayParameters"
@@ -85,6 +85,7 @@ struct IORegistryEntry : OSObject {
 static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
 struct IORegistryIterator : OSObject { size_t at; static IORegistryIterator *iterateOver(const IORegistryPlane *, int) { return refused("iterator") ? nullptr : new IORegistryIterator; } IORegistryEntry *getNextObject() { return at < plane.size() ? plane[at++] : nullptr; } };
 struct IOPMPowerState { unsigned long a, b, c, d, e[8]; };
+struct PE_Video { unsigned long v_baseAddr, v_rowBytes, v_height; }; static PE_Video screenInfo;      // the firmware's screen
 struct IOService; struct IOPMrootDomain;
 static std::set<IOService *> powerTree;             // who is called at a sleep
 static int gIOGeneralInterest;
@@ -106,14 +107,29 @@ struct IOService : IORegistryEntry {
     void joinPMtree(IOService *) {} void makeUsable() {} void registerPowerDriver(IOService *, IOPMPowerState *, unsigned) {}
     unsigned long lit = 2; unsigned long getPowerState() { return lit; }
     Interest hears; void *who, *ref; void registerInterest(int, Interest f, void *w, void *r = nullptr) { hears = f; who = w; ref = r; }
-    IOService *getPlatform() { return this; }
+    IOService *getPlatform() { return this; } IOReturn getConsoleInfo(PE_Video *v) { if (refused("console")) return kIOReturnUnsupported; *v = screenInfo; return 0; }
     static inline IOPMrootDomain *domain; static IOPMrootDomain *getPMRootDomain() { return domain; }
     static OSDictionary *serviceMatching(const char *) { return refused("matching") ? nullptr : new OSDictionary; } static inline IOService *there; static IOService *waitForMatchingService(OSDictionary *, uint64_t) { if (there) there->retain(); return refused("wait") ? (there ? there->release() : void(), nullptr) : there; } static OSIterator *getMatchingServices(OSDictionary *) { return nullptr; }
     static IOService *copyMatchingService(OSDictionary *) { return nullptr; }
     template <class A, class B> static void publishResource(A, B) {} template <class... A> IOReturn messageClient(A...) { return 0; } template <class... A> IOReturn messageClients(A...) { told++; return 0; }
     void free() override { if (powerTree.count(this)) { puts("  FAILED: freed while in the power tree"); exit(1); } OSObject::free(); }
 };
-struct IOPMrootDomain : IOService { IOReturn receivePowerNotification(UInt32 m) { asked += m == kIOPMSleepNow; return 0; } };
+static std::function<void(UInt32)> rootHears;
+struct IOPMrootDomain : IOService { IOReturn receivePowerNotification(UInt32 m) { if (rootHears) rootHears(m); asked += m == kIOPMSleepNow; return 0; } };
+// the root domain's news of a sleep, and what answers it later
+struct IOPowerStateChangeNotification { void *powerRef; unsigned long returnValue, stateNumber, stateFlags; };
+enum { kIOMessageCanSystemSleep = 0x270, kIOMessageSystemWillSleep = 0x280, kIOMessageSystemHasPoweredOn = 0x300 };
+static std::string story;            // what happened, in order
+struct IONotifier { IOService::Interest hears; void *who; void remove() { story += "removed "; hears = nullptr; } };
+static IONotifier *news; static int refusesAnswer; static std::vector<void *> answered;
+static IONotifier *registerSleepWakeInterest(IOService::Interest f, void *who, void * = nullptr) { return refused("news") ? nullptr : news = new IONotifier{f, who}; }
+static IOReturn acknowledgeSleepWakeNotification(void *ref) { if (refusesAnswer) { refusesAnswer--; return kIOReturnNoMemory; } story += "answered "; answered.push_back(ref); return 0; }
+typedef void *thread_call_param_t; struct Later { void (*what)(void *, void *); void *who; uint64_t at; }; typedef Later *thread_call_t; static int laters;
+enum { THREAD_CALL_PRIORITY_KERNEL = 1, THREAD_CALL_OPTIONS_ONCE = 1, kMillisecondScale = 1000000 };
+static thread_call_t thread_call_allocate_with_options(void (*f)(void *, void *), void *who, int, int o) { if (o != THREAD_CALL_OPTIONS_ONCE) { puts("  FAILED: a thread call that can't be waited for"); exit(1); } if (refused("thread call")) return nullptr; laters++; return new Later{f, who, 0}; }
+static void thread_call_enter_delayed(thread_call_t t, uint64_t at) { t->at = at; }
+static void thread_call_cancel_wait(thread_call_t t) { story += "cancelled "; t->at = 0; }
+static void thread_call_free(thread_call_t t);
 struct IOACPIAddress { uint64_t addr64; };
 struct IOACPIPlatformDevice : IOService {
     std::map<std::string, std::function<OSObject *()>> says; std::string id;
@@ -133,7 +149,21 @@ struct IOPMPowerSource : IOService {
     void setAtWarnLevel(bool) {} void updateStatus() {} void setAdapterInfo(int) {} void setLocation(int) {} void setManufacturer(const OSSymbol *) {} void setModel(const OSSymbol *) {} void setDeviceName(const OSSymbol *) {} void setSerial(const OSSymbol *) {}
     bool settingsChangedSinceUpdate; template <class... A> void setPSProperty(A...) {}
 };
-struct IOMemoryDescriptor : OSObject {};
+#define kIOMapWriteCombineCache 4
+static std::vector<unsigned char> screenMemory; static int screenMaps, wrongMaps;
+#ifndef PAGE_SHIFT
+#define PAGE_SHIFT 12
+#define PAGE_MASK 4095
+#endif
+typedef unsigned ppnum_t; typedef uint64_t addr64_t; extern "C" { void *kernel_pmap = &screenMaps; }      // the family's map of the screen: at 0xffffff9012345000, pages in a row unless "scattered"
+static uint64_t familyMap = 0xffffff9012345000; static bool scattered;
+extern "C" ppnum_t pmap_find_phys(void *map, addr64_t at) { if (map != kernel_pmap || at < familyMap || at >= familyMap + screenMemory.size()) return 0; uint64_t n = (at - familyMap) >> PAGE_SHIFT; return 0x80000 + n + (scattered && n); }
+struct IOMemoryMap : OSObject { uintptr_t getVirtualAddress() { return (uintptr_t)screenMemory.data(); } ~IOMemoryMap() { screenMaps--; } };
+struct IOMemoryDescriptor : OSObject {
+    bool counted; ~IOMemoryDescriptor() { screenMaps -= counted; }
+    static IOMemoryDescriptor *withPhysicalAddress(unsigned long at, uint64_t bytes, int way) { wrongMaps += at != 0x80000000; if (refused("screen") || way != kIODirectionInOut /* the kernel complains about a map to write */ || (at && at != 0x80000000) || bytes > screenMemory.size()) return nullptr; auto *d = new IOMemoryDescriptor; screenMaps += d->counted = true; return d; }
+    IOMemoryMap *map(int) { if (refused("map")) return nullptr; screenMaps++; return new IOMemoryMap; }
+};
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor { static IOBufferMemoryDescriptor *withBytes(const void *, size_t, int) { return refused("buffer") ? nullptr : new IOBufferMemoryDescriptor; } };
 struct IOHIDDevice : IOService {
     virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const = 0;
@@ -155,15 +185,17 @@ struct IOWorkLoop : OSObject {
     static IOWorkLoop *workLoop() { return refused("work loop") ? nullptr : new IOWorkLoop; }
     IOReturn addEventSource(IOEventSource *s) { if (refused("event source")) return kIOReturnNoMemory; s->retain(); in.insert(s); return 0; }
     IOReturn removeEventSource(IOEventSource *s) { if (in.erase(s)) s->release(); return 0; }
-    IOReturn runAction(Action a, OSObject *t) { return a(t, nullptr, nullptr, nullptr, nullptr); }
+    static inline int shut;
+    IOReturn runAction(Action a, OSObject *t) { shut++; IOReturn r = a(t, nullptr, nullptr, nullptr, nullptr); shut--; return r; }
 };
+static void thread_call_free(thread_call_t t) { if (t->at || IOWorkLoop::shut != 1) { puts("  FAILED: a thread call freed while it may still be set"); exit(1); } laters--; delete t; }
 static int armed, soon;
 struct IOTimerEventSource : IOEventSource { bool on; OSObject *whose; void (*what)(OSObject *, IOTimerEventSource *); template <class A> static IOTimerEventSource *timerEventSource(OSObject *o, A a) { if (refused("timer")) return nullptr; auto *t = new IOTimerEventSource; t->whose = o; t->what = a; return t; }
     void ring() { if (!on) return; on = false; armed--; what(whose, this); }
     void setTimeoutMS(UInt32 ms) { soon += ms == 1; armed += !on; on = true; } void free() override { armed -= on; OSObject::free(); } };
 struct IOLock {}; static IOLock *IOLockAlloc() { if (refused("lock")) return nullptr; locks++; return new IOLock; } static void IOLockFree(IOLock *l) { locks--; delete l; } static void IOLockLock(IOLock *) {} static void IOLockUnlock(IOLock *) {}
 static int lines; static void IOLog(const char *, ...) { lines++; }
-static void IODelay(unsigned) {} static void IOSleep(unsigned) {} static uint64_t clockNow; static void clock_get_uint64(uint64_t *t) { *t = clockNow; }
+static void IODelay(unsigned) {} static unsigned slept; static void IOSleep(unsigned ms) { slept += ms; } static uint64_t clockNow; static void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *t) { *t = clockNow + (uint64_t)n * scale; } static uint64_t clockStep; static void clock_get_uint64(uint64_t *t) { *t = clockNow += clockStep; }
 #define clock_get_uptime clock_get_uint64
  static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 static uint64_t seconds; static void clock_get_system_nanotime(clock_sec_t *s, clock_nsec_t *n) { *s = seconds; *n = 0; }
@@ -288,6 +320,42 @@ int main()
         d->publish(BatteryInfo(), BatteryState(), true); check(d->source && d->source->shown, "no power source without /product");
     }
     every<AnathemaLid>("lid", lid);
+    {   // without an embedded controller only its own notifications poll it: where the lid gives no answer it has to come back by itself
+        auto *l = new AnathemaLid; l->start(lid); l->poll(); UInt32 open = l->hurry; lid->says.erase("_LID"); l->poll();
+        if (open || l->hurry != 1000) { printf("  FAILED: lid: comes back after %u ms open, %u ms without an answer\n", (unsigned)open, (unsigned)l->hurry); bad++; }
+        lid->says["_LID"] = number(1);
+    }
+    {   // the sleep under a closed lid waits for the lock window, and its answer comes whatever happens
+        auto check = [&](bool ok, const char *what) { if (!ok) { printf("  FAILED: late answer: %s (%s)\n", what, story.c_str()); bad++; } };
+        auto *domain = IOService::domain; IOService::domain = new IOPMrootDomain; clockNow = 1000000000;
+        rootHears = [](UInt32 m) { story += m == kIOPMClamshellClosed ? "closed " : "opened "; };
+        uintptr_t number_ = 0x10000;
+        auto asks = [&](UInt32 type, vm_size_t size = sizeof(IOPowerStateChangeNotification)) { IOPowerStateChangeNotification n = {(void *)++number_, 0, 0, 0}; story.clear(); answered.clear();
+            if (news && news->hears) news->hears(news->who, nullptr, type, IOService::domain, size ? &n : nullptr, size); return n.returnValue; };
+        auto make = [&](bool closed) { news = nullptr; lid->says["_LID"] = number(1); auto *l = new AnathemaLid; l->start(lid); l->poll(); if (closed) { lid->says["_LID"] = number(0); l->poll(); } return l; };
+        auto fires = [&](AnathemaLid *l) { uint64_t ms = l->due->at ? (l->due->at - clockNow) / 1000000 : 0; if (ms) { clockNow = l->due->at; l->due->at = 0; l->due->what(l->due->who, nullptr); } return ms; };
+        auto one = [&] { return answered.size() == 1 && answered[0] == (void *)number_; };
+        auto *l = make(false); check(news, "no news of a sleep"); check(!asks(kIOMessageSystemWillSleep) && !l->due->at, "waits with the lid open");
+        l = make(true); check(asks(kIOMessageSystemWillSleep) == 30000000, "doesn't wait under the lid"); check(answered.empty() && fires(l) == 3500 && one(), "not answered after 3.5 s");
+        check(!fires(l) && one(), "answered twice");
+        check(!asks(kIOMessageSystemWillSleep) && !l->due->at, "dark for 3.5 s and waits again");
+        l->stop(lid); l = make(true);     // closed just now: a display dark for 3.5 s would not wait anyway
+        check(news->hears(news->who, nullptr, kIOMessageSystemWillSleep, nullptr, nullptr, sizeof(IOPowerStateChangeNotification)) == 0, "no argument"); check(!asks(kIOMessageCanSystemSleep) && !asks(kIOMessageSystemHasPoweredOn) && !asks(kIOMessageSystemWillSleep, 8) && !asks(kIOMessageSystemWillSleep, 0) && !l->due->at, "holds up something else");
+        for (uint64_t ms : {2000, 3600}) { l = make(true); clockNow += ms * 1000000; check(asks(kIOMessageSystemWillSleep) == (ms < 3500 ? 30000000 : 0) && fires(l) == (ms < 3500 ? 3500 - ms : 0), "not counted from the closing"); }
+        l = make(true); asks(kIOMessageSystemWillSleep); lid->says["_LID"] = number(1); l->poll(); check(story == "opened answered " && one(), "opened: not answered at once"); fires(l); check(one(), "opened: answered twice");
+        for (int n : {0, 1, 40}) {          // the driver's end with an answer open, which isn't taken at once
+            l = make(true); asks(kIOMessageSystemWillSleep); refusesAnswer = n; slept = 0; const int had = laters; l->stop(lid);
+            check(one() && !story.find("removed cancelled "), "stopped: the answer is lost"); check(slept == (unsigned)n * 100 && laters == had - 1 && !l->due && !l->news, "stopped: not ended"); l->stop(lid); check(one(), "stopped twice");
+        }
+        l = make(true); asks(kIOMessageSystemWillSleep); refusesAnswer = 3; check(fires(l) == 3500 && fires(l) == 100 && fires(l) == 100 && fires(l) == 100 && one(), "not taken: not answered again"); l->stop(lid);
+        // neither a thread call nor the news: no sleep waits, and the lid works
+        for (const char *what : {"thread call", "news"}) for (int n = 1; n < 60; n++) {
+            failed.clear(); news = nullptr; lid->says["_LID"] = number(1); l = new AnathemaLid; failAt = n; bool up = l->start(lid); failAt = 0; if (failed != what) continue;
+            check(up && !l->news && (what[0] == 'n' || !l->due), "started wrongly without it"); l->poll(); story.clear(); lid->says["_LID"] = number(0); l->poll(); check(story == "closed ", "the lid doesn't work without it");
+            l->stop(lid); failed = what; n = 99;
+        }
+        check(failed == "news", "never refused"); rootHears = nullptr; IOService::domain = domain; lid->says["_LID"] = number(1);
+    }
     every<AnathemaPanel>("panel", panel);
     {   // the display driver's light: only without the firmware's own
         auto *gpu = new Light;
@@ -406,6 +474,26 @@ int main()
         l->doIntegerSet(nullptr, l->powerKey, 0); is("display off", list[2]); l->doIntegerSet(nullptr, l->powerKey, 2); is("on again", low);
         slider(1024); level = -1; UInt32 down = 0x87; AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("a key, macOS sets the light", -1);
         l->macSets = false; for (int i = 0; i < 20; i++) AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("20 times the key, nobody else sets it", low);
+    }
+    // the firmware's screen: the old picture goes while the panel is dark, and only there and then
+    {
+        const unsigned row = 5120, rows = 800; const size_t size = (size_t)row * rows;
+        auto lid = [&](AnathemaBacklight *l, UInt32 what, bool dark) { l->message(what, nullptr, (void *)(uintptr_t)dark); };
+        auto left = [&](const char *what, size_t want) { size_t n = 0; for (auto b : screenMemory) n += b != 0; if (n != want || screenMaps || wrongMaps) { printf("  FAILED: the old picture, %s: %zu bytes of it left, not %zu, %d maps\n", what, n, want, screenMaps); bad++; } screenMemory.assign(size + row, 255); };
+        auto *l = new AnathemaBacklight; panel->retain(); l->init(); l->startPanel(panel, panel); screenInfo = {0x80000001, row, rows}; screenMemory.assign(size + row, 255);
+        lid(l, kAnathemaMessageWipe, false); left("the panel is lit", size + row);
+        lid(l, kAnathemaMessageLid, true); left("the lid closes", size + row);
+        lid(l, kAnathemaMessageWipe, false); left("the lid opens", row);
+        clockStep = 1000000; lid(l, kAnathemaMessageWipe, false); left("a slow card", size + row - 300 * row); clockStep = 0;
+        for (int n = 1; n <= 3; n++) { failAt = n; lid(l, kAnathemaMessageWipe, false); failAt = 0; left("something refused", size + row); }
+        screenInfo.v_baseAddr = familyMap; lid(l, kAnathemaMessageWipe, false); left("the family's own map", row);
+        scattered = true; lid(l, kAnathemaMessageWipe, false); left("not in one piece", size + row); scattered = false;
+        familyMap += 1 << 30; lid(l, kAnathemaMessageWipe, false); left("the family's map is gone", size + row); familyMap -= 1 << 30;
+        screenInfo = {familyMap - 4032, 64, 1}; lid(l, kAnathemaMessageWipe, false); left("a small one, its map is gone", size + row);
+        screenInfo = {1, row, rows}; lid(l, kAnathemaMessageWipe, false); left("no screen", size + row);
+        screenInfo = {0x80000001, row, 0}; lid(l, kAnathemaMessageWipe, false); left("no size", size + row);
+        screenInfo = {0x80000001, row, rows}; lid(l, kAnathemaMessageLid, false); lid(l, kAnathemaMessageWipe, false); left("lit again", size + row);
+        auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); lid(l, kAnathemaMessageLid, true); l->setDisplay(d); lid(l, kAnathemaMessageWipe, false); left("a driver of its own draws", size + row);
     }
     // the level of the last session, handed over by the helper: only before anybody chose one, and never a dark login window
     panel->says["_BCL"] = []() -> OSObject * { auto *a = new OSArray; for (int v = 0; v < 103; v++) { auto *n = new OSNumber; n->v = v < 2 ? 100 : v - 2; a->a.push_back(n); } return a; };

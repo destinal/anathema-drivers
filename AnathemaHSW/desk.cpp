@@ -1,5 +1,6 @@
 // desk.cpp: may this start draw the desktop on the chip, and how did it go? The record is NVClean's (accelkeep.cpp, accelstate.h), in
-// /private/var/db/anathema-hsw.accel: a start that hung or lost its power is followed by a plain one, two of them turn it off.
+// /private/var/db/anathema-hsw.accel: a start that hung or lost its power is followed by a plain one, two of them turn it off. What
+// macOS outlived turns it off for some starts only (ACCEL_RETRY).
 // The chip's engine is not touched before the record says "trying" on the disk, nor at all in a plain start.
 // SPDX-License-Identifier: MIT
 #include <IOKit/IOLib.h>
@@ -34,6 +35,9 @@ static void pipeFlag(bool) {}
 #endif
 
 static void nameAccelerator();
+static int ask(IntelDesk *now, uint64_t *handed);
+static void restWatch(void *);
+static char restWhy[128];
 static bool late() { return pci->getProperty(kIntelDeskLate) != nullptr; }
 
 // Once the Data volume can be written. WindowServer waits for us meanwhile, and only so long (AnathemaFB); before it asks, nobody does
@@ -69,24 +73,55 @@ bool hswDeskMay(IOPCIDevice *device, const volatile bool *stop)
 	if (use == kAccelUse || force) nameAccelerator(), pipeFlag(true);
 	if (use == kAccelUse || force) { mk_log("desktop: tried on the chip%s", force ? " (" HSW_ARG "desk=1, no record)" : ""); return true; }
 	if (use == kAccelNoRecord) mk_log("desktop: no record of it can be kept on the disk: software in this start");
+	else if (use == kAccelPauses) {
+		char next[160];
+		persist_accel_next(next, sizeof next);
+		mk_log("desktop: software in this start (%s): %s", why, next);
+		strlcpy(restWhy, why, sizeof restWhy);
+		watching = true;
+		if (mk_thread_start(restWatch, nullptr)) watching = false;              // this start isn't counted then
+	}
 	else if (use == kAccelRests) mk_log("desktop: %s: software in this start, the next one tries once more", why);
+	else if (kAccelRetry) mk_log("desktop: starts that did not end well (%s): off until the driver is updated or /private/var/db/" ACCEL_NAME ".accel is deleted", why);
 	else mk_log("desktop: it failed twice (%s): off until the driver is updated or /private/var/db/" ACCEL_NAME ".accel is deleted", why);
 	return false;
 }
 
-// slow: no picture in time, and nothing against the chip
-static void failed(const char *why, bool slow = false)
+// slow: no picture in time, and nothing against the chip. offered: WindowServer could have it by then
+static void failed(const char *why, bool slow = false, bool offered = true)
 {
 	nvc_accel_mark_off(pci, slow ? nullptr : why);
 	pipeFlag(false);
 	mk_log("desktop: %s: software from WindowServer's next start on", why);
 	if (kept && slow) persist_accel_slow(why);
-	else if (kept) persist_accel_result(false, why);
+	else if (kept) persist_accel_result(false, why, offered);
+	if (!kAccelRetry || !kept) return;
+	char next[160];
+	persist_accel_next(next, sizeof next);
+	mk_log("desktop: %s", next);
+}
+
+// Counts this start towards the next try, if it is a good one
+static void restWatch(void *)
+{
+	uint64_t seen = 0, from = 0;
+	while (!watchEnd) {
+		IOSleep(1000);
+		IntelDesk now = {};
+		uint64_t handed = 0;
+		if (ask(&now, &handed) <= 0 || !accelRestedFor(&seen, &from, now.serverAt, mk_now_ns())) continue;
+		char next[160];
+		const bool counted = persist_accel_rested(restWhy);
+		persist_accel_next(next, sizeof next);
+		mk_log("desktop: a good start in software%s: %s", counted ? "" : ", NOT written down", next);
+		break;
+	}
+	watching = false;
 }
 
 void hswDeskFailed(const char *why)             // before it was offered
 {
-	failed(why);
+	failed(why, false, false);
 	kept = false;
 	pci->setProperty(kIntelDeskWait, false);
 }
@@ -160,11 +195,27 @@ static void tellSteps(const HswDesk &d, const IntelDesk &now, uint64_t t, const 
 	if (done) mk_log("desktop: %s", text);
 }
 
+// did WindowServer `pid` give up the display pipe itself before it was gone, on any of its screens?
+static IntelEnd endOf(int pid)
+{
+	IOService *fb[kHswScreens] = {};
+	IntelEnd end = kIntelEndUnknown;
+	for (uint32_t i = 0, n = hswDeskScreens(fb); i < n; i++) {
+		OSObject *p = fb[i]->copyProperty(kIntelDeskLeft);
+		OSNumber *v = OSDynamicCast(OSNumber, p);
+		end = intelDeskEnd(end, v, v ? v->unsigned32BitValue() : 0, pid);
+		OSSafeReleaseNULL(p);
+		fb[i]->release();
+	}
+	return end;
+}
+
 static void watch(void *)
 {
 	HswDesk d = {};
 	// AnathemaAccel starts on the chip now; WindowServer is let through when it is there
 	uint32_t ms = 0;
+	bool opened = false;
 	while (!pci->getProperty("AnathemaMetal") && ms < 15000 && !watchEnd) { IOSleep(50); ms += 50; }
 	if (pci->getProperty("AnathemaMetal")) pci->waitQuiet(5000000000ull);
 	else nvc_accel_mark_off(pci, nullptr);          // no accelerator of ours (no Metal wanted, another framebuffer): nothing against the chip
@@ -189,6 +240,17 @@ static void watch(void *)
 		hswDeskSame(&now, d, asked);
 		const uint64_t t = mk_now_ns(), first = d.first;
 		const AccelJobs jobs = accelJobsUnpack(nvc_server_jobs());
+		const int was = d.openPid;
+		if (now.serverAt && !opened) {
+			opened = true;
+			if (endOf(0) == kIntelEndUnknown) mk_log("desktop: AnathemaFB is from another build, it doesn't tell a log out from a crash (no " kIntelDeskLeft ")");
+		}
+		if (was && now.serverAt && now.pid != was) {
+			const IntelEnd end = endOf(was);
+			d.leftPid = hswDeskLeft(end, was);
+			mk_log("desktop: WindowServer %d is gone%s", was, end == kIntelEndItself ? ", it had given up the display pipe itself" :
+			       end == kIntelEndGone ? " without giving up the display pipe" : ", nobody can tell how");
+		}
 		const HswDeskSays s = hswDeskLook(&d, now, t, jobs, handed, HGT_JOB_ALONE_MS);     // no job may take longer, not even one that nobody waits for
 		if (HGT_GEN == 8) tellSteps(d, now, t, jobs);
 		if (!first && d.first) mk_log("desktop: first picture %llu ms after WindowServer's open", (d.first - d.seen) / 1000000);

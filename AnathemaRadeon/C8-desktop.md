@@ -156,3 +156,21 @@ stage. Compare the WindowServer PID, `AnathemaRadeonPrograms` and
 Original contributions are MIT licensed. The build retains the upstream
 notices and uses separately provided firmware. No firmware or OS binaries
 are included.
+
+## Review changes after the guest measurements
+
+The C8 desktop now rechecks the XFX board and all three BAR resources
+at start, before memory enable. A refused PCI handoff clears the wait
+flag. The host test compiles the probe and PCI portion of start from
+AnathemaRadeon.cpp and changes the slot, PCI IDs, resources, and PCI
+command readback. It touches no card.
+
+The MP1 13.0.0 list in xkpi_smu_rules.h uses the public message IDs in
+AMD's MIT-licensed smu_v13_0_0_ppsmc.h at drm-kmod a6dd136. It permits
+version, feature, clock and power queries, driver table readback and
+keeping graphics awake. The amdgpu mailbox filter acknowledges other
+requests without sending them, including table uploads, clock limits,
+feature mask changes and reset. The separate display mailbox is outside
+this list. A host test checks every 8-bit command and rejects high-bit
+aliases. These changes still need a cold guest run. The measurements
+above predate the filter and cannot establish that startup still works.

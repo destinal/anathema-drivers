@@ -76,3 +76,15 @@ $(OUT)/nv-kernel.o: $(BCS) $(OUT)/exports.txt
 	opt -passes='internalize,globaldce,default<O2>' -internalize-public-api-file=$(OUT)/exports.txt $(OUT)/rm.bc -o $(OUT)/rm-opt.bc
 	llc -O2 -filetype=obj -relocation-model=static -code-model=kernel $(OUT)/rm-opt.bc -o $@
 	@echo "built $@"
+
+# src/nvos/mailbox.c on this machine over NVIDIA's own files for the card's mailbox and UUID. No .o: build.sh links those
+HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -emit-llvm -O2,$(CFLAGS)) -U__linux__ -O1 -g \
+  -ffunction-sections -fdata-sections -std=gnu11
+$(OUT)/mailboxcheck: $(HERE)/../tools/mailboxcheck.c $(HERE)/../tools/mailboxwake.cpp $(HERE)/../src/kext/cardsleep.h $(HERE)/../src/nvos/mailbox.c \
+  $(HERE)/../src/nvos/mailbox.h $(HERE)/../src/nvos/nvos.h $(HERE)/../src/mk.h
+	@mkdir -p $(OUT)
+	@cd $(SRC) && $(CLANG) $(HOSTFLAGS) -c $(UNIXSRC)/osapi.c -o $@-osapi.host
+	@cd $(SRC) && $(CLANG) $(HOSTFLAGS) -c src/kernel/platform/chipset/pci_pbi.c -o $@-pbi.host
+	@$(CLANG) -std=gnu++17 -O1 -Wall -Wextra -fno-exceptions -fno-rtti -c $(HERE)/../tools/mailboxwake.cpp -o $@-wake.host
+	@cd $(SRC) && $(CLANG) $(HOSTFLAGS) -I$(HERE)/../src/nvos -Wl,--gc-sections $< $@-osapi.host $@-pbi.host $@-wake.host -o $@
+	@cd $(SRC) && $(CLANG) $(HOSTFLAGS) -DNVC_TEST_MAILBOX -I$(HERE)/../src/nvos -Wl,--gc-sections $< $@-osapi.host $@-pbi.host $@-wake.host -o $@-test

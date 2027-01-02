@@ -34,6 +34,13 @@ struct DisplaySleep {
         for (int i = 0; i < 32; i++) if (those & 1u << i) io.go(i);
         asleep &= ~(1u << n);
     }
+    // The display comes on in a wake in the background, in which the heads stayed dark: light() lights them all. What was drawn in it is old
+    template <class Io, class Light> void lit(Io &io, uint32_t those, Light light)
+    {
+        for (int i = 0; i < 32; i++) if (those & 1u << i) io.forget(i);
+        light();
+        for (int i = 0; i < 32; i++) if (those & 1u << i) io.go(i);
+    }
     // the machine slept in between: the wake lights the heads itself
     void over(int n) { asleep &= ~(1u << n); dark = false; }
 };

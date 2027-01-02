@@ -1,6 +1,6 @@
 /* Between a precision touchpad's frames and whoever makes something of them: frames that can be relied on, whatever the pad.
  *  - time: ours where the pad's scan time stands still or only counts its reports, and it never goes back;
- *  - fingers: numbered 0 to 9, the lowest that is free, whatever contact IDs the pad gives (the specification leaves them
+ *  - fingers: numbered 0 to 14, the lowest that is free, whatever contact IDs the pad gives (the specification leaves them
  *    open, some pads count up for ever);
  *  - rest: a pad may say nothing while fingers rest, or repeat its last report. Both keep the fingers and the button down.
  * From the HID usage tables and Microsoft's description of precision touchpads. No kernel dependencies: test_touchpad.cpp. */
@@ -8,7 +8,7 @@
 #include "touchpad.h"
 
 struct TouchTrack {
-    enum { kPlaces = 10 };
+    enum { kPlaces = Touchpad::kSlots };      // macOS counts up to 15: a contact has 4 bits, and the 16th of them it never showed
     enum : uint32_t {                       // 100 us
         kGap = 2000,                        // the longest step told while something is down
         kKeep = 1500,                       // so often a resting finger is told again
@@ -21,7 +21,7 @@ struct TouchTrack {
     enum { kSlow = 8, kSlowFrames = 4 };
 
     Touchpad pad;
-    struct Place { uint32_t id; int32_t x, y; } place[kPlaces];
+    struct Place { uint32_t id; int32_t x, y; uint16_t touch, across; uint8_t going; } place[kPlaces];
     uint16_t mask;                          // the places that are taken
     TouchFrame told;                        // the last frame handed on
     bool started, ended;                    // ended: told was the end of a touch
@@ -69,11 +69,11 @@ struct TouchTrack {
                 }
                 if (k == kPlaces) continue;
                 cur |= (uint16_t)(1u << k);
-                place[k] = {f.id, f.x, f.y};
+                place[k] = {f.id, f.x, f.y, f.touch, f.across, f.going};
             }
         watchRest(in.clock, gap, in.count == 1 ? cur : 0);
         for (unsigned k = 0; k < kPlaces; k++)
-            if (cur >> k & 1) out.finger[out.count++] = {k, true, false, place[k].x, place[k].y};
+            if (cur >> k & 1) out.finger[out.count++] = {k, true, false, place[k].x, place[k].y, place[k].touch, place[k].across, place[k].going};
         out.button = in.button;
         const bool end = mask && !cur;
         mask = cur;

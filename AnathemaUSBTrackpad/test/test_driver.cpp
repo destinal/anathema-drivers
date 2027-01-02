@@ -106,6 +106,16 @@ struct IOUSBHostInterface : IOService {
     IOUSBHostPipe *pipe = new IOUSBHostPipe; std::atomic<IOService *> by{nullptr}; int opened = 0, closed = 0;
     uint8_t setting[4] = {0x10, 0x22, 0x33, 0x77}; std::atomic<bool> silent{false}, garbage{false}, shortAnswer{false}, refuses{false}; std::atomic<int> requests{0}, switched{0}, failNext{0}; uint64_t waitedMs = 0;
     ~IOUSBHostInterface() { pipe->release(); dev->release(); }
+    std::vector<uint8_t> word; int asked = 0, answered = 0; uint8_t about = 0; int cut = -1;      // word: its report DB, empty: it has none. cut: it stops after so many bytes
+    IOReturn itself(const StandardUSB::DeviceRequest &q, uint8_t *b, uint32_t &got) {
+        NEVER(q.wIndex != i.bInterfaceNumber || q.wValue >> 8 != 3); asked++; const uint8_t id = (uint8_t)q.wValue;
+        if (word.empty()) return kStalled;
+        if (q.bmRequestType == 0x21) { NEVER(q.bRequest != 9 || id != 1 || q.wLength != 2 || b[0] != 1); about = b[1]; got = 2; return 0; }
+        NEVER(q.bmRequestType != 0xa1 || q.bRequest != 1);
+        std::vector<uint8_t> a = word; const size_t n = word.size() - 1; if (id == 1) a = {1, about, 0, (uint8_t)n, (uint8_t)(n >> 8)}; else NEVER(id != 0xdb || about != 0xdb || q.wLength != a.size());
+        if (id == 0xdb && cut >= 0 && a.size() > (size_t)cut) a.resize(cut);
+        got = (uint32_t)std::min<size_t>(a.size(), q.wLength); memcpy(b, a.data(), got); answered++; return got < q.wLength ? kIOReturnUnderrun : 0;
+    }
     bool isFingers() const { return setting[0] & 1; }
     IOUSBHostDevice *getDevice() { return dev; }
     const StandardUSB::InterfaceDescriptor *getInterfaceDescriptor() { return &i; } const StandardUSB::ConfigurationDescriptor *getConfigurationDescriptor() { return &cfg; }
@@ -113,9 +123,10 @@ struct IOUSBHostInterface : IOService {
     void close(IOService *c) { NEVER(by != c); NEVER(pipe->c); by = nullptr; closed++; }
     IOUSBHostPipe *copyPipe(uint8_t a) { NEVER(a != 0x83); if (refused()) return nullptr; pipe->retain(); return pipe; }
     IOReturn deviceRequest(const StandardUSB::DeviceRequest &q, void *b, uint32_t &got, uint32_t ms) {
-        NEVER(inHeard); NEVER(!by); NEVER(!ms || ms > 1000); requests++; got = 0; if (pipe->during) pipe->during();
+        NEVER(inHeard); NEVER(!by); NEVER(!ms || ms > 1000); got = 0; const bool self = (q.bmRequestType & 0x60) == 0x20; if (!self) requests++; if (pipe->during) pipe->during();
         if (pipe->dead) return kIOReturnNotResponding;
         if (silent) { waitedMs += ms; clockNs += ms * 1000000ull; return kTimeout; }
+        if (self) return itself(q, (uint8_t *)b, got);
         if (failNext) { failNext--; return kIOReturnIOError; }
         if (refuses) return kStalled;
         NEVER(q.wIndex != 1 || q.wLength != 4);
@@ -169,7 +180,7 @@ struct Rig {
             CHECK(t()->getWorkLoop());         // its own, or macOS can stop it while its own note waits for the loop that is held
             for (int i = 0; i < stops; i++) { Loop l; d->stop(u); }
             CHECK(!u->by && u->opened == u->closed && !u->pipe->c && !sleepNews && calls.empty());
-            const int before = u->requests; pass(6000); CHECK(u->requests == before && dev->got == got && !dev->late);
+            const int before = u->requests + u->asked; pass(6000); CHECK(u->requests + u->asked == before && dev->got == got && !dev->late);
             dev->release();
             d->detach(u);
         }
@@ -183,14 +194,14 @@ static void part(const char *s) { printf("%s\n", s); }
 #ifdef REAL_FORMAT
 /* The same with the format of 05ac:0291 (pad_format.h). An identity it uses again after a lift that got lost looks like the same
  * finger: macOS must be told of a lift in between, whatever the cause */
-struct Finger { uint8_t id, state; int x, y, touch; };
+struct Finger { uint8_t id, state; int x, y, touch, across = 0; };
 static std::vector<uint8_t> real(std::vector<Finger> f, bool button = false) {
     std::vector<uint8_t> r(38 + 28 * f.size());
     const uint32_t ms = (uint32_t)(clockNs / 1000000);
     r[0] = 2; r[1] = button; r[20] = (uint8_t)(28 * f.size()); r[21] = (uint8_t)(28 * f.size() >> 8); r[22] = (uint8_t)f.size(); r[23] = button;
     for (int i = 0; i < 4; i++) r[12 + i] = (uint8_t)(ms >> 8 * i);
     uint8_t *p = &r[36];
-    for (Finger &a : f) { p[0] = a.id; p[1] = a.state; int k = 4; for (int v : {a.x, a.y}) { p[k] = (uint8_t)v; p[k + 1] = (uint8_t)(v >> 8); k += 2; } p[17] = 0x40; p[18] = (uint8_t)a.touch; p[20] = (uint8_t)a.touch; p += 28; }
+    for (Finger &a : f) { p[0] = a.id; p[1] = a.state; int k = 4; for (int v : {a.x, a.y}) { p[k] = (uint8_t)v; p[k + 1] = (uint8_t)(v >> 8); k += 2; } p[17] = 0x40; const int s = a.across ? a.across : a.touch; p[18] = (uint8_t)a.touch; p[19] = (uint8_t)(a.touch >> 8); p[20] = (uint8_t)s; p[21] = (uint8_t)(s >> 8); p += 28; }
     return r;
 }
 /* RECORDING=FILE: what a real pad said (a line "seconds ep 83 len N HEX" each), with its own pauses, and what Apple's driver is told at
@@ -228,8 +239,45 @@ int main(int argc, char **argv) {
       CHECK(r.fingers() == 2 && r.t()->track.mask == 3); r.say(real({{3, 7, -1000, 2100, 0}, {4, 4, 900, 2200, 150}})); CHECK(r.fingers() >= 1 && r.t()->track.mask == 2);
       r.say(real({{4, 4, 900, 2200, 200}}, true)); CHECK(r.button() && r.pressed()); r.say(real({{4, 0, 900, 2200, 0}})); CHECK(!r.button() && !r.pressed() && !r.t()->touched());
       std::vector<Finger> all; for (uint8_t i = 1; i <= 16; i++) all.push_back({i, 4, -4000 + 500 * i, 3000, 150});
-      r.say(real(all)); CHECK(r.t()->track.down() && !r.d->strange); r.say({2, 0}); r.say({2, 1, 5, 5, 0, 0, 0, 0}); CHECK(r.t()->track.down()); r.say(real({})); CHECK(!r.t()->track.down());
+      for (const size_t n : {10, 11, 15, 16}) { r.say(real(std::vector<Finger>(all.begin(), all.begin() + n))); CHECK(r.t()->track.down() && !r.d->strange && r.fingers() == (int)std::min<size_t>(n, 15)); }     // as many as macOS counts
+      for (const size_t n : {15, 11, 10}) { r.say(real(std::vector<Finger>(all.begin(), all.begin() + n))); CHECK(__builtin_popcount(r.t()->track.mask) == (int)n); } r.say(real(all)); r.say({2, 0}); r.say({2, 1, 5, 5, 0, 0, 0, 0}); CHECK(r.t()->track.down()); r.say(real({})); CHECK(!r.t()->track.down());
       IOUSBHostInterface *u = r.u; u->retain(); r.finish(false); CHECK(!u->requests); u->release(); }
+    part("a pad that says what it is: macOS hears its own numbers, and a finger is where it is");
+    {   // made-up numbers, no real pad's: 104 x 75.5 mm, 10 rows of 18, one region
+        const std::vector<uint8_t> word = {0xdb, 1, 2, 0, 0xd1, 0x55, 13, 0, 0xd3, 1, 10, 18, 1, 2, 3, 4, 5, 6, 7, 8, 9, 9, 0, 0xd0, 1, 1, 0, 10, 1, 0, 18, 0, 7, 0, 0xa1, 0, 0, 4, 0, 9, 1,
+            17, 0, 0xd9, 0xa0, 0x28, 0, 0, 0x7e, 0x1d, 0, 0, 0x08, 0xee, 0x74, 0xff, 0x1e, 0x14, 0xbe, 0x19, 5, 0, 0x7f, 0, 0, 0, 0};
+        struct Told { std::vector<uint8_t> db; int x, y, x2, y2, asked; uint64_t ms; bool learned; };
+        auto told = [&](std::vector<uint8_t> w, int cut = -1, bool silent = false) { Rig r; r.u->word = w; r.u->cut = cut; r.u->silent = silent; CHECK(make(r)); Told t; t.ms = r.u->waitedMs; r.u->silent = false; r.multitouch(true);
+            auto place = [&](int x, int y, int *to) { r.say(real({{3, 4, x, y, 150}})); const auto &o = r.t()->last; CHECK(o.size() == 21); const uint32_t v = o[12] | o[13] << 8 | o[14] << 16 | (uint32_t)o[15] << 24;
+                to[0] = (int)(v << 19) >> 19; to[1] = (int)(v << 6) >> 19; };
+            int a[2], b[2]; place(-1000, 1000, a); place(3000, 6000, b); uint8_t out[AppleTrackpad::kFeatureMax]; const size_t n = r.t()->mt.feature(0xdb, out); t.db.assign(out, out + n);
+            t.x = a[0]; t.y = a[1]; t.x2 = b[0]; t.y2 = b[1]; t.asked = r.u->asked; t.learned = r.t()->mt.learned; r.finish(false); return t; };
+        const Told good = told(word), none = told({});
+        CHECK(good.learned && good.db == word && good.asked == 3);
+        CHECK(good.x == -500 && good.y == 500 - 2500 && good.x2 == 1500 && good.y2 == 3000 - 2500);      // 0.02 mm; macOS adds 50 mm to y
+        CHECK(!none.learned && none.asked == 1 && none.db.size() == 74);
+        auto near = [](int u, int v) { return u - v <= 100 && v - u <= 100; };      // 2 mm
+        printf("  without an answer: 10.0 and 60.0 mm from the front edge are told as %.1f and %.1f\n", none.y * .02 + 50, none.y2 * .02 + 50);
+        CHECK(near(none.x, good.x) && near(none.y, good.y) && near(none.x2, good.x2) && near(none.y2, good.y2));
+        auto usual = [&](const Told &t) { return !t.learned && t.db == none.db && t.x == none.x && t.y == none.y && t.x2 == none.x2 && t.y2 == none.y2; };
+        for (int n = 0; n < (int)word.size(); n++) { CHECK(usual(told(word, n))); auto w = word; w.resize(n); if (n) CHECK(n == (int)word.size() - 7 ? told(w).learned : usual(told(w))); }     // cut off on the way, and short from the start (7F, the last, isn't needed)
+        { const Told t = told(word, -1, true); CHECK(usual(t) && t.ms <= 500); }        // it never answers: macOS isn't kept waiting
+        { std::vector<uint8_t> w(300, 0xff); CHECK(usual(told(w))); w.assign(300, 0); CHECK(usual(told(w))); }
+        struct Odd { int at; std::vector<uint8_t> is; };
+        for (const Odd &o : std::vector<Odd>{{0, {0}}, {2, {0, 0}}, {2, {0xff, 0xff}}, {5, {0}}, {10, {0}}, {10, {200}}, {11, {0}}, {11, {255}}, {24, {2}}, {24, {0}}, {26, {1}}, {27, {0}}, {27, {11}}, {30, {0}}, {30, {19}}, {44, {0, 0}}, {44, {0xff, 0xff}}, {44, {0xa0, 0x28, 1}}, {46, {0, 0x80}},
+                 {48, {0, 0}}, {48, {0xff, 0x7f}}, {50, {0, 0x80}}, {52, {0, 0}}, {52, {0, 0x80}}, {52, {0xff, 0x7f}}, {54, {0, 0x80}}, {56, {0, 0}}, {56, {0xff, 0xff}}, {58, {0, 0}}, {58, {0xff, 0x7f}}, {43, {0xd3}}}) {
+            auto w = word; for (size_t k = 0; k < o.is.size(); k++) w[o.at + k] = o.is[k]; CHECK(usual(told(w))); if (!usual(told(w))) printf("    odd value at %d\n", o.at); }
+        { auto w = word; w[10] = w[27] = 3; CHECK(usual(told(w))); w = word; w[11] = w[30] = 3; CHECK(usual(told(w))); }      // a sensor of 3 rows, of 3 columns
+        struct Part { int at, n; };     // each part taken out, and each a second time
+        for (const Part &o : {Part{2, 4}, Part{6, 15}, Part{21, 11}, Part{32, 9}, Part{41, 19}}) {
+            auto w = word; w.erase(w.begin() + o.at, w.begin() + o.at + o.n); CHECK(usual(told(w)));
+            w = word; w.insert(w.end(), word.begin() + o.at, word.begin() + o.at + o.n); CHECK(usual(told(w)));
+            w = word; w[o.at]++; w.insert(w.begin() + o.at + o.n, 0); CHECK(usual(told(w)));         // a byte too long, a byte too short
+            w = word; w[o.at]--; w.erase(w.begin() + o.at + o.n - 1); CHECK(usual(told(w))); }
+        srand(7); for (int n = 0; n < 3000; n++) { auto w = word; for (int k = rand() % 4; k >= 0; k--) w[rand() % w.size()] = (uint8_t)rand(); const Told t = told(w); CHECK(usual(t) || (t.learned && t.x == good.x && t.y == good.y && t.db.size() <= 75)); }
+        { Rig r; r.u->word = word; int n = 0; r.u->pipe->during = [&] { if (++n == 3) { Loop l; r.d->willTerminate(r.u, 0); r.u->pipe->dead = true; } }; CHECK(!make(r)); r.u->pipe->during = nullptr; r.finish(false); }     // pulled while it speaks
+    }
+    leaks("its own word");
     part("a finger that only comes near is no touch until it lands, and one that is down stays down");
     for (uint8_t near : {1, 2}) { Rig r; CHECK(make(r)); r.multitouch(true); auto two = [&](uint8_t s, int touch) { return real({{3, s, -1400, 3100, touch}, {4, s, 1390, 3100, touch}}); };
         const unsigned g = r.t()->got;
@@ -242,6 +290,29 @@ int main(int argc, char **argv) {
         r.say(two(4, 280)); r.pass(150); CHECK(!r.t()->touched()); r.say(two(near, 30)); CHECK(!r.t()->touched());     // silence was the lift: the old fingers are not "still down"
         r.finish(false); }
     leaks("near");
+    part("macOS hears how much of a finger touches, and that it is leaving: the sizes shrink with it, each finger has its own");
+    { Rig r; CHECK(make(r)); r.multitouch(true); auto byte = [&](int finger, int k) { return (int)r.t()->last[12 + 9 * finger + k]; };
+      auto one = [&](uint8_t state, int touch, int across) { r.say(real({{3, state, 100, 3100, touch, across}})); };
+      one(3, 254, 253); one(4, 246, 275); const int longer = byte(0, 4), shorter = byte(0, 5), size = byte(0, 6);
+      CHECK(longer == 47 && shorter == 42 && size == 22 && byte(0, 3) >> 5 == 4);       // the larger axis first, whichever the pad sends first
+      one(4, 104, 104); CHECK(byte(0, 4) < longer / 2 && byte(0, 6) < size / 2 && byte(0, 3) >> 5 == 4);
+      one(5, 48, 40); CHECK(byte(0, 4) < 10 && byte(0, 6) < 5 && byte(0, 3) >> 5 == 5); one(6, 30, 28); CHECK(byte(0, 3) >> 5 == 6);
+      one(5, 1, 1); CHECK(byte(0, 4) >= 1 && byte(0, 5) >= 1);       // never nothing while it touches
+      one(4, 65535, 65535); CHECK(byte(0, 4) == 255 && byte(0, 5) == 255 && byte(0, 6) >= 127);     // no wrapping round to a small one
+      one(7, 0, 0); CHECK(!r.t()->touched());
+      r.say(real({{3, 3, -1400, 3100, 280}, {4, 3, 1390, 3100, 140}})); r.say(real({{3, 4, -1400, 3100, 280}, {4, 5, 1390, 3100, 60}}));
+      CHECK(r.fingers() == 2 && byte(0, 4) > 2 * byte(1, 4) && byte(0, 3) >> 5 == 4 && byte(1, 3) >> 5 == 5); r.say(real({})); r.finish(false); }
+    part("Command was let go while the machine slept: a letter after it is typing again");
+    { Rig r; CHECK(make(r)); typing = {}; typing.key(7, 0xe3, true, nowTicks()); typing.key(7, 4, true, nowTicks()); CHECK(!typing.active(nowTicks()));
+      news(kIOMessageSystemWillSleep); typing.key(7, 4, true, nowTicks()); CHECK(!typing.active(nowTicks())); news(kIOMessageSystemHasPoweredOn); r.pass(400);
+      typing.key(7, 4, true, nowTicks()); CHECK(typing.active(nowTicks())); typing = {}; r.finish(false); }
+    part("a palm while somebody types is no touch, a press is one, and a pad that starts anew forgets it");
+    { Rig r; CHECK(make(r)); r.multitouch(true); auto palm = [&](bool b = false) { r.say(real({{5, 4, 100, 1000, 150}}, b)); }; auto key = [] { typing.key(7, 4, true, nowTicks()); typing.key(7, 4, false, nowTicks()); };
+      palm(); CHECK(r.fingers() == 1); r.say(real({}));
+      key(); r.pass(100); for (int i = 0; i < 9; i++) { palm(); CHECK(!r.t()->track.down()); } palm(true); CHECK(r.fingers() == 1 && r.pressed()); r.say(real({})); r.pass(1000);
+      key(); r.pass(100); palm(); CHECK(!r.t()->track.down()); r.say(real({})); r.pass(1000); palm(); CHECK(r.fingers() == 1); key(); palm(); CHECK(r.fingers() == 1); r.say(real({}));
+      r.pass(1000); key(); r.pass(100); palm(); CHECK(!r.t()->track.down()); r.pass(1000); palm(); CHECK(r.fingers() == 1);      // silence was the lift: another touch
+      r.finish(false); typing = {}; }
     part("reports longer than expected: each read has room for 512 bytes, one too many is an overrun, and the pad goes on");
     for (uint16_t packet : {8, 16, 32, 64}) { Rig r; r.u->cfg.e[1].wMaxPacketSize = packet; CHECK(make(r)); r.multitouch(true); const uint32_t room = r.u->pipe->room;
         CHECK(room >= 512 && room % packet == 0);

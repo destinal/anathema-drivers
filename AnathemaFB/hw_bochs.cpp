@@ -6,6 +6,7 @@
 #include "../shared/pci_back.h"
 
 enum {
+	VGA = 0x400,            // the VGA ports 0x3c0 to 0x3df
 	DISPI = 0x500,
 	ID = 0, XRES = 1, YRES = 2, BPP = 3, ENABLE = 4, VIRT_W = 6, VIRT_H = 7, X_OFF = 8, Y_OFF = 9, VMEM64K = 10,
 	EN_ON = 0x01, EN_LFB = 0x40, EN_NOCLEAR = 0x80,
@@ -94,6 +95,16 @@ bool bochsStart(FBHW *h)
 	return true;
 }
 
+// A reset (every S3) also clears bit 5 of the VGA attribute index, and while it is clear the card shows nothing whatever DISPI says:
+// QEMU then leaves the picture at the size and row length from before the sleep. Firmware sets it at a start, at a wake nobody does.
+static void unblank(FBHW *h)
+{
+	volatile uint8_t *const port = h->mmio + VGA;
+	port[0x02] = port[0x0c] | 1;            // colour: only then 0x3da answers
+	(void)port[0x1a];                       // 0x3c0 takes an index next, not data
+	port[0x00] = 0x20;
+}
+
 // rowPixels: distance between rows. The memory is cleared only with EN_NOCLEAR missing from flags.
 static bool program(FBHW *h, const FBMode &m, uint32_t rowPixels, uint16_t flags)
 {
@@ -106,6 +117,7 @@ static bool program(FBHW *h, const FBMode &m, uint32_t rowPixels, uint16_t flags
 	dw(h, X_OFF, 0);
 	dw(h, Y_OFF, 0);
 	dw(h, ENABLE, EN_ON | EN_LFB | flags);
+	unblank(h);
 	return dr(h, XRES) == m.srcW && dr(h, YRES) == m.srcH;
 }
 

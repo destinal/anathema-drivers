@@ -60,6 +60,34 @@ int main()
 	CHECK(b.add(5, 101, now, stale));
 	CHECK(!b.busy(0, &(m = 0), now, stale));     // surface 0 is never busy
 
+	// a surface that feeds a shown one (4) is known as that for half of `stale` after the last time; nothing else is. It gets no mark by add():
+	// a program may read it, so a driver says so itself (put) for a server that knows (ANVGPU_TWIN_KNOWS)
+	auto fed = [&](uint32_t sid, uint64_t seq, uint64_t at) { return !b.add(sid, seq, at, stale) && b.isFed(sid, at, stale) && b.put(sid, seq, at, stale); };
+	b.reset();
+	const uint64_t lasts = stale / AnaBusyMarks::kFedPart;
+	CHECK(!b.feeds(8, 4, now, stale) && !b.add(8, 1, now, stale));                 // 4 isn't shown yet
+	b.busy(4, &(m = 0), now, stale);
+	CHECK(b.feeds(8, 4, now, stale) && fed(8, 1, now) && !fed(9, 1, now));
+	CHECK(b.busy(8, &(m = 0), now, stale) && m == 1);                               // should the display get it after all: held back
+	b.reset();
+	b.busy(4, &(m = 0), now, stale);
+	CHECK(b.feeds(8, 4, now, stale) && fed(8, 1, now + lasts - 1) && !fed(8, 2, now + lasts));
+	CHECK(!b.feeds(0, 4, now, stale) && !b.feeds(8, 0, now, stale) && !b.feeds(4, 4, now, stale));
+	// a program's picture (9) is drawn from the same surfaces, and from the shown one: that makes nobody a feeder of the screen
+	CHECK(b.feeds(8, 4, now, stale) && !b.feeds(8, 9, now, stale) && !b.feeds(4, 9, now, stale) && !fed(9, 3, now));
+	// nor does a feeder make one of what it is drawn from: a program's picture (10) of a window is read for such a surface too
+	CHECK(b.isFed(8, now, stale) && !b.feeds(10, 8, now, stale) && !fed(10, 4, now));
+	// said again: half of `stale` from then on
+	CHECK(b.feeds(8, 4, now + 100, stale) && fed(8, 5, now + lasts + 99) && !fed(8, 6, now + lasts + 100));
+	// the oldest goes first, and another server begins anew
+	b.reset();
+	b.busy(4, &(m = 0), now, stale);
+	for (uint32_t i = 0; i <= AnaBusyMarks::kFed; i++) CHECK(b.feeds(100 + i, 4, now + i, stale));
+	CHECK(!b.isFed(100, now + 40, stale) && b.isFed(101, now + 40, stale) && b.isFed(100 + AnaBusyMarks::kFed, now + 40, stale));
+	b.reset();
+	b.busy(4, &(m = 0), now, stale);
+	CHECK(!b.isFed(101, now + 40, stale));
+
 	// ids are used again: shown long ago does not count; the frames of 16 surfaces are known, the oldest goes first
 	b.reset();
 	b.busy(3, &(m = 0), now, stale);

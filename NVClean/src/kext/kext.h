@@ -94,6 +94,7 @@ public:
     void keepClientsOut() { noClients = true; }     // before begin: the card will be stopped for a sleep (cardsleep.h)
     void rest();                        // before a system sleep, with the display off: resource manager and GSP stopped
     bool startAgain();                  // after it, as at boot; false: undone
+    void wasAway() { nvc_mailbox_forget(&mailbox, "the card was away"); }     // it may come back as another one
     void pause();                       // nvc_sleep=2, the same two: resource manager and clients stay
     bool goOn(bool there);              // false: the card is lost for this start
     void free() override;
@@ -104,6 +105,7 @@ public:
 private:
     IOPCIDevice *pci;
     nvc_gpu_desc desc;
+    nvc_mailbox_keep mailbox;
     IOWorkLoop *irqLoop;
     IOInterruptEventSource *irq;
     IOTimerEventSource *irqBack;        // switches a paused interrupt on again

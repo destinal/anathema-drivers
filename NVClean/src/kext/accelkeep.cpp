@@ -77,8 +77,14 @@ static void accelKeeper(void *)
         int e = ENOMEM;
         if (c && t) {
             memset(t, '\n', kAccelSize);
-            const int len = snprintf(t, kAccelSize, ACCEL_NAME "-accel 1\nbuild %s\ncard %s\nstate %s\nbad %u\nhung %u\nlate %u\nlost %u\nlostoff %u\nwhy %s\n",
-                                     NVC_BUILD_ID, accelCard, kAccelName[accel.state], accel.bad, accel.hung, accel.late, accel.lostAt, accel.lostOff, accelWhy[0] ? accelWhy : "-");
+#ifdef ACCEL_RETRY
+            char retry[32];
+            snprintf(retry, sizeof(retry), "step %u\nagain %u\n", accel.step, accel.again);
+#else
+            static const char retry[] = "";
+#endif
+            const int len = snprintf(t, kAccelSize, ACCEL_NAME "-accel 1\nbuild %s\ncard %s\nstate %s\nbad %u\nhung %u\nlate %u\nlost %u\nlostoff %u\n%swhy %s\n",
+                                     NVC_BUILD_ID, accelCard, kAccelName[accel.state], accel.bad, accel.hung, accel.late, accel.lostAt, accel.lostOff, retry, accelWhy[0] ? accelWhy : "-");
             if (len > 0 && len < (int)kAccelSize) t[len] = '\n';
             IOLockUnlock(accelLock);
             e = accelFile(c, t, true);
@@ -125,6 +131,11 @@ int persist_accel_start(bool want, bool force, const char *cardId, int *card, ch
     persist_field(t, "late", late, sizeof(late));
     persist_field(t, "lost", lost, sizeof(lost));
     persist_field(t, "lostoff", lostOff, sizeof(lostOff));
+#ifdef ACCEL_RETRY
+    char step[16] = {}, again[16] = {};
+    persist_field(t, "step", step, sizeof(step));
+    persist_field(t, "again", again, sizeof(again));
+#endif
     persist_field(t, "why", why, size);
     IOFree(t, kAccelSize + 1);
     IOLockLock(accelLock);
@@ -135,6 +146,10 @@ int persist_accel_start(bool want, bool force, const char *cardId, int *card, ch
     accel.lostAt = 0;
     for (const char *p = lost; *p >= '0' && *p <= '9'; p++) accel.lostAt = accel.lostAt * 10 + (uint32_t)(*p - '0');
     accel.lostOff = lostOff[0] == '1';
+#ifdef ACCEL_RETRY
+    accel.step = accelNumber(step, kAccelStepMax);
+    accel.again = accelNumber(again, kAccelAgainMax);
+#endif
     strlcpy(accelCard, cardId, sizeof(accelCard));
     const bool same = (!strcmp(b, NVC_BUILD_ID) || accel.lostOff) && !strcmp(c, cardId), any = b[0] != 0;
     const AccelRecord before = accel;
@@ -149,17 +164,39 @@ int persist_accel_start(bool want, bool force, const char *cardId, int *card, ch
     // a card that never draws the desktop gets a file only when there is something to say
     const bool kept = !changed || (!want && !any && !accel.hung) || accelKeep(use ? "" : why);
     const int rc = leave ? kAccelStaysOff : plain ? kAccelRests : force || !want ? kAccelNotWanted : !kept ? kAccelNoRecord : use ? kAccelUse
-                 : accel.state == kAccelOff ? kAccelStaysOff : kAccelRests;
+                 : accel.state != kAccelOff ? kAccelRests : accel.again ? kAccelPauses : kAccelStaysOff;
     IOLockUnlock(accelLock);
     return rc;
 }
 
-void persist_accel_result(bool good, const char *why)
+void persist_accel_result(bool good, const char *why, bool offered)
 {
     if (!accelLock) return;
     IOLockLock(accelLock);
-    if (good) accelGood(accel); else accelFailed(accel);
+    if (good) accelGood(accel); else accelFailed(accel, kAccelRetry, offered);
     accelKeep(why);
+    IOLockUnlock(accelLock);
+}
+
+bool persist_accel_rested(const char *why)
+{
+    if (!accelLock) return false;
+    IOLockLock(accelLock);
+    const bool kept = accelRested(accel) && accelKeep(why);
+    IOLockUnlock(accelLock);
+    return kept;
+}
+
+void persist_accel_next(char *t, size_t size)
+{
+    *t = 0;
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    const uint32_t n = accelFailures(accel), left = accel.again ? accel.again - 1 : 0;
+    if (accel.state != kAccelOff) strlcpy(t, "the next start tries it again", size);
+    else if (!accel.again) strlcpy(t, "off until the driver is updated or /private/var/db/" ACCEL_NAME ".accel is deleted", size);
+    else if (!left) snprintf(t, size, "off after %u failure%s, the next start tries it again", n, n == 1 ? "" : "s");
+    else snprintf(t, size, "off after %u failure%s, tried again after %u good start%s in software", n, n == 1 ? "" : "s", left, left == 1 ? "" : "s");
     IOLockUnlock(accelLock);
 }
 

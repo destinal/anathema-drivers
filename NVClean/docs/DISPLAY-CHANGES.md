@@ -95,6 +95,10 @@ A card that does not come back is lost for this start: programs get "device lost
 restarts and the next start draws without it (`anxcardrestart=0` turns that off); if the processor drew it, the screen
 stays dark and the machine runs on, also through further sleeps.
 
+With `nvc_sleep=1` nothing runs on a card that did not start, so a dark screen is not left alone: it is tried again after 5, 10, 20, 40 and then
+every 60 s, 10 times, and after that at every further sleep and wake (the power button). Only a start that hangs is for good. The start gets
+the system memory the card had before the sleep (`nvc_pages_keep`), because minutes after a start no contiguous 54 MB are free any more.
+
 *Tried so far:* host checks of the order, the gate and every failing step (`tools/pmcheck`, `tools/gatecheck`,
 `tools/sleepcheck`), and the simulated card in macOS 27.3. **The simulated card runs none of NVIDIA's code: STANDBY,
 RESUME and Metal after a wake have not run on any card.** A virtual machine's sleep with a real card shows them, but QEMU

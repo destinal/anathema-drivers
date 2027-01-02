@@ -30,10 +30,13 @@ class IOService;
 #include "edid_chip.h"
 static EdidChip screens_;
 static bool answers;
+#ifndef AMD_WROTE                // lock_amd_test.cpp looks at the screen after every one
+#define AMD_WROTE()
+#endif
 struct ChipReg {
 	uint32_t r;
 	operator uint32_t() const { return answers ? screens_.read(r) : regs[r]; }
-	void operator=(uint32_t v) const { if (answers) screens_.write(r, v); else regs[r] = v; }
+	void operator=(uint32_t v) const { if (answers) screens_.write(r, v); else regs[r] = v; AMD_WROTE(); }
 };
 #define AMD_REG(h, r) (ChipReg{(uint32_t)(r)})
 #include "hw_amd.cpp"
@@ -156,9 +159,19 @@ struct Engine : IOService {
 	uint32_t target = 0;
 	int asked = 0, copied = 0; IOReturn answer = 0; bool right = true, late = false;
 	OSObject *metaCast(const char *n) override { return strcmp(n, "AnathemaRadeon") ? nullptr : this; }
+	uint32_t asid = 0;
+	uint32_t twin = 0;                                            // this surface's pages are old
+	int darks = 0, lits = 0, misses = 0;
 	IOReturn callPlatformFunction(const OSSymbol *n, bool wait, void *p1, void *p2, void *p3, void *p4) override
 	{
-		const uint64_t to = (uint64_t)p3 >> 32, off = (uint64_t)p2;
+		if (n->s == "AnathemaRadeonTwin") {
+			const uint32_t what = (uint32_t)(uintptr_t)p1, sid = (uint32_t)(uintptr_t)p2;
+			right &= wait && !p3 && !p4 && (what == 'dark' || what == 'lit ' || what == 'miss');
+			darks += what == 'dark'; lits += what == 'lit '; misses += what == 'miss';
+			return what != 'miss' || (twin && sid == twin) ? 0 : kIOReturnNotFound;
+		}
+		const uint64_t to = (uint64_t)p3 >> 32, off = (uint32_t)(uint64_t)p2;
+		asid = (uint32_t)((uint64_t)p2 >> 32);
 		target = (uint32_t)to;
 		asked++;
 		right &= n->s == "AnathemaRadeonPresent" && wait && p1 == surf && off == offset &&
@@ -231,8 +244,13 @@ static void lateWrite(IOReturn failure, int prior)
 	amdFlipPush(&h);
 	CHECK(amdPower(&h, true));
 	pass(17000);
-	CHECK(R(0x625) == p.home && !screenIs(13) && !screenIs(9) && !screenIs(12));     // none of them is lit again
+	CHECK(!amdShows(&h) && !screenIs(13) && !screenIs(9) && !screenIs(12));          // none of them is lit again: dark until a new one
+	CHECK(!amdPanicHome(&h));                        // a panic now: nobody would see the text, so it isn't waited for
+	live(3100);
+	CHECK(amdShows(&h) && R(0x625) == p.home && !screenIs(13) && !screenIs(9) && !screenIs(12));
 	shown(10); CHECK(screenIs(10));
+	CHECK(amdPanicHome(&h)); pass(17000); CHECK(R(0x625) == p.home);
+	shown(14); CHECK(screenIs(14));
 	amdSleep(&h); pass(17000); CHECK(amdWake(&h));
 	shown(11); CHECK(screenIs(11));
 	CHECK(e.asked == prior + 1 && mem.data()[lost] == 99);
@@ -320,6 +338,45 @@ static void engine()
 }
 static void down() { amdStop(&h); amdFree(&h); OSSafeReleaseNULL(h.mmioMap); CHECK(maps == 0 && surf->wired == 0); }
 
+// A surface whose picture is in the chip's memory: what the engine can't show, nobody may take from the surface's pages
+static void twins()
+{
+	Engine e;
+	up(true); pci.radeon = &e; CHECK(amdProbe(&h) && amdStart(&h));
+	AnaScanoutFrame f = frame(1);
+	f.sid = 77;
+	CHECK(amdFlipShow(&h, &f) == 0 && e.copied == 1 && e.asid == 77 && e.right);
+	while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+	CHECK(screenIs(1) && !e.misses);
+	for (IOReturn why : {kIOReturnAborted, kIOReturnNotReady, kIOReturnError}) {
+		live(1100);
+		e.twin = 0; e.answer = 0;
+		f = frame(2); f.sid = 77; CHECK(amdFlipShow(&h, &f) == 0); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+		CHECK(screenIs(2));
+		e.twin = 77; e.answer = why;
+		f = frame(3); f.sid = 77;                     // the pages, which are old
+		CHECK(amdFlipShow(&h, &f) == 0 && !f.seq && amdFlipDone(&h, f.seq) && screenIs(2));
+		f.addressFormat = 1;                              // refused before anybody asks the engine: the display pipe must not copy it either
+		CHECK(amdFlipShow(&h, &f) == 0 && !f.seq && screenIs(2));
+		f = frame(4); f.sid = 78;                     // another surface, no twin
+		CHECK(amdFlipShow(&h, &f) == 0 && f.seq); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+		CHECK(screenIs(4));
+		if (why == kIOReturnAborted) {                // a picture that can't be had is no reason to leave the engine alone
+			const int n = e.copied;
+			e.answer = 0; e.twin = 0;
+			f = frame(5); f.sid = 77; CHECK(amdFlipShow(&h, &f) == 0 && e.copied == n + 1); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+		}
+	}
+	e.twin = 0; e.answer = 0;
+	CHECK(!e.darks && !e.lits);
+	CHECK(amdPower(&h, false) && e.darks >= 1 && !e.lits);
+	CHECK(amdPower(&h, true));
+	f = frame(6); f.sid = 77; CHECK(amdFlipShow(&h, &f) == 0 && e.lits == 1); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+	f = frame(7); f.sid = 77; CHECK(amdFlipShow(&h, &f) == 0 && e.lits == 1 && e.right); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+	CHECK(screenIs(7));
+	down();
+}
+
 int main()
 {
 	surf = IOBufferMemoryDescriptor::withOptions(0, W * 4 * H, 4096);
@@ -328,6 +385,7 @@ int main()
 #ifndef AMD_TEST_OLD
 	stuckAgain();
 	engine();
+	twins();
 	pitched(1200, W, W);
 	pitched(H, W + 64, W + 63);
 	lateWrite(kIOReturnError, 0);

@@ -445,6 +445,16 @@ void gen12FlipRestore(FBHW *h)
 	gFlipped = false;
 }
 
+// Panic context: gen12FlipRestore takes no lock and waits for nothing
+bool gen12PanicHome(FBHW *h)
+{
+	const uint32_t r = PLANE_SURF + pipeOff(h->pipe);
+	if (rd32(h, r) == 0xffffffffu) return false;     // no chip
+	const bool was = gFlipped;
+	gen12FlipRestore(h);
+	return !was || !((rd32(h, r) ^ gFwSurf) & ~0xfffu);
+}
+
 void gen12FlipRelease(FBHW *h)
 {
 	gen12FlipRestore(h);

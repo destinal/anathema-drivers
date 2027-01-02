@@ -21,6 +21,12 @@ int xkpi_gate_munmap(void *cookie, uint64_t addr);
 #include <pthread.h>
 #ifndef __APPLE__
 #include "xkpi_sleep.h"
+struct amdgpu_bo;
+int xkpi_gate_buffer(void *cookie, uint64_t va, uint64_t size, struct amdgpu_bo **bo, uint64_t *off);
+void amdgpu_bo_unref(struct amdgpu_bo **bo);
+int xkpi_twin_get(void *client, uint64_t va, uint64_t size, uint32_t row, void **out);	/* xkpi_present.c */
+void xkpi_twin_put(void *cookie);
+int xkpi_twin_copy(void *cookie, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
 
 /* as gate_enter in AnathemaRadeon.cpp: every call waits while the PC sleeps */
 struct gated { int what, pid, system; void *cookie, **out, *data, *task; unsigned int cmd; uint64_t offset, size, fixed, *addr; };
@@ -34,6 +40,10 @@ gated_body(void *p)
 	case 0: return (xkpi_gate_open(g->pid, g->system, g->out));
 	case 1: xkpi_gate_close(g->cookie); return (0);
 	case 2: return (xkpi_gate_ioctl(g->cookie, g->cmd, g->data));
+	case 5: return (xkpi_gate_buffer(g->cookie, g->fixed, g->size, (struct amdgpu_bo **)g->out, g->addr));
+	case 6: amdgpu_bo_unref((struct amdgpu_bo **)g->out); return (0);
+	case 7: return (xkpi_twin_get(g->cookie, g->fixed, g->size, g->cmd, g->out));
+	case 8: xkpi_twin_put(g->cookie); return (0);
 	case 3: return (xkpi_gate_mmap(g->cookie, g->task, g->offset, g->size, g->fixed, g->addr));
 	}
 	return (xkpi_gate_munmap(g->cookie, g->fixed));
@@ -473,6 +483,53 @@ t_spaces(void)
 	xkpi_gate_close(a.cl);
 	xkpi_gate_close(b.cl);
 }
+
+#ifndef __APPLE__
+/* whose buffer a twin may be: the one at this address of the same program, in any of its connections, and only a system program's */
+static void
+t_twinbuf(void)
+{
+	enum { ROOM = 1 << 20 };
+	struct prog p[5];	/* WindowServer, its second connection, another system program, an ordinary one, an ordinary one with its number */
+	struct buf b[5];
+	static const int pid[5] = { 700, 700, 701, 702, 700 }, sys[5] = { 1, 1, 1, 0, 0 };
+	void *bo = NULL, *other = NULL;
+	uint64_t off = 1;
+	int i;
+
+#define FIND(i, va_, n, to) (off = 1, gated((struct gated){ .what = 5, .cookie = p[i].cl, .fixed = (va_), .size = (n), .out = &(to), .addr = &off }))
+#define DROP(x) gated((struct gated){ .what = 6, .out = &(x) })
+	for (i = 0; i < 5; i++)
+		CHECK(xkpi_gate_open(pid[i], sys[i], &p[i].cl) == 0);
+	if (bad)
+		return;
+	CHECK(buf_all(&p[0], &b[0], ROOM, VRAM, VA(2)) == 0 && buf_all(&p[2], &b[2], ROOM, VRAM, VA(4)) == 0);
+	CHECK(buf_all(&p[3], &b[3], ROOM, VRAM, VA(6)) == 0 && buf_all(&p[4], &b[4], ROOM, VRAM, VA(8)) == 0);
+	CHECK(FIND(0, VA(2), ROOM, bo) == 0 && off == 0);
+	CHECK(FIND(1, VA(2) + 8192, ROOM - 8192, other) == 0 && off == 8192 && other == bo);
+	DROP(other);
+	CHECK(FIND(0, VA(2) + 4096, ROOM, other) == ENOENT && FIND(0, VA(2) - 4096, ROOM, other) == ENOENT);	/* over the end, before the start */
+	{	/* half of a buffer is at this address: no more than that half */
+		struct buf h;
+
+		CHECK(buf_new(&p[0], &h, ROOM, VRAM, 0) == 0);
+		h.size = ROOM / 2;
+		CHECK(buf_gpu(&p[0], &h, VA(10), AMDGPU_VA_OP_MAP) == 0 && FIND(0, VA(10), ROOM / 2, other) == 0);
+		DROP(other);
+		CHECK(FIND(0, VA(10), ROOM, other) == ENOENT);
+	}
+	CHECK(FIND(0, VA(2), 0, other) == EINVAL && FIND(0, ~4095ull, 8192, other) == EINVAL);
+	CHECK(FIND(0, VA(4), ROOM, other) == ENOENT && FIND(0, VA(6), ROOM, other) == ENOENT && FIND(0, VA(8), ROOM, other) == ENOENT);
+	CHECK(FIND(2, VA(2), ROOM, other) == ENOENT && FIND(3, VA(6), ROOM, other) == EPERM && FIND(4, VA(2), ROOM, other) == EPERM);
+	CHECK(other == NULL);
+	CHECK(buf_gpu(&p[0], &b[0], VA(2), AMDGPU_VA_OP_UNMAP) == 0 && FIND(0, VA(2), ROOM, other) == ENOENT);
+	for (i = 0; i < 5; i++)
+		xkpi_gate_close(p[i].cl);	/* with the twin still held: its memory goes only now */
+	DROP(bo);
+	CHECK(xkpi_gate_open(700, 1, &p[0].cl) == 0 && FIND(0, VA(2), ROOM, other) == ENOENT);	/* the next one starts with nothing */
+	xkpi_gate_close(p[0].cl);
+}
+#endif
 
 /* R1: a program keeps a mapping of its own of a buffer it gave back. The machine must stand, and whoever gets memory next must not
  * share it with that program */
@@ -1921,7 +1978,7 @@ void *xb_pages_alloc(size_t size, int contig, uint64_t max_phys, void **handle);
 void xb_pages_free(void *handle);
 uint64_t xb_vtophys(const void *va);
 
-enum { FR_W = 1920, FR_H = 1080, FR_WORDS = FR_W * FR_H, FR_PAGES = FR_WORDS / 1024 };	/* cez_host.c's panel */
+enum { FR_W = 1920, FR_H = 1200, FR_WORDS = FR_W * FR_H, FR_PAGES = FR_WORDS / 1024 };	/* the pretend panel's (cez_dcn.c); another size is refused */
 struct frame { uint32_t *p; void *mem, *bound; };
 
 static void
@@ -1980,8 +2037,249 @@ t_sleepdesk(void)
 }
 static void t_offdesk(void) { s3 = 1; t_sleepdesk(); }
 
+/* ---- twins: what the screen shows when the program gives the buffer back, or dies, while the copy engine reads it ---- */
+
+enum { TW_SIZE = FR_WORDS * 4, TW_AT = 65536, TW_ROOM = TW_SIZE + TW_AT, TW_NEXT = 12, TW_THEIRS = 0xbbbbbbbb };
+struct copying { void *twin; uint64_t to; int r, pause; pthread_t t; };
+
+static uint32_t tw_word(uint32_t seed, int i) { return ((seed * 0x01000193u + (uint32_t)i) & 0x7fffffff); }	/* never TW_THEIRS */
+
+static void
+tw_paint(struct buf *b, uint32_t seed)
+{
+	int i;
+
+	for (i = 0; i < TW_AT / 4; i++)
+		b->p[i] = 0xdeadbeef;		/* in front of the picture */
+	for (i = 0; i < FR_WORDS; i++)
+		b->p[TW_AT / 4 + i] = tw_word(seed, i);
+}
+
+/* how many words on a screen aren't this picture's; *theirs: how many are another program's */
+static int
+tw_wrong(int screen, uint32_t seed, int *theirs)
+{
+	const uint32_t *panel;
+	uint64_t off, room;
+	int i, n = 0;
+
+	CHECK(xkpi_desk_state(&off, &room) & 1);
+	panel = (const uint32_t *)(uintptr_t)(cez_host_vram() + off + screen * room);
+	for (*theirs = 0, i = 0; i < FR_WORDS; i++)
+		n += panel[i] != tw_word(seed, i), *theirs += panel[i] == TW_THEIRS;
+	return (n);
+}
+
+static void *
+tw_copy(void *v)
+{
+	struct copying *c = v;
+
+	c->r = xkpi_twin_copy(c->twin, FR_W * 4, FR_W, FR_H, c->to);
+	return (NULL);
+}
+
+static void *tw_goes_on(void *v) { usleep(((struct copying *)v)->pause * 1000); cez_break(cez_host_chip(), 0); return (NULL); }
+
+static uint64_t
+tw_screen(int screen)
+{
+	uint64_t off, room;
+
+	CHECK(xkpi_desk_state(&off, &room) & 1);
+	return (off + screen * room);
+}
+
+#define TWIN(p_, va_, to) gated((struct gated){ .what = 7, .cookie = (p_)->cl, .fixed = (va_), .size = TW_SIZE, .cmd = FR_W * 4, .out = &(to) })
+#define UNTWIN(x) gated((struct gated){ .what = 8, .cookie = (x) })
+
+/* somebody else takes all the memory he gets and writes his words into it */
+static void
+tw_others(struct prog *b, struct buf *e, uint32_t domain)
+{
+	int i, k;
+
+	for (k = 0; k < TW_NEXT; k++) {
+		CHECK(buf_new(b, &e[k], TW_ROOM, domain, 0) == 0 && buf_cpu(b, &e[k]) == 0);
+		if (bad)
+			return;
+		for (i = 0; i < TW_ROOM / 4; i++)
+			e[k].p[i] = TW_THEIRS;
+	}
+}
+
+static void
+tw_others_go(struct prog *b, struct buf *e)
+{
+	int k;
+
+	for (k = 0; k < TW_NEXT; k++) {
+		xkpi_gate_munmap(b->cl, (uintptr_t)e[k].p);
+		buf_close(b, &e[k]);
+	}
+}
+
+static void
+tw_open(struct prog *p, int pid, int system)
+{
+	memset(p, 0, sizeof(*p));
+	CHECK(xkpi_gate_open(pid, system, &p->cl) == 0);
+}
+
+static void
+t_twincopy(void)
+{
+	struct prog a, b;
+	struct buf d, next, e[TW_NEXT];
+	pthread_t on;
+	int k, theirs, n;
+
+	tw_open(&b, 701, 1);
+	for (k = getenv("CEZ_K") ? atoi(getenv("CEZ_K")) : 0; k < 4 && !bad; k++) {	/* in both kinds of memory: given back while it is copied, the program died meanwhile */
+		const uint32_t domain = k & 1 ? GTT : VRAM;
+		struct copying c = { .pause = 250 };
+		void *again = NULL;
+
+		tw_open(&a, 700, 1);
+		CHECK(buf_all(&a, &d, TW_ROOM, domain, VA(2)) == 0);
+		if (bad)
+			return;
+		tw_paint(&d, 10 + k);
+		CHECK(TWIN(&a, VA(2) + TW_AT, c.twin) == 0);
+		if (bad)
+			return;
+		c.to = tw_screen(0);
+		cez_break(cez_host_chip(), CEZ_COPY_WAITS);
+		pthread_create(&c.t, NULL, tw_copy, &c);
+		usleep(50000);
+		pthread_create(&on, NULL, tw_goes_on, &c);
+		if (k < 2)
+			CHECK(xkpi_gate_munmap(a.cl, (uintptr_t)d.p) == 0 && buf_gpu(&a, &d, VA(2), AMDGPU_VA_OP_UNMAP) == 0 && buf_close(&a, &d) == 0);
+		else {
+			xkpi_gate_close(a.cl);
+			tw_open(&a, 700, 1);	/* the next one even has its number */
+			CHECK(TWIN(&a, VA(2) + TW_AT, again) == ENOENT);
+		}
+		tw_others(&b, e, domain);
+		pthread_join(c.t, NULL);
+		pthread_join(on, NULL);
+		n = tw_wrong(0, 10 + k, &theirs);
+		printf("twincopy %d: copy %d, %d words of the screen are not the picture's, %d another program's\n", k, c.r, n, theirs);
+		CHECK(c.r == 0 && n == 0);
+		/* the same address again, another buffer: the twin stays the old one, and who asks for the address gets the new one */
+		CHECK(buf_all(&a, &next, TW_ROOM, domain, VA(2)) == 0);
+		if (bad)
+			return;
+		tw_paint(&next, 20 + k);
+		CHECK(TWIN(&a, VA(2) + TW_AT, again) == 0);
+		CHECK(xkpi_twin_copy(c.twin, FR_W * 4, FR_W, FR_H, tw_screen(1)) == 0 && tw_wrong(1, 10 + k, &theirs) == 0);
+		CHECK(xkpi_twin_copy(again, FR_W * 4, FR_W, FR_H, tw_screen(2)) == 0 && tw_wrong(2, 20 + k, &theirs) == 0);
+		UNTWIN(c.twin);
+		UNTWIN(again);
+		tw_others_go(&b, e);
+		xkpi_gate_close(a.cl);
+	}
+	xkpi_gate_close(b.cl);
+}
+
+/* The copy takes longer than anybody waits, and the twin is the last that holds the buffer: the memory goes to others only once the
+ * engine has read it. Given back before the copy on purpose: a job of the program's after it, or its end, would wait for the engine too. */
+static void
+t_twinlate(void)
+{
+	struct prog a, b;
+	struct buf d, e[TW_NEXT];
+	struct copying c = { .pause = 2000 };
+	pthread_t on;
+	int theirs, n;
+
+	tw_open(&a, 700, 1);
+	tw_open(&b, 701, 1);
+	CHECK(buf_all(&a, &d, TW_ROOM, GTT, VA(2)) == 0);	/* the carve-out is wiped by the same engine before others get it */
+	if (bad)
+		return;
+	tw_paint(&d, 30);
+	CHECK(TWIN(&a, VA(2) + TW_AT, c.twin) == 0);
+	if (bad)
+		return;
+	CHECK(xkpi_gate_munmap(a.cl, (uintptr_t)d.p) == 0 && buf_gpu(&a, &d, VA(2), AMDGPU_VA_OP_UNMAP) == 0 && buf_close(&a, &d) == 0);
+	c.to = tw_screen(0);
+	cez_break(cez_host_chip(), CEZ_COPY_WAITS);
+	pthread_create(&on, NULL, tw_goes_on, &c);
+	tw_copy(&c);
+	CHECK(c.r == ETIMEDOUT || c.r == 60);		/* FreeBSD's number */
+	UNTWIN(c.twin);
+	tw_others(&b, e, GTT);
+	CHECK(pthread_tryjoin_np(on, NULL) == EBUSY);	/* else this showed nothing: the engine went on too early */
+	pthread_join(on, NULL);
+	usleep(300000);
+	n = tw_wrong(0, 30, &theirs);
+	printf("twinlate: %d words of the screen are not the picture's, %d another program's\n", n, theirs);
+	CHECK(n == 0);
+	xkpi_gate_close(a.cl);
+	xkpi_gate_close(b.cl);
+}
+
 static void *close_thread(void *p) { xkpi_gate_close(((struct prog *)p)->cl); return (NULL); }
 static void *open_thread(void *p) { return ((void *)(uintptr_t)prog_open(p)); }
+
+/* Twins over the PC's sleep: five times the same two buffers (the chip's memory and the PC's), a picture shown before it and two after it, and a
+ * buffer whose program dies in between. CEZ_TWINS=0: the same sleeps with the desktop's own pages only, as with the switch off */
+static void
+t_sleeptwin(void)
+{
+	static struct frame f;
+	const int on = getenv("CEZ_TWINS") == NULL || atoi(getenv("CEZ_TWINS")) != 0;
+	struct prog a, b;
+	struct buf d[2], e;
+	void *twin[2], *dead;
+	int i, k, n, theirs;
+
+	frame_make(&f);
+	tw_open(&a, 700, 1);
+	for (i = 0; i < 2 && on; i++) {
+		CHECK(buf_all(&a, &d[i], TW_ROOM, i ? GTT : VRAM, VA(2 + 2 * i)) == 0);
+		if (bad)
+			return;
+		CHECK(TWIN(&a, VA(2 + 2 * i) + TW_AT, twin[i]) == 0);
+	}
+	for (k = 0; k < 5 && !bad; k++) {
+		frame_show(&f, 50 + k, 2);
+		dead = NULL;
+		if (on) {
+			tw_open(&b, 701, 1);
+			CHECK(buf_all(&b, &e, TW_ROOM, k & 1 ? GTT : VRAM, VA(2)) == 0 && TWIN(&b, VA(2) + TW_AT, dead) == 0);
+			if (bad)
+				return;
+			tw_paint(&e, 90 + k);
+			for (i = 0; i < 2; i++) {
+				tw_paint(&d[i], 10 * k + i);
+				CHECK(xkpi_twin_copy(twin[i], FR_W * 4, FR_W, FR_H, tw_screen(i)) == 0 && tw_wrong(i, 10 * k + i, &theirs) == 0);
+			}
+			xkpi_gate_close(b.cl);
+		}
+		CHECK(pc_sleep(s3 ? SL_LOST : SL_KEPT, 50) == 0);
+		if (on) {
+			CHECK(xkpi_twin_copy(dead, FR_W * 4, FR_W, FR_H, tw_screen(2)) == 0 && tw_wrong(2, 90 + k, &theirs) == 0);
+			UNTWIN(dead);
+		}
+		for (i = 0; i < 2 && on && !bad; i++) {		/* what was drawn before the sleep, then a new picture, each on the other screen */
+			n = xkpi_twin_copy(twin[i], FR_W * 4, FR_W, FR_H, tw_screen(1 - i));
+			CHECK(n == 0 && (n = tw_wrong(1 - i, 10 * k + i, &theirs)) == 0);
+			printf("sleeptwin %d, %s: %d\n", k, i ? "the PC's memory" : "the chip's memory", n);
+			tw_paint(&d[i], 10 * k + i + 5);
+			CHECK(xkpi_twin_copy(twin[i], FR_W * 4, FR_W, FR_H, tw_screen(i)) == 0 && tw_wrong(i, 10 * k + i + 5, &theirs) == 0);
+		}
+		frame_show(&f, 60 + k, 2);
+	}
+	for (i = 0; i < 2 && on; i++)
+		UNTWIN(twin[i]);
+	xkpi_gate_close(a.cl);
+	xkpi_present_unbind(f.bound);
+	xb_pages_free(f.mem);
+	CHECK(!xkpi_gpu_is_lost());
+}
+static void t_offtwin(void) { s3 = 1; t_sleeptwin(); }
 
 /* programs that begin and end while the PC sleeps wait until it wakes */
 static void
@@ -2938,7 +3236,7 @@ static char flood_stack[17][256 * 1024] __attribute__((aligned(16384)));	/* the 
  * and four programs. Their jobs never end, or end just before the limit, two on each of two rings; "new" ones come back as another process
  * each time. Sixteen are more than the chip has address spaces for (VMIDs 1 to 7). CEZ_LIMIT=ms, CEZ_NOPAUSE=1, CEZ_NOHOLDERS=1, CEZ_NOYIELD=1, CEZ_NOLINE=1, CEZ_NOSHOWN=1, CEZ_NOTHIRD=1, CEZ_SECS, CEZ_CASE=number */
 struct slot { struct buf ib, data; uint64_t seq, at; int busy; };
-struct hog { struct prog p; struct buf code; struct slot s[4]; unsigned int hold; int gang, open, pid, sly, shown; unsigned int jobs, outs, odd; pthread_t th; };
+struct hog { struct prog p; struct buf code; struct slot s[4]; unsigned int hold; int gang, open, pid, sly, shown, once; unsigned int jobs, outs, odd; pthread_t th; };
 static volatile int hogs_stop;
 static pthread_mutex_t hogs_lock = PTHREAD_MUTEX_INITIALIZER;	/* next_pid */
 
@@ -3060,6 +3358,8 @@ hog_run(void *v)
 				xkpi_gate_close(h->p.cl), h->open = h->shown = 0, h->outs++;
 			}
 		}
+		if (h->once && h->outs != 0)
+			break;
 		usleep(2000);
 	}
 	if (h->open)
@@ -3162,12 +3462,180 @@ guest_run(void *v)
 	return (NULL);
 }
 
+/* Programs hang one after another beside the desktop, each once. How long does the first job of a harmless one take that is opened right after?
+ * Not longer than anybody's: it has done nothing. CEZ_K=0: another program each time, 1: the same process again, which opens a new connection.
+ * It is only held back once three have hung: somebody comes back again and again. Ten quiet seconds later
+ * that is forgotten (CEZ_K=2). CEZ_NEW=0: every newcomer waits, from the first hang on; 1: from the second on */
+extern int xkpi_wipe_new, xkpi_wipe_known;
+enum { HANGS = 3 };
+static unsigned int after_hang[HANGS + 1], hung_for[HANGS + 1], hung_n;
+static void *
+innocent_run(void *v)
+{
+	static struct hog h;
+	const int kind = (int)(intptr_t)v, same = kind == 1;
+	struct sh s;
+	uint64_t t;
+	int r;
+
+	for (hung_n = 0; hung_n < (unsigned int)(same ? 2 : HANGS + (kind == 2)); hung_n++) {	/* the same one a third time: refused (xkpi_apps.c, STRIKES) */
+		if (hung_n == HANGS)
+			sleep(13);	/* TROUBLE is 10 s from its last long job */
+		memset(&h, 0, sizeof(h));
+		h.hold = ~0u, h.once = 1, h.pid = same ? 90100 : 0;
+		t = ms();
+		hog_run(&h);
+		hung_for[hung_n] = (unsigned int)(ms() - t);
+		CHECK(h.outs == 1 && h.odd == 0);
+		pthread_mutex_lock(&hogs_lock);
+		r = sh_open(&s);
+		pthread_mutex_unlock(&hogs_lock);
+		if (!r)
+			break;
+		t = ms();
+		CHECK(sh_send(&s, GFX, 0) == 0 && wait_for(&s.p, GFX, 0, s.seq[0], 120000) == 0);
+		after_hang[hung_n] = (unsigned int)(ms() - t);
+		xkpi_gate_close(s.p.cl);
+	}
+	hogs_stop = 1;
+	return (v);
+}
+
+static void
+t_innocent(void)
+{
+	const int kind = getenv("CEZ_K") != NULL ? atoi(getenv("CEZ_K")) : 0, same = kind == 1;
+	pthread_attr_t at;
+	pthread_t th;
+	struct sh desk;
+	struct seen d;
+	unsigned int i;
+	int r;
+
+	if (getenv("CEZ_NEW") != NULL)
+		xkpi_wipe_new = atoi(getenv("CEZ_NEW"));
+	if (getenv("CEZ_NOKNOWN") != NULL)
+		xkpi_wipe_known = 0;
+	next_system = 1;
+	r = sh_open(&desk);
+	next_system = 0;
+	if (!r)
+		return;
+	cez_prog_memory(flood_stack, sizeof(flood_stack));
+	hogs_stop = 0;
+	CHECK(pthread_attr_init(&at) == 0 && pthread_attr_setstack(&at, flood_stack[0], sizeof(flood_stack[0])) == 0 &&
+	    pthread_create(&th, &at, innocent_run, (void *)(intptr_t)kind) == 0);
+	d = desk_sees(&desk, kind == 0 ? 16 : same ? 12 : 33);
+	CHECK(hogs_stop);	/* it was through: the desktop drew all the time */
+	pthread_join(th, NULL);
+	for (i = 0; i < hung_n; i++)
+		printf("innocent: %s hung, cut off after %u ms; a new program's first job then %u ms\n", same ? "the same program" : "another program", hung_for[i], after_hang[i]);
+	printf("innocent: the desktop's worst %u ms\n", d.worst);
+	CHECK(hung_n == (unsigned int)(same ? 2 : HANGS + (kind == 2)));
+	CHECK(after_hang[0] <= 1000);
+	CHECK(after_hang[1] <= 1000);
+	if (same)
+		CHECK(hung_for[1] >= 3000);	/* its own pause first: a new connection is no way out of it */
+	else
+		CHECK(after_hang[HANGS - 1] >= 1500);	/* or nothing held it back, and the other numbers say nothing */
+	if (kind == 2)
+		CHECK(after_hang[HANGS] <= 1000);
+	CHECK(d.worst <= 2u * xkpi_patience + 300);
+	xkpi_gate_close(desk.p.cl);
+}
+
 extern int xkpi_test_holders(void);
 
 static void
 t_holder_wake(void)
 {
 	CHECK(xkpi_test_holders() == 0);
+}
+
+/* Who may go on beside a program with long jobs, step by step and without a clock: the hostile program's jobs sit in both places before a
+ * ring (xkpi_wipe.c, HOLDERS) while a pause lasts until the test ends it. What a harmless program sends must be done meanwhile: a job that
+ * waits for the pause, or for one of those places, can't be. Each rule taken away once (CEZ_NEW=99, CEZ_NOLINE, CEZ_NOSHOWN, CEZ_NOTHIRD) fails at
+ * its own question. "wait" measures what it all costs, by the clock */
+extern int xkpi_test_ask(int pid, int stay), xkpi_test_long(int pid), xkpi_test_paused(void);
+extern void xkpi_test_leave(void), xkpi_test_pause_ends(void);
+enum { GOES, FOR_PAUSE, FOR_LINE, FOR_PLACE, FOR_TURN, NO_ANSWER };	/* holder_trial.h */
+static const char *const answers[] = { "goes on", "waits for the pause", "waits in line", "waits for a place", "waits for a turn", "no answer" };
+
+static int
+asked(const char *when, const char *who, int pid, int stay)
+{
+	const int r = xkpi_test_ask(pid, stay);
+
+	printf("newcomers: %s: %s %s\n", when, who, answers[r]);
+	return (r);
+}
+
+/* its job done, with the pause as before? One that was told to wait won't be, however long that takes: no need to wait for it */
+static int
+goes_by(const char *who, struct sh *s, int told)
+{
+	const int was = xkpi_test_paused();
+	const uint64_t t = ms();
+	int r = sh_send(s, GFX, 0);
+
+	if (r == 0)
+		r = wait_for(&s->p, GFX, 0, s->seq[0], told == GOES ? 60000 : 1000);
+	printf("newcomers: a job of %s, %s: %s after %llu ms\n", who, was ? "in the pause" : "no pause", r == 0 ? "done" : "not done", (unsigned long long)(ms() - t));
+	return (r == 0 && xkpi_test_paused() == was);
+}
+
+static void
+t_newcomers(void)
+{
+	static struct sh old, hostile, fresh;
+	const int OLD = 90200, HOSTILE = 90201, FRESH = 90202;
+	int r, was;
+
+	xkpi_wipe_new = getenv("CEZ_NEW") != NULL ? atoi(getenv("CEZ_NEW")) : 0;	/* or one hostile program holds nobody back */
+	if (getenv("CEZ_NOLINE") != NULL)
+		xkpi_wipe_line = 0;
+	if (getenv("CEZ_NOSHOWN") != NULL)
+		xkpi_wipe_shown = 0;
+	if (getenv("CEZ_NOTHIRD") != NULL)
+		xkpi_wipe_third = 0;
+	next_pid = OLD;
+	if (!sh_open(&old) || !sh_open(&hostile))
+		return;
+	CHECK(goes_by("the old program", &old, GOES) && goes_by("the hostile one", &hostile, GOES));
+	/* nothing is known of it yet: two of its jobs go on and have the places, then it has its first long job */
+	CHECK(asked("before", "the hostile one", HOSTILE, 1) == GOES);
+	CHECK(asked("before", "the hostile one's second job", HOSTILE, 1) == GOES);
+	CHECK(xkpi_test_long(HOSTILE));
+	CHECK(asked("first pause", "the hostile one", HOSTILE, 0) == FOR_PAUSE);
+	r = asked("first pause", "the old program", OLD, 0);
+	CHECK(r == GOES && "the old program in the first pause");
+	CHECK(goes_by("the old program", &old, r) && "done in the first pause");
+	was = bad, bad = 0;	/* sh_open gives up after a failure; the later questions are asked all the same */
+	r = sh_open(&fresh);
+	bad += was;
+	if (!r)
+		return;
+	CHECK(asked("first pause", "the new program", FRESH, 0) == FOR_PAUSE);	/* it could be the hostile one come back */
+	xkpi_test_leave();
+	xkpi_test_pause_ends();
+	/* the hostile one asked first, but nothing is known against the new one */
+	CHECK(asked("after it", "the hostile one", HOSTILE, 0) == FOR_LINE);
+	CHECK(goes_by("the new program", &fresh, GOES));
+	usleep(400000);		/* SHOWN: its job wasn't a long one. Longer does no harm */
+	CHECK(asked("after it", "the hostile one", HOSTILE, 1) == GOES);
+	CHECK(asked("after it", "the hostile one's second job", HOSTILE, 1) == GOES);
+	CHECK(asked("after it", "the hostile one's third job", HOSTILE, 0) == FOR_PLACE);	/* the third place isn't for those who stand back */
+	CHECK(xkpi_test_long(HOSTILE));
+	r = asked("second pause", "the new program", FRESH, 0);
+	CHECK(r == GOES && "the new program in the second pause");
+	CHECK(goes_by("the new program", &fresh, r) && "done in the second pause");
+	CHECK(asked("second pause", "the hostile one", HOSTILE, 0) == FOR_PAUSE);
+	xkpi_test_leave();
+	xkpi_test_pause_ends();
+	CHECK(goes_by("the hostile one", &hostile, GOES));
+	xkpi_gate_close(fresh.p.cl);
+	xkpi_gate_close(hostile.p.cl);
+	xkpi_gate_close(old.p.cl);
 }
 
 static void
@@ -3189,6 +3657,8 @@ t_wait(void)
 		xkpi_patience = atoi(getenv("CEZ_LIMIT"));
 	if (getenv("CEZ_NOPAUSE") != NULL)
 		xkpi_wipe_pauses = 0;
+	if (getenv("CEZ_NEW") != NULL)
+		xkpi_wipe_new = atoi(getenv("CEZ_NEW"));
 	if (getenv("CEZ_NOHOLDERS") != NULL)
 		xkpi_wipe_holders = 0;
 	if (getenv("CEZ_NOYIELD") != NULL)
@@ -3231,12 +3701,13 @@ t_wait(void)
 			printf(" jobs of the hostile ones\n");
 			/* What it may cost a harmless newcomer (900 ms limit, 45 to 60 s each, load 4 to 44). One hostile program: it waits out one or two
 			 * pauses, then it is known as harmless: stood still 20 and 25 %; 99 and 100 % without that (CEZ_NOSHOWN).
-			 * With eight connections 34 %, worst 4.1 s; 67 and 70 %, 17.7 and 24.5 s without a place of its own (CEZ_NOTHIRD). Four: everybody but
+			 * With eight connections, held back from the first hang on (CEZ_NEW=0), 29 to 44 %, and 21 to 53 % without a place of its own
+			 * (CEZ_NOTHIRD, 24 runs): that share says nothing, it is only printed. t_newcomers asks for the place itself. Four: everybody but
 			 * the desktop stands in line, one picture per pause; the worst wait was 7.8 to 10.9 s, and 57 to more than 120 s with no line
 			 * (CEZ_NOLINE). Not checked: four whose jobs never end come back as new programs all the time, nobody can tell them from
 			 * a harmless one, so it waits for all of them once (20 s); sixteen: 39 s */
 			if (secs >= 30 && (c == 1 || c == 3 || c == 7))
-				CHECK(g.d.still <= 45 && g.d.worst <= 12000);
+				CHECK((g.d.still <= 45 || (c == 7 && xkpi_wipe_new == 0)) && g.d.worst <= 12000);
 			if (secs >= 30 && c == 4)
 				CHECK(g.d.worst <= 25000);
 		}
@@ -3248,7 +3719,10 @@ t_wait(void)
 		if (xkpi_wipe_pauses)
 			/* case 5, one program's jobs for both queues: 29 lies between what was measured, 40 s each at load 28 to 127: 21 to 24 % as it
 			 * is (9 runs), 31 to 37 % when jobs side by side aren't added up (13 runs). Shorter runs scatter more */
-			CHECK(d.still <= (c == 5 && secs >= 30 ? 29u : 35u));
+			/* cases 1 and 2, jobs that never end: the first three may follow each other without a pause (FREE). In the first ten seconds that
+			 * is 35 to 38 % (66 runs of case 1, load 3 to 51). With a fourth (CEZ_NEW=3) it is 42 to 44 %, but 38 in 2 of 66: its fifth
+			 * hang begins just as the ten seconds end, and on a busy PC after them. Later it evens out: 24 to 25 % of 30 s */
+			CHECK(d.still <= ((c == 1 || c == 2) && secs < 30 ? 40u : c == 5 && secs >= 30 ? 29u : 35u));
 	}
 	xkpi_gate_close(desk.p.cl);
 }
@@ -3644,8 +4118,9 @@ kinds(void *arg)
 			a[k] = v % 3 == 0 ? v % 7 : v % 3 == 1 ? 1u << (v >> 8) % 32 : v;
 		}
 		__atomic_add_fetch(&kinds_go[i], 1, __ATOMIC_SEQ_CST);
-		while (__atomic_load_n(&kinds_go[i], __ATOMIC_SEQ_CST) < 8 && !bad)
-			;
+		for (k = 0; __atomic_load_n(&kinds_go[i], __ATOMIC_SEQ_CST) < 8 && !bad; k++)
+			if (k > 20000)	/* some of the eight have no processor: give them this one, or each meeting costs a whole time slice */
+				sched_yield();
 		n += xkpi_gate_ioctl(p.cl, 0xc0006400u | (uint32_t)cmds[c].size << 16 | cmds[c].nr, a) != 0;
 	}
 	__atomic_add_fetch(&kinds_seen, n, __ATOMIC_SEQ_CST);
@@ -3865,6 +4340,8 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "died", t_died },
 	{ "price", t_price },
 	{ "holderwake", t_holder_wake },
+	{ "newcomers", t_newcomers },
+	{ "innocent", t_innocent },
 	{ "wait", t_wait },
 	{ "counts", t_counts },
 #else
@@ -3892,6 +4369,11 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "again", t_again },
 	{ "stray", t_stray },
 	{ "spaces", t_spaces },
+#ifndef __APPLE__
+	{ "twinbuf", t_twinbuf },
+	{ "twincopy", t_twincopy },
+	{ "twinlate", t_twinlate },
+#endif
 	{ "alias", t_alias },
 	{ "endless", t_endless },
 	{ "stubborn", t_stubborn },
@@ -3923,6 +4405,8 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "sleepbusy", t_sleepbusy },
 	{ "sleepdesk", t_sleepdesk },
 	{ "offdesk", t_offdesk },
+	{ "sleeptwin", t_sleeptwin },
+	{ "offtwin", t_offtwin },
 	{ "offsleep", t_offsleep },
 	{ "offbusy", t_offbusy },
 	{ "offhung", t_offhung },

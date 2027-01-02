@@ -10,7 +10,7 @@ if [ "${RADEON_C8_DESKTOP:-0}" = 1 ]; then
 	F="$F -DANATHEMA_C8_DESKTOP=1"
 fi
 CXX="-fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -Wno-unused-parameter"
-P="AnathemaFB edid hw_bochs hw_intel hw_gen12 hw_svga idisp idisp_edid idisp_gen9 idisp_panel adisp adisp_edid hw_amd hw_virtio virtgpu3d svga3d colour_screen boot_screen panel_light"   # one list: a part compiled but not linked is missed only when the kext loads
+P="AnathemaFB edid hw_bochs hw_intel hw_gen12 hw_svga idisp idisp_edid idisp_gen9 idisp_panel adisp adisp_edid hw_amd hw_virtio virtgpu3d svga3d colour_screen boot_screen firmware_dark panel_light panic_text"   # one list: a part compiled but not linked is missed only when the kext loads
 for f in $P; do clang++ $F $CXX -c $f.cpp -o $f.o; done
 clang $F -c info.c -o i.o
 clang $F -c kmod_glue.c -o k.o

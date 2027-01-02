@@ -197,7 +197,7 @@ static std::atomic<uint64_t> clockNs;
 static uint64_t mach_absolute_time() { return clockNs; }
 static void clock_get_uptime(uint64_t *t) { *t = clockNs; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
-static int gestures = 1;        // anpadgesture= in the boot arguments, -1 without it
+static int gestures = 2;        // anpadgesture= in the boot arguments, -1 without it
 static bool PE_parse_boot_argn(const char *name, void *to, int) {
     if (strcmp(name, "anpadgesture") || gestures < 0) return false;
     *(uint32_t *)to = gestures;
@@ -299,7 +299,7 @@ struct Machine {
     IOACPIPlatformDevice *bus = new IOACPIPlatformDevice, *node = new IOACPIPlatformDevice;
     AnathemaI2CHID *d; bool up = true;
     int before = objects, locked = locks;
-    Machine(const std::vector<uint8_t> *panel = nullptr) {
+    Machine(const std::vector<uint8_t> *panel = nullptr, bool isPad = false) {
         clockNs = 1000000000;
         const uint8_t memory[] = {0x86, 9, 0, 1, 0, 0, 0, 0xfe, 0, 0x10, 0, 0, 0x79, 0};
         const uint8_t serial[] = {0x8e, 19, 0, 1, 0, 1, 2, 0, 0, 1, 6, 0, 0x80, 0x1a, 6, 0, 0x2c, 0, 'A', 'B', 'C', 0, 0x79, 0};
@@ -321,7 +321,7 @@ struct Machine {
         d = new AnathemaI2CHID;
         d->attach(bus);
         if (refuseAt) { starting = true; up = d->start(bus); starting = false; return; }
-        if (!d->start(bus) || d->count != 1 || !d->devices[0]->trackpad != (panel || gestures < 1)) { printf("the driver did not start: %s\n", d->stage); exit(2); }
+        if (!d->start(bus) || d->count != 1 || !d->devices[0]->trackpad != ((panel && !isPad) || gestures < 1)) { printf("the driver did not start: %s\n", d->stage); exit(2); }
     }
     AnathemaI2CDevice *dev() { return d->devices[0]; }
     AnathemaTrackpad *track() { return dev()->trackpad; }
@@ -496,6 +496,17 @@ int main(int argc, char **) {
         m.d->setPowerState(1, nullptr); m.tick();
         check(pad.commands == had, "told to be awake once more, it changes nothing");
     }
+    puts("Command was let go while the machine slept");
+    {
+        Machine m;
+        m.wire(); m.multitouch(true);
+        typing = {}; typing.key(7, 0xe3, true, nowTicks()); typing.key(7, 4, true, nowTicks());
+        check(!typing.active(nowTicks()), "a shortcut is no typing");
+        m.d->setPowerState(0, nullptr); m.d->setPowerState(1, nullptr); m.tick();
+        typing.key(7, 4, true, nowTicks());
+        check(typing.active(nowTicks()), "a letter after the sleep is typing");
+        typing = {};
+    }
     puts("the driver is unloaded while it wakes");
     {
         Machine m; Other o;
@@ -534,13 +545,33 @@ int main(int argc, char **) {
         check(objects == m.before && locks == m.locked, "nothing is left over");
         if (objects != m.before || locks != m.locked) printf("    %d objects, %d locks\n", objects - m.before, locks - m.locked);
     }
-    puts("a touchpad is a mouse and nothing else until anpadgesture=1 asks for gestures");
-    for (int set : {-1, 0, 1}) {
+    puts("a touchpad is a mouse and nothing else until anpadgesture=1 or 2 asks for gestures");
+    for (int set : {-1, 0, 1, 2}) {
         gestures = set;
         Machine m; m.wire();
-        check(!m.track() == (set != 1), set == 1 ? "with it there is a trackpad for Apple's driver" : "without it there is none");
+        check(!m.track() == (set < 1), set < 1 ? "without it there is none" : "with it there is a trackpad for Apple's driver");
     }
-    gestures = 1;
+    puts("a pad that doesn't say what it is stays a mouse with anpadgesture=2");
+    {
+        // the size: two bytes each of the largest value in 0.01 mm, where the made-up pad says 100 x 100 mm
+        const std::vector<uint8_t> good = [] { Machine m; return pad.descriptor; }();
+        size_t at = 0;
+        for (size_t i = 0; i + 2 < good.size() && !at; i++) if (good[i] == 0x46) at = i + 1;
+        struct { const char *what; int max; } odd[] = {{"no size at all", 0}, {"10 mm", 100}, {"9 m, its exponent is wrong", -1}};
+        for (auto &o : odd) {
+            std::vector<uint8_t> d = good;
+            if (o.max >= 0) { d[at] = (uint8_t)o.max; d[at + 1] = (uint8_t)(o.max >> 8); } else { d[at] = 0x84; d[at + 1] = 3; d[at + 3] = 1; }
+            for (int set : {2, 1}) {
+                gestures = set;
+                Machine m(&d, set == 1);
+                check(!m.track() == (set == 2), set == 2 ? o.what : "  but anpadgesture=1 tries it");
+            }
+        }
+        gestures = 2;
+        std::vector<uint8_t> d = good;
+        for (size_t i = 0; i + 1 < d.size(); i++) if (d[i] == 0x09 && d[i + 1] == 0x52) d[i + 1] = 0x53;
+        { Machine m(&d); check(!m.track(), "no way to ask it for fingers"); }
+    }
     puts("Apple's driver sets things on the trackpad");
     {
         Machine m; m.wire(); m.multitouch(true);

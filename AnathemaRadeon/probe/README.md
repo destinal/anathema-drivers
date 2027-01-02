@@ -242,6 +242,21 @@ to cover both the runtime directory and discovery. This conservative
 comparison rejects a zero or missing reservation and any byte count that
 would overflow the linked reader's signed 32-bit result.
 
+On one 1002:744c revision C8 board (1eae:7901), two reads of the
+Fedora amdgpu VBIOS cache agreed. The 57,856-byte image passed its
+ROM checksum. FirmwareInfo 3.4 was 108 bytes, with firmware revision
+0x1601020a, selector 3900, capability 0x00104001 and 4096 KiB reserved.
+The two-stage bit was clear. This observation is independent of the
+ACPI VFCT lookup and does not establish the PSP training policy.
+
+The host test puts those numbers into a synthetic ROM. Assuming
+24,560 MiB of usable memory, it retains the top 4 MiB beginning at
+0x5fec00000 and the low 32 MiB. The runtime directory and discovery
+start at 0x5fef00000 and 0x5feff0000 respectively. These are VRAM
+offsets. The clear bit yields no candidate training pages. Neither a
+24 GiB framebuffer window nor a 32 GiB BAR can substitute for that
+size. The calculation does not establish which ranges are free.
+
 With the two-stage capability set, the candidate 4 KiB PSP-to-CPU page
 starts 32 KiB below the end of VRAM. The probe's 10 KiB discovery read
 ends 22 KiB before that page. The CPU-to-PSP page must fit below the
@@ -274,6 +289,24 @@ driver also takes board data from the VBIOS SMC DPM table. With it enabled,
 the PSP handles that step. A missing external ID therefore does not
 prevent planning the code load. It does not justify substituting a
 different table or claiming a successful PMFW transaction.
+
+Two reads of the cached ROM for the C8 board above agreed on ATOM
+master data 2.1. Entry 2 (SMC DPM 5.0) declared 460 bytes including
+its four-byte header. Entry 8 (SMU Info 4.0) declared 288 bytes.
+Entry 15 (PowerPlay Info) was absent. These facts describe that ROM
+only. They cannot identify an active PMFW table or the SCPM mode.
+
+The pinned SMU 13.0.0 BoardTable_t is 488 bytes. Its final 32 bytes
+start at offset 456 in MmHubPadding. The ROM payload has exactly
+456 bytes. This arithmetic cannot establish field compatibility or
+tell a consumer how to supply the remaining bytes.
+
+In the CPU test, the mock ATOM provider refuses that record and nine
+other sizes or revisions. The linked setup propagates each error.
+The mock returns a board pointer only for a separate synthetic
+492-byte control. The simulated SCPM path skips the lookup entirely.
+This fixture tests the response to a provider refusal. It cannot
+establish how a physical driver validates a ROM or fills the padding.
 
 Behavior references in the MIT-licensed AMD files at drm-kmod a6dd136b:
 [PSP preparation](https://github.com/freebsd/drm-kmod/blob/a6dd136bda189c218af82fb446a7f3f7b1ae32ab/drivers/gpu/drm/amd/pm/swsmu/smu13/smu_v13_0.c#L186-L215),
@@ -360,9 +393,14 @@ ownership or rule out a reset between samples.
 A blanking refusal can include a display snapshot and clock masks.
 Before publishing them, the probe compares the XTX ranges, console
 geometry, display provider registry ID, command and framebuffer BAR
-with their earlier observations. A console change reports
-`console-changed` without those details. The optional runtime directory
-checks the same display provider on both sides of each copy.
+with their earlier observations. An all-ones PCI command word is
+invalid even when the upper status half is readable. A console change
+reports `console-changed` without those details. The probe checks the
+firmware status and VRAM size before reading the display and again
+before accepting a sample or publishing a blanking refusal. A change
+reports `status-changed` and withholds both properties. The optional
+runtime directory checks the same display provider on both sides of
+each copy.
 
 In all three display modes the probe checks the four-pipe DCN configuration
 before and after the display reads. The observed profile has all four
@@ -421,7 +459,10 @@ state are off on all four pipes. Every HUBP reports in-blank, no outstanding
 requests and all four XRQ empty bits, but at least one blank request is clear.
 This is a snapshot, not proof that the device will remain idle. The guard
 still requires an explicit blank request on every plane. Either a current or
-a requested running timing generator prevents a pass.
+a requested running timing generator prevents a pass. Even when both
+samples independently appear idle, a change in any of the four HUBP or
+OTG control words reports `changed`. An old surface address on a blanked
+pipe may vary without invalidating the observation.
 An absent APU may mean it has not yet published. Refusals do not establish
 which GPU is active. The probe compares the IOKit addresses against PCI
 configuration for XTX BAR0 and BAR5 and the selected console BAR0. It checks memory

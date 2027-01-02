@@ -309,4 +309,14 @@ bool idPanelArm(IDisp *d)
 	return d->g9.armed = true;
 }
 
+// as up() and on() take such a picture down
+bool idi::panelRest(IDisp *d)
+{
+	if (!lightOff(d)) return false;
+	d->on = true;
+	pipeOff(d);
+	d->on = false;
+	return powerOff(d);
+}
+
 bool idi::panelPower(IDisp *d, bool want) { return want ? on(d) : !d->on || off(d); }

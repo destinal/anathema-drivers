@@ -129,6 +129,28 @@ static int exercise_traps(enum trap_fault fault, unsigned target)
 	return 0;
 }
 
+/* Fence setup and shutdown return void. Use the first get and final
+ * put directly as well, so losing the setter error is observable even
+ * when the reference counts and both control words look right. */
+static int trap_errors(unsigned target, bool late)
+{
+	struct amdgpu_irq_src *s = &card.sdma.trap_irq;
+	arm.target = target;
+	arm.fault = late ? LATE_ON : REFUSE_ON;
+	new_phase(true);
+	for (unsigned i = 0; i < 2; ++i) {
+		arm.control[i] = initial_control(i);
+		CHECK(amdgpu_irq_get(&card, s, i) == (i == target ? -EIO : 0));
+	}
+	CHECK(!check_traps(1, 1, late ? 3 : 3 ^ (1u << target)));
+	arm.fault = late ? LATE_OFF : REFUSE_OFF;
+	new_phase(false);
+	for (unsigned i = 0; i < 2; ++i)
+		CHECK(amdgpu_irq_put(&card, s, i) == (i == target ? -EIO : 0));
+	CHECK(!check_traps(0, 0, 0));
+	return 0;
+}
+
 static int test_traps(void)
 {
 	static u32 gc[8] = {0x1260};
@@ -149,9 +171,11 @@ static int test_traps(void)
 	CHECK(!errors && !arm.calls[0] && !arm.calls[1]);
 	card.irq.installed = true; /* In-memory flag only. */
 	CHECK(!exercise_traps(NO_FAULT, 0));
-	for (unsigned i = 0; i < 2; ++i)
+	for (unsigned i = 0; i < 2; ++i) {
+		CHECK(!trap_errors(i, false) && !trap_errors(i, true));
 		for (unsigned f = REFUSE_ON; f <= HOLD_OFF; ++f)
 			CHECK(!exercise_traps(f, i));
+	}
 	/* Require one more clean baseline after testing both faulty peers. */
 	CHECK(!exercise_traps(NO_FAULT, 0));
 	card.irq.installed = false;

@@ -21,7 +21,7 @@ typedef struct {
     uint32_t flags, width_mm, height_mm;
 } nvc_timing;
 
-typedef struct { int32_t id; uint32_t w, h; int preferred; nvc_timing t; uint32_t pitch; /* bytes per row in the surface, kms.c */ } nvc_listed;
+typedef struct { int32_t id; uint32_t w, h; int preferred, sharp; /* 1: macOS draws everything on it at twice the size */ nvc_timing t; uint32_t pitch; /* bytes per row in the surface, kms.c */ } nvc_listed;
 
 typedef struct {
     uint32_t serial;                            /* nvc_display_serial() of the monitor it is about */
@@ -90,7 +90,7 @@ static inline void modes_add(nvc_modelist *l, uint32_t w, uint32_t h, const nvc_
     nvc_listed x;
     uint32_t i, k;
     if (!w || !h || !modes_usable(t)) return;
-    x.id = 0; x.w = w; x.h = h; x.preferred = preferred != 0; x.t = *t; x.pitch = 0;
+    x.id = 0; x.w = w; x.h = h; x.sharp = 0; x.preferred = preferred != 0; x.t = *t; x.pitch = 0;
     if (!l->lit_w && t->mhz == lit_mhz) { l->lit_w = w; l->lit_h = h; }
     for (i = 0; i < l->n; i++) {
         if (!modes_same(&l->m[i], w, h, t->mhz)) continue;
@@ -108,6 +108,18 @@ static inline void modes_add(nvc_modelist *l, uint32_t w, uint32_t h, const nvc_
     l->m[i] = x;
 }
 
+/* the number this one had before, else one nobody had */
+static inline void modes_id(nvc_modelist *l, nvc_listed *m)
+{
+    uint32_t k;
+    for (k = 0; k < l->known; k++) if (l->had[k].w == m->w && l->had[k].h == m->h && l->had[k].t.mhz == m->t.mhz && l->had[k].sharp == m->sharp) break;
+    if (k < l->known) { m->id = l->had[k].id; return; }
+    m->id = l->next++;
+    if (k == MODES_KNOWN) return;
+    l->had[k] = *m;
+    l->known++;
+}
+
 /* All are in: one must be the monitor's own choice for macOS, and each gets its number. More modes than there is room to remember: still numbers nobody had, only not the same ones next time. */
 static inline void modes_number(nvc_modelist *l)
 {
@@ -115,14 +127,42 @@ static inline void modes_number(nvc_modelist *l)
     for (i = 0; i < l->n && !l->m[i].preferred; i++) if (l->m[i].w == l->m[0].w && l->m[i].h == l->m[0].h && modes_apart(l->m[i].t.mhz, 60000) < modes_apart(l->m[k].t.mhz, 60000)) k = i;
     if (i == l->n && l->n) l->m[k].preferred = 1;
     if (!l->next) l->next = MODES_FIRST;
-    for (i = 0; i < l->n; i++) {
-        nvc_listed *m = &l->m[i];
-        for (k = 0; k < l->known; k++) if (l->had[k].w == m->w && l->had[k].h == m->h && l->had[k].t.mhz == m->t.mhz) break;
-        if (k < l->known) { m->id = l->had[k].id; continue; }
-        m->id = l->next++;
-        if (k == MODES_KNOWN) continue;
-        l->had[k] = *m;
-        l->known++;
+    for (i = 0; i < l->n; i++) modes_id(l, &l->m[i]);
+}
+
+/* pixels an inch across, from the first timing's millimetres, else the screen size in cm. 0: the EDID doesn't say. As AnathemaFB/sharp.h */
+static inline uint32_t modes_ppi(const uint8_t *edid, uint32_t len, uint32_t w)
+{
+    uint32_t mm = 0;
+    if (!edid || len < 128) return 0;
+    if (edid[54] || edid[55]) mm = edid[66] | (uint32_t)(edid[68] & 0xf0) << 4;
+    if (mm < 170) mm = edid[21] >= 17 && edid[22] ? edid[21] * 10u : 0;     /* 16x9, 160x90 and the like are a shape, not a size */
+    return mm ? w * 254 / (mm * 10) : 0;
+}
+
+/* After modes_number: the monitor's own size once more at each of its rates, drawn at twice the size, where a Mac would have that (AnathemaFB/sharp.h):
+ * more pixels an inch than any Mac that drew one to one, and no smaller to look at than 1024x640; or from 1800 lines on, as on Intel. Not from
+ * 3840x2160 on: there macOS 27.3 makes its own, and a second one would be in its list twice. A full list gives up its last sizes for them. */
+static inline void modes_sharp(nvc_modelist *l, const uint8_t *edid, uint32_t len)
+{
+    uint32_t i, w, h, n = l->n;
+    for (i = 0; i < n && !l->m[i].preferred; i++) { }
+    if (i == n) return;
+    w = l->m[i].w; h = l->m[i].h;
+    if (l->m[i].t.h != w || l->m[i].t.v != h || (w >= 3840 && h >= 2160)) return;
+    if (h < 1800 && !(w >= 2048 && h >= 1280 && modes_ppi(edid, len, w) > 133)) return;
+    for (i = 0; i < n; i++) {
+        nvc_listed x = l->m[i];
+        if (x.w != w || x.h != h || x.t.h != w || x.t.v != h) continue;
+        if (l->n == MODES_MAX) {
+            const nvc_listed *last = &l->m[n - 1];
+            if (n - 1 <= i || (last->w == w && last->h == h) || last->preferred) return;
+            l->m[n - 1] = l->m[MODES_MAX - 1];      /* the twins behind n keep their places but the last, which takes this one */
+            n--; l->n--;
+        }
+        x.sharp = 1; x.preferred = 0;
+        modes_id(l, &x);
+        l->m[l->n++] = x;
     }
 }
 
@@ -142,11 +182,17 @@ static inline const nvc_listed *modes_past(const nvc_modelist *l, int32_t id)
     return 0;
 }
 
-/* the one that is on the screen */
+/* the same picture at the other density: nothing to set on the card */
+static inline int modes_pair(const nvc_listed *a, const nvc_listed *b)
+{
+    return a->sharp != b->sharp && a->w == b->w && a->h == b->h && a->t.mhz == b->t.mhz && a->t.h == b->t.h && a->t.v == b->t.v;
+}
+
+/* the one that is on the screen; of a pair the ordinary one */
 static inline const nvc_listed *modes_lit(const nvc_modelist *l, uint32_t w, uint32_t h, uint32_t mhz)
 {
     uint32_t i;
-    for (i = 0; i < l->n; i++) if (l->m[i].w == w && l->m[i].h == h && l->m[i].t.mhz == mhz) return &l->m[i];
+    for (i = 0; i < l->n; i++) if (l->m[i].w == w && l->m[i].h == h && l->m[i].t.mhz == mhz && !l->m[i].sharp) return &l->m[i];
     return 0;
 }
 

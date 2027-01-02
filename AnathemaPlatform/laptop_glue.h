@@ -146,10 +146,63 @@ static inline bool other_screen(const Screen *s, int count) {
     return false;
 }
 
-// H: bool lid(uint64_t *open); uint64_t seconds(); unsigned long screenPower() (IODisplayWrangler's state, 0 without one);
-//    bool external(); bool batteryEmpty(); void bootArg(const char *name, uint32_t *); void darken(bool dark); void root(RootWord, bool closed)
+// ---- the sleep of a closed lid. A closed one is asleep within half a second, before loginwindow has drawn its lock window: it
+// is drawn after the wake then, and until then everybody sees the desktop as it was left. So the sleep waits: a driver that
+// heard "will sleep" from the root domain may answer later, and for that long macOS neither goes on nor stops the programs.
+// Only under a lid that closed, with no other screen in use. A sleep from the menu doesn't wait, nor does one that began open.
+// The answer must come whatever happens: without it macOS waits for as long as we asked for.
+// loginwindow draws it when the display goes dark, which the closing lid does at once. For some 16 s after a wake macOS lets no lid
+// put it to sleep (IOFramebuffer.cpp): when it asks after those the window is long there. So only the rest of the time is waited.
+// Asked for is its own limit for programs, not our few seconds: at each answer of a program it counts down anew what the slowest
+// DRIVER asked for (IOServicePM.cpp, updateClientResponses), and at the end goes on without the programs that are not done.
+// H: uint64_t clock(): ms, never 0; bool external(); void later(unsigned ms): call answer() after that time, in place of an earlier call;
+//    bool acknowledge(void *ref): false: not taken, try again; void bootArg(const char *name, uint32_t *)
+struct LateAnswer {
+    enum { kLate = 3500, kMost = 15000, kAgain = 100 };     // ms
+    enum { kLimit = 30000000 };                             // us
+    uint32_t ms = 0;            // 0: never late
+    bool shut = false;          // these two from several threads
+    void *held = nullptr;       // the question that waits for its answer
+    uint64_t since = 0;         // the display has been dark since then, clock(); 0: it isn't, or nobody knows. A lid that closes starts it anew
+
+    // `timer`: there is one, and the root domain's news arrives
+    template <class H> void begin(H &h, bool timer) {
+        uint32_t want = kLate;
+        h.bootArg("anlid_wait", &want);         // =0: the sleep never waits
+        ms = !timer ? 0 : want < kMost ? want : kMost;
+    }
+    void lid(bool closed) { __atomic_store_n(&shut, closed, __ATOMIC_SEQ_CST); }
+    // At every look at the lid. `anew`: sent dark just now, or the PC woke: loginwindow may have to draw once more.
+    template <class H> void dark(H &h, bool is, bool anew) {
+        uint64_t was = anew ? 0 : __atomic_load_n(&since, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&since, !is ? 0 : was ? was : h.clock(), __ATOMIC_SEQ_CST);
+    }
+    // "will sleep": what to say to it, in us. 0: go on.
+    template <class H> unsigned long asked(H &h, void *ref) {
+        answer(h);                              // one from before is worth nothing any more
+        if (!ref || !__atomic_load_n(&shut, __ATOMIC_SEQ_CST) || h.external()) return 0;
+        uint64_t from = __atomic_load_n(&since, __ATOMIC_SEQ_CST), past = from ? h.clock() - from : 0;
+        if (past >= ms) return 0;
+        h.later(ms - (uint32_t)past);
+        __atomic_store_n(&held, ref, __ATOMIC_SEQ_CST);
+        if (!__atomic_load_n(&shut, __ATOMIC_SEQ_CST)) answer(h);       // opened just now, and who saw that found nothing to answer
+        return kLimit;
+    }
+    // Each question once, whoever comes first: the timer, the opened lid, the next question, the driver's end.
+    template <class H> bool answer(H &h) {
+        void *ref = __atomic_exchange_n(&held, (void *)nullptr, __ATOMIC_SEQ_CST), *none = nullptr;
+        if (!ref || h.acknowledge(ref)) return true;
+        if (__atomic_compare_exchange_n(&held, &none, ref, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) h.later(kAgain);
+        return false;
+    }
+};
+
+// H: what LateAnswer needs; bool lid(uint64_t *open); uint64_t seconds(); unsigned long screenPower() (IODisplayWrangler's state, 0 without one);
+//    bool external(); bool batteryEmpty(); void bootArg(const char *name, uint32_t *); void darken(bool dark); void root(RootWord, bool closed);
+//    void pace(unsigned ms): poll again after that time also where only notifications make it look; 0: no need to
 struct LidGlue {
     LidPolicy policy;
+    LateAnswer late;
     bool maySleep = true;
     bool awoke = false, seenOpen = false;
     int told = -1;
@@ -161,20 +214,27 @@ struct LidGlue {
     }
     template <class H> void poll(H &h) {
         uint64_t open = 1;
-        if (!h.lid(&open)) { if (policy.closed != 1) return; open = 0; }       // no answer: a closed one stays closed
+        if (!h.lid(&open)) { if (policy.closed != 1) return h.pace(1000); open = 0; }       // no answer: a closed one stays closed
         bool closed = open == 0, look = closed;       // little to look up while it is open, 1 s after 1 s
         int before = policy.closed;
         if (awoke) policy.woke(h.seconds());
-        LidAction what = policy.step(closed, (look || policy.settling(h.seconds())) && h.screenPower() > 1, look && h.external(), h.seconds());
+        const bool lit = (look || policy.settling(h.seconds())) && h.screenPower() > 1, other = look && h.external();
+        LidAction what = policy.step(closed, lit, other, h.seconds());
         if (!closed) seenOpen = true;
         if (what == kLidDark) h.darken(true);       // before the root domain hears of it: falling asleep takes most of a minute
+        late.dark(h, !other && (!lit || what == kLidDark), awoke || what == kLidDark);
         // Not before it was seen open: a switch that always says closed would put the PC to sleep after every start. And not
         // with an empty battery: it is about to shut down, and asleep it would lose what is not saved.
         bool tell = maySleep && (!closed || (seenOpen && (told == kRootClosed || !h.batteryEmpty())));
         RootWord word = !tell ? kRootNotTold : closed ? kRootClosed : before == 1 ? kRootOpened : kRootOpen;
+        // In the first seconds after the opening the screen may still go dark: who only looks when notified would not light it again.
+        h.pace(policy.settling(h.seconds()) ? 1000 : 0);
+        late.lid(closed && seenOpen);               // before the root domain hears of it: the sleep may begin in that call
+        if (what == kLidLight) h.wipe();            // before the root domain hears of it: from then on macOS draws again
         int state = closed ? tell ? kRootClosed : kRootNotTold : kRootOpen;
         if (state != told || (awoke && tell)) h.root(word, closed);
         told = state;
+        if (!closed) late.answer(h);                // after it: so the root domain knows of the user when it goes on
         awoke = false;
         if (what == kLidLight) h.darken(false);
     }

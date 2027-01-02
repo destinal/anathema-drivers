@@ -29,8 +29,9 @@ static inline PowerWord powerWord(uintptr_t value, bool resting, bool dark)
 // Without RM's memory nobody waits for the card: it stays stopped through a background wake and is started once, for the display.
 static inline bool startsCard(const PowerWord &w, bool keeps) { return w.lights || (w.dark && keeps); }
 
-enum CardState { kCardAwake, kCardResting, kCardAway, kCardLost };
-enum { kWakeTries = 2, kWakeAnswerMs = 2000, kWakeKeptMs = 5000 };
+// kCardFailed: it answers but did not start. Nothing runs on it, so it is tried again, by later() and at every further wake.
+enum CardState { kCardAwake, kCardResting, kCardAway, kCardFailed, kCardLost };
+enum { kWakeTries = 2, kWakeAnswerMs = 2000, kWakeKeptMs = 5000, kLaterTries = 10, kLaterMs = 5000, kLaterMaxMs = 60000 };
 
 // Io:
 //   bool keeps()           nvc_sleep=2: rest() and again() take the place of the next four and of displayOn
@@ -46,10 +47,12 @@ enum { kWakeTries = 2, kWakeAnswerMs = 2000, kWakeKeptMs = 5000 };
 //   bool mayRetry()        false once the start's time limit has passed: the thread's work may still be on the card
 //   void redraw()          the family reads mode and surface again and WindowServer draws anew
 //   void away()            said once: the card does not answer; up() may be called again when it does
-//   void lost()            said once, when the screen stays dark
+//   void failed()          said at every failure: the card did not start; somebody calls later() from now on
+//   void lost()            said once, when the screen stays dark for good
 //   void ms(unsigned)      waits
 template <class Io> struct CardSleep {
     CardState state = kCardAwake;
+    unsigned tried = 0;             // by later(), since the last wake
 
     // true: the card was stopped
     bool down(Io &io)
@@ -94,18 +97,20 @@ template <class Io> struct CardSleep {
         return ok;
     }
 
-    // true: the display is lit again
-    bool up(Io &io)
+    // true: the display is lit again. again: a try of later(), not a wake
+    bool up(Io &io, bool again = false)
     {
-        if (state != kCardResting && state != kCardAway) return false;
+        if (state != kCardResting && state != kCardAway && state != kCardFailed) return false;
         if (io.keeps()) return upKept(io);
+        if (!again) tried = 0;
         for (unsigned i = 0; i < kWakeTries; i++) {
             unsigned waited = 0;
             while (!io.answers() && waited < kWakeAnswerMs) { io.ms(50); waited += 50; }
             if (waited >= kWakeAnswerMs) {          // nothing is written to a card that is not there
-                if (i) break;                       // it went away under a start: not again and again
-                if (state == kCardResting) io.away();
+                if (i) break;                       // it went away under a start: not at once again
+                const bool said = state == kCardAway;
                 state = kCardAway;                  // nothing runs on it, so it can be started whenever it comes back
+                if (!said) io.away();
                 return false;
             }
             if (io.cardStart()) {
@@ -119,8 +124,35 @@ template <class Io> struct CardSleep {
                 io.cardStop();
             } else if (!io.mayRetry()) break;
         }
+        // no release: nothing may draw where no surface is
+        if (io.mayRetry()) { state = kCardFailed; io.failed(); return false; }
         state = kCardLost;      // for good: later sleeps do nothing with the card, and the machine still sleeps and wakes
-        io.lost();              // no release: nothing may draw where no surface is
+        Io::drop();
+        io.lost();
         return false;
+    }
+
+    // The driver is stopped, perhaps while the machine sleeps or after a wake that failed: no start comes that takes what was kept for it,
+    // and a sleep or a wake that macOS still announces does nothing with the card
+    void end() { state = kCardLost; Io::drop(); }
+
+    // ms until later() is to be called again; 0: not any more
+    unsigned pause() const
+    {
+        if (state == kCardAway) return 1000;
+        if (state != kCardFailed || tried >= kLaterTries) return 0;
+        const unsigned ms = (unsigned)kLaterMs << tried;
+        return ms < (unsigned)kLaterMaxMs ? ms : (unsigned)kLaterMaxMs;
+    }
+
+    // A dark screen is not left alone: the card that was away is started when it answers, the one that failed after a while, 10 times in
+    // 7 minutes. After that a sleep and a wake (the power button) begin anew. Not while the machine sleeps. Returns pause().
+    unsigned later(Io &io, bool asleep)
+    {
+        if (!asleep && (state == kCardFailed ? tried < kLaterTries : state == kCardAway && io.answers())) {
+            tried++;
+            up(io, true);
+        }
+        return pause();
     }
 };

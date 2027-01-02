@@ -44,7 +44,7 @@ static int keepPages(void) { return deviceStuck || nvc_accel_keep_pages(); }
 static int deviceReady(void) { return !deviceStuck && nvc_accel_ready(); }
 static bool bindSync(GSync *s, uint64_t point, GFenceCtx *c, uint64_t seq) { return !noBind && gsync_bind(s, point, c, seq); }
 // a job that ends just after the poller has looked, and the channel is lost before it looks again: the driver sees no job end until it has seen the loss
-static bool endsUnseen;
+static std::atomic<bool> endsUnseen{false};      // set here, taken back by any of the driver's threads
 static uint64_t completedSeen(nvc_accel_chan *c) { return endsUnseen ? 0 : nvc_accel_chan_completed(c); }
 static int errorSeen(nvc_accel_chan *c) { const int e = nvc_accel_chan_error(c); if (e) endsUnseen = false; return e; }
 #define nvc_accel_chan_completed completedSeen
@@ -175,17 +175,52 @@ IOLock *IOLockAlloc(void)
     return l;
 }
 void IOLockFree(IOLock *l) { CHECK(!pthread_mutex_destroy(&l->m)); free(l); }
-void IOLockLock(IOLock *l) { if (pthread_mutex_lock(&l->m)) { fail("a lock taken twice", __LINE__); _exit(3); } held++; taken(l); }
+// STARVED="P MS [WHO]": the kernel gives one of the driver's own threads no processor for 1 to MS ms, P times in a thousand, while the card works on: before it gets a
+// lock and after each sleep. On a flooded computer that happens by chance, and only if the threads around it do get one. SEED: other places. WHO: 1 only the
+// poller, 2 only the thread that asks who is on the card, 3 both, each time and only where a wrong answer could come of it: the one that
+// asks gets to its first question about a wait when the job has just ended, and the poller reads that end 80 ms late. P and MS mean nothing then
+static int starveOften, starveMs, starveWho;
+static void pollThread(void *), shareThread(void *);
+static thread_local bool pollerThread;
+static std::atomic<unsigned> starvations{0};
+static thread_local bool driverThread;
+static void starve(void)
+{
+    static thread_local unsigned seed = 0;
+    if (!starveOften || !driverThread) return;
+    if (!seed) { static std::atomic<unsigned> n{0}; seed = (getenv("SEED") ? (unsigned)atoi(getenv("SEED")) : 1) * 7919 + ++n; }
+    if (rand_r(&seed) % 1000 >= starveOften) return;
+    starvations++;
+    for (const uint64_t till = now() + (1 + (uint64_t)(rand_r(&seed) % starveMs)) * 1000000ull; now() < till; ) usleep(100);
+}
+void IOLockLock(IOLock *l) { if (starveWho != 3) starve(); if (pthread_mutex_lock(&l->m)) { fail("a lock taken twice", __LINE__); _exit(3); } held++; taken(l); }
 void IOLockUnlock(IOLock *l) { leaving(l); CHECK(!pthread_mutex_unlock(&l->m)); held--; }
 void IOLockWakeup(IOLock *l, void *, bool) { pthread_cond_broadcast(&l->c); }
+static bool endUnread(void)         // pollLock
+{
+    for (Chan *c = liveChans; c; c = c->nextLive) if (!c->lost && nvc_accel_chan_completed(c->nv) != c->jobDone) return true;
+    return false;
+}
+static void lateBoth(IOLock *l)
+{
+    if (l != pollLock) return;
+    auto away = [l](int us) { pthread_mutex_unlock(&l->m); usleep((useconds_t)us); pthread_mutex_lock(&l->m); };
+    const uint64_t t0 = now();
+    if (!pollerThread) while (holdFrom && !looked && !endUnread() && now() < t0 + 600 * 1000000ull) away(200);
+    else if (holdFrom && !holdSure && endUnread()) { starvations++; while (now() < t0 + 80 * 1000000ull) away(1000); }
+}
+static void lateBack(IOLock *l) { if (starveWho == 3 && driverThread) lateBoth(l); else if (starveOften && driverThread) { pthread_mutex_unlock(&l->m); starve(); pthread_mutex_lock(&l->m); } }
 static std::atomic<pthread_t> signalled{};       // this thread has a signal: a sleep that can be interrupted ends at once
+static thread_local std::atomic<bool> *tellAsleep;      // set when this thread goes to sleep in the driver
 int IOLockSleep(IOLock *l, void *, int how)
 {
+    if (tellAsleep) *tellAsleep = true;
     if (how == THREAD_ABORTSAFE && signalled.load() == pthread_self()) return THREAD_INTERRUPTED;
-    CHECK(held == 1); leaving(l); pthread_cond_wait(&l->c, &l->m); taken(l); return THREAD_AWAKENED;
+    CHECK(held == 1); leaving(l); pthread_cond_wait(&l->c, &l->m); lateBack(l); taken(l); return THREAD_AWAKENED;
 }
 int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int how)
 {
+    if (tellAsleep) *tellAsleep = true;
     if (how == THREAD_ABORTSAFE && signalled.load() == pthread_self()) return THREAD_INTERRUPTED;
     CHECK(held == 1);
     leaving(l);
@@ -197,6 +232,7 @@ int IOLockSleepDeadline(IOLock *l, void *, uint64_t d, int how)
         t = { (time_t)(till / 1000000000ull), (long)(till % 1000000000ull) };
         late = pthread_cond_timedwait(&l->c, &l->m, &t);
     } while (late && now() < d);
+    lateBack(l);
     taken(l);
     return late ? THREAD_TIMED_OUT : THREAD_AWAKENED;
 }
@@ -333,8 +369,14 @@ uint64_t mk_now_ns(void) { return now(); }
 // the display pipe is not part of this check
 extern "C++" IOReturn scan_twin(const void *, uint32_t, uint32_t, nvc_accel_conn *, uint64_t, uint64_t, uint32_t, uint64_t *state) { *state = 0; return kIOReturnNotPrivileged; }
 extern "C++" void scan_twin_gone(const void *) {}
-static int busyAsked;
-extern "C++" IOReturn scan_busy(const void *, uint32_t, uint64_t, bool) { busyAsked++; return kIOReturnNotPrivileged; }
+static int busyAsked; static uint64_t busyHow; static uint32_t fedSid, fedTarget;
+extern "C++" IOReturn scan_busy(const void *, uint32_t sid, uint64_t, bool, uint64_t how, uint64_t *state)
+{
+    busyAsked++; busyHow = how;
+    if (sid == 77) { *state = AGPU_TWIN_SOURCE; return kIOReturnSuccess; }
+    return kIOReturnNotPrivileged;
+}
+extern "C++" IOReturn scan_feeds(const void *, uint32_t sid, uint32_t target) { fedSid = sid; fedTarget = target; return kIOReturnNotFound; }
 static bool desktopCard;                // the card draws the desktop
 static bool desktopTaken;               // ... and it was taken back
 extern "C" int mk_desktop_offered(void) { return desktopCard && !desktopTaken; }
@@ -374,12 +416,12 @@ void mk_log(const char *fmt, ...)
         if (strstr(fmt, "kept the card")) { charged[u] += va_arg(ap, unsigned long long); charges[u]++; } else turns[u]++;
         va_end(ap);
     }
-    if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap);
+    if (!verbose) return; va_start(ap, fmt); printf("  %llu nvclean: ", (unsigned long long)(mk_now_ns() / 1000000)); vprintf(fmt, ap); puts(""); va_end(ap);
 }
 void mk_trace_error(const char *, ...) {}
 void mk_trace_pin(const char *, ...) {}
 struct Start { mk_thread_fn *fn; void *arg; };
-static void *threadMain(void *p) { Start s = *(Start *)p; free(p); onKernelStack("a kernel thread", s.fn, s.arg); return nullptr; }
+static void *threadMain(void *p) { Start s = *(Start *)p; free(p); pollerThread = s.fn == pollThread; driverThread = !starveWho || (starveWho != 2 && pollerThread) || (starveWho != 1 && s.fn == shareThread); onKernelStack("a kernel thread", s.fn, s.arg); return nullptr; }
 int mk_thread_start(mk_thread_fn *fn, void *arg)
 {
     Start *s = (Start *)malloc(sizeof *s);
@@ -1108,9 +1150,19 @@ static void busyMarks(int)
     const int before = busyAsked;
     for (t.op = AGPU_TWIN_BUSY; t.op <= AGPU_TWIN_IDLE; t.op++)
         CHECK(IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr) == kIOReturnNotPrivileged);
-    CHECK(busyAsked == before + 2);
+    CHECK(busyAsked == before + 2 && !busyHow);
+    // what the caller says in size and what the display answers
+    t.op = AGPU_TWIN_BUSY; t.surface_id = 77; t.size = AGPU_TWIN_KNOWS;
+    CHECK(IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr) == kIOReturnSuccess);
+    CHECK(busyHow == AGPU_TWIN_KNOWS && n == 1 && state == AGPU_TWIN_SOURCE && busyAsked == before + 3);
+    t.surface_id = 1; t.size = 0;
+    // FEEDS: two surfaces, neither 0, not the same one, ids of 32 bits
+    auto feeds = [&](uint64_t target) { t.op = AGPU_TWIN_FEEDS; t.va = target; fedSid = fedTarget = 0; return IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr); };
+    CHECK(feeds(7) == kIOReturnNotFound && fedSid == 1 && fedTarget == 7);
+    for (uint64_t bad : {0ull, 1ull, 7ull | 1ull << 32}) CHECK(feeds(bad) == kIOReturnBadArgument && !fedSid);
+    t.op = AGPU_TWIN_FEEDS + 1; t.va = 7;
     CHECK(IOConnectCallMethod(c, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr) == kIOReturnBadArgument);
-    CHECK(busyAsked == before + 2 && !IOServiceClose(c));
+    CHECK(busyAsked == before + 3 && !IOServiceClose(c));
 }
 // a chain of 6,000 objects with 64 transfers from each to the next: one signal, then the end of the program
 static void longChain(int)
@@ -1262,19 +1314,18 @@ static void lateUnmap(int)
 }
 // EXEC asleep in a wait while another thread frees the channel
 static int32_t raceCh;
-static std::atomic<bool> asksExec{false};       // its call must be on the way before the channel goes, else it finds the next one under the same handle
-static void *execWaits(void *rc) { asksExec = true; agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
+static std::atomic<bool> execSleeps{false};     // it must sleep in its wait before the channel goes, else it finds the next one under the same handle
+static void *execWaits(void *rc) { tellAsleep = &execSleeps; agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
 static void execAndFree(int)
 {
-    asksExec = false;
+    execSleeps = false;
     uint32_t h = 0, rc = 0;
     int32_t next = 0;
     pthread_t th;
     openVm();
     CHECK(!chanNew(&raceCh) && !syncNew(&h) && h == 1);
     CHECK(!pthread_create(&th, nullptr, execWaits, &rc));
-    while (!asksExec) usleep(1000);
-    usleep(50000 * patience());
+    while (!execSleeps) usleep(1000);       // no fixed time: on a full computer 50 ms were too short. One that never sleeps ends by the alarm
     CHECK(!chanEnd((uint64_t)raceCh));
     CHECK(chanEnd((uint64_t)raceCh) == (uint32_t)kIOReturnNotFound);
     CHECK(!chanNew(&next) && next == raceCh);       // the handle is free for another one, which EXEC must not touch
@@ -1596,14 +1647,20 @@ static void toldEach(int how)
     CHECK(!IOServiceClose(bad.c) && turn(good, 1000) != ~0ull && !told(good.sync, good.n));
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
-// Two programs beside one that is cut off again and again, each time as a new process: every job of all three is asked about
+// Two programs beside one that is cut off again and again, each time as a new process: every job of all three is asked about.
+// The time stands still while the card does: a program cut off twice rests for 6 s, and a computer that stood still for 4 s (out of memory) ate the rest of
+// the 9 s its question waits. With the asking thread the last to wake, that was one wrong answer, and the driver had made none
 static void toldBeside(int)
 {
-    ruleArg();
+    ruleArg(); model_fair = 1;
     Party ws = party(88, (task_t)8), calm[2] = { party(501, (task_t)3), party(503, (task_t)4) };
-    int asked = 0, wrong = 0, hostile = 0;
-    auto ask = [&](Party &p, uint64_t point, int want) { C = p.c; asked++; const int is = told(p.sync, point, 9000); if (is != want) { wrong++; printf("clientcheck: point %llu, the program is told %d, not %d\n", (unsigned long long)point, is, want); } };
+    int asked = 0, wrong = 0, hostile = 0, round = 0;
+    uint64_t longest = 0;
+    auto ask = [&](Party &p, uint64_t point, int want) { C = p.c; asked++; const uint64_t t0 = msNow(); const int is = told(p.sync, point, 9000); const uint64_t ms = msNow() - t0; if (ms > longest) longest = ms;
+        if (is != want) wrong++;
+        if (is != want || (verbose && ms > 300)) printf("clientcheck: round %d, program %d, point %llu: told %d after %llu ms, %d is right\n", round, (int)(&p == &calm[0] ? 1 : &p == &calm[1] ? 2 : 0), (unsigned long long)point, is, (unsigned long long)ms, want); };
     for (int i = 0; i < 4; i++) {
+        round = i;
         processAdd = 60 + (uint64_t)i;
         Party bad = party(504, (task_t)2);
         queueJobs(bad, 2); ask(bad, 2, 0);
@@ -1620,7 +1677,7 @@ static void toldBeside(int)
         for (Party &p : calm) ask(p, 1, 0);
     }
     processAdd = 0;
-    printf("clientcheck: two programs beside one cut off 4 times: %d questions, %d of them about its last jobs, %d wrong answers\n", asked, hostile, wrong);
+    printf("clientcheck: two programs beside one cut off 4 times: %d questions, %d of them about its last jobs, %d wrong answers, the longest wait %llu ms\n", asked, hostile, wrong, (unsigned long long)longest);
     CHECK(!wrong && !IOServiceClose(ws.c) && !IOServiceClose(calm[0].c) && !IOServiceClose(calm[1].c));
 }
 // The other unfinished jobs of the program whose job is cut off: behind it in its channel, in a channel for compute and in one for copies. Each has
@@ -2612,8 +2669,11 @@ static void solidHide(int arg)
 // long one behind another's. 10, 11: as 0 and 1, but it comes back as another program each time
 // Way 9, arg / 100: how long the harmless program's jobs are. Under NVC_SHARE_MS it must not even be told to take turns. From there on it may be: a job
 // of exactly that length is on either side of the mark by chance. But it must never pay for the long jobs of the other, nor sit out the other's pause
+// From 100000 on: and the driver's own threads come late, as on a flooded computer (STARVED, 3). Then everything takes longer, but nobody else pays
 static void solidAway(int arg)
 {
+    const bool lateHost = arg >= 100000;
+    if (lateHost) { arg -= 100000; starveWho = 3; }
     const int way = arg % 10, calmMs = arg / 100;
     const bool other = arg > 9 && !calmMs;
     ruleArg(); model_solid = 1; model_fair = 1; model_start_short = 1;
@@ -2693,8 +2753,9 @@ static void solidAway(int arg)
     if (k.ran) pthread_join(k.th, nullptr);
     if (reason) printf("clientcheck: way %d, first check that flagged the harmless program at %d ms: %s\n", arg, blameAt, reason);
     // half of the other's pause, which is ten times its 400 ms
-    if (calmMs) CHECK(most < 2000 && did > 100 && !unspared);
-    CHECK(blameAt < 0 && did && pics); SPEED(pics > 600); SPEED(mostWs < 1300);
+    if (calmMs && !lateHost) CHECK(most < 2000 && did > 100 && !unspared);
+    if (lateHost) CHECK(starvations > 5);
+    CHECK(blameAt < 0 && did && pics); if (!lateHost) SPEED(pics > 600); SPEED(mostWs < 1300);
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(calm.c));
     for (int i = 0; i < chans4; i++) CHECK(!IOServiceClose(many[i].c));
     if (front.c) CHECK(!IOServiceClose(front.c) && !IOServiceClose(slow.c));
@@ -2789,7 +2850,7 @@ static void *lookThread(void *)
 // once such a job is at work. That took them off the runlist with the job at work: the same again, past the turns
 static void offLast(int late)
 {
-    ruleArg(); model_solid = 1; bootArgs[0] = { "nvc_joblimit", 1000 };
+    ruleArg(); model_solid = 1; model_fair = 1; bootArgs[0] = { "nvc_joblimit", 1000 };
     if (late) { bootArgs[1] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 0 }; }
     if (!shown()) return;
     Party ws = party(88, (task_t)99), bad[8];
@@ -2903,7 +2964,8 @@ static void whoPays(int how)
 }
 // A program whose turn comes while another's long job is just starting, one the driver didn't know yet, has had no turn: it is the next one,
 // not the last. (On the real card the first picture of a program waited 24 s like that)
-// The stranger's job has to be at work before the pause ends, and that is up to the machine the test runs on: false if it came too late for that
+// The stranger's job has to be at work before the pause ends, and one of the two has to be seen on turn meanwhile. Both are up to the machine the
+// test runs on: false if not, and the try says nothing
 static bool passedOnce(int go)
 {
     Party ws = party(88, (task_t)99), p[2];
@@ -2938,11 +3000,11 @@ static bool passedOnce(int go)
     draw([&] { return finished(p[0], 0) || finished(p[1], 0); });
     const bool had = inTime && first >= 0, right = had && finished(p[first], 0) && !finished(p[!first], 0);
     if (inTime) printf("clientcheck: a turn that a stranger's long job took: %s, the next turn after %llu ms went to %s\n", had ? "taken" : "NOT TAKEN, says nothing", (unsigned long long)(msNow() - t0), right ? "the one passed over" : "another");
-    if (inTime) { CHECK(had); CHECK(right); }
+    if (had) CHECK(right);
     draw([&] { return finished(p[0], 0) && finished(p[1], 0); });
     for (Party &b : p) CHECK(!IOServiceClose(b.c));
     CHECK(!IOServiceClose(stranger.c) && !IOServiceClose(ws.c));
-    return inTime;
+    return had;
 }
 static void passedOver(int)
 {
@@ -2950,7 +3012,7 @@ static void passedOver(int)
     if (!shown()) return;
     int go = 0;
     while (go < 5 && !passedOnce(go)) go++;
-    CHECK(go < 5);              // never in time is no slow machine any more: the driver holds the stranger back
+    CHECK(go < 5);              // never is no slow machine any more: the driver holds the stranger back, or gives nobody the turn
 }
 // The case on the real card: n honest programs that draw long pictures one at a time, each with some work of its own in between, the desktop, and
 // a harmless program with a small job every 16 ms. The driver knows such programs already. Nobody is passed over: a round is one turn of each
@@ -3761,7 +3823,7 @@ int main(int argc, char **argv)
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "what a program is told", toldEach, 0 }, { "what it is told through a transfer", toldEach, 1 }, { "what it is told of a job that ends just before the loss", toldEach, 2 }, { "odd questions about a job", toldOdd, 0 }, { "two programs beside one that is cut off", toldBeside, 0 }, { "one job cut off in calm", cutOnce, 0 }, { "a long job beside jobs of 60 ms", longBesideMid, 60 }, { "a long job beside jobs of 90 ms", longBesideMid, 90 }, { "a program that is out", strikesOut, 0 }, { "one job, one charge", oneCharge, 0 }, { "long jobs are no offence", longNoOffence, 0 }, { "one job, one charge, and it closes", oneCharge, 1 }, { "one job, one charge, after a paid one", oneCharge, 2 }, { "a program that ends with its job on the card", quits, 0 }, { "the same in a pause", quitsInPause, 0 }, { "the same in a pause, by a program known for long jobs", quitsKnown, 0 }, { "the same beside many that wait", quitsCrowd, 0 }, { "the same, and the card is lost", quitsCrowd, 1 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "its other jobs, nobody hangs", toldSiblings, 0 }, { "its other jobs when one is cut off", toldSiblings, 1 }, { "its other jobs when all its channels go", toldSiblings, 2 }, { "its other jobs at its third loss", toldSiblings, 3 },
         { "endless jobs queued by a program that is out", outQueued, 0 }, { "endless jobs and a look at the monitors", offLast, 0 }, { "endless jobs without buffers", offLast, 1 }, { "a turn that was passed over", passedOver, 0 }, { "who pays at 1 s", whoPays, 1000 }, { "who pays at 2 s", whoPays, 2000 }, { "who pays beside a still desktop at 1 s", whoPays, -1000 }, { "who pays beside a still desktop at 2 s", whoPays, -2000 }, { "a long job and ever new ones", newcomers, 0 }, { "long jobs one by one", oneByOne, 0 }, { "long jobs told 100 ms late", oneByOne, 100 }, { "long jobs told 500 ms late", oneByOne, 500 }, { "three programs that draw long pictures", drawers, 3 }, { "four programs that draw long pictures", drawers, 4 }, { "an endless job behind one of several pieces", endlessBehindPieces, 0 }, { "honest jobs of short pieces", honestPieces, 30005 }, { "honest jobs of long pieces", honestPieces, 400060 }, { "honest jobs of long pieces, no desktop", honestPieces, 400000 }, { "jobs of many long pieces", manyPieces, 5000 }, { "jobs of many long pieces beside a fast desktop", manyPieces, 500 }, { "jobs of many long pieces beside a slow desktop", manyPieces, 16000 },
-        { "a long job's channel ends", longJobEnds, 0 }, { "a program's first long job", longJobFirst, 0 }, { "a long job with little video memory", longJobFull, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "four such programs come at once", solidNew, 4 }, { "sixteen such programs come at once", solidNew, 16 }, { "such programs come back as others", solidBack, 0 }, { "such programs with a short job first", solidTrick, 12 }, { "another program is opened beside such a one", solidGuest, 0 }, { "eight programs are opened beside such a one", solidGuests, 0 }, { "a harmless program and whose long job it is", solidBlame, 0 }, { "a harmless job in front of each long one", solidHide, 0 }, { "another program's harmless job in front of each long one", solidHide, 1 }, { "another program's harmless job in front, once it is let off", solidHide, 2 }, { "another program's harmless job behind each long one", solidHide, 3 }, { "two programs of one user take turns with the long job", solidHide, 4 }, { "long jobs and nothing else", solidHide, 5 }, { "another program's harmless job in front of each long one, beside others", solidHide, 21 }, { "another program's harmless job in front, once it is let off, beside others", solidHide, 22 }, { "another program's harmless job behind each long one, beside others", solidHide, 23 }, { "two programs of one user take turns with the long job, beside others", solidHide, 24 }, { "long jobs and nothing else, beside others", solidHide, 25 }, { "one long job and never again, beside others", solidHide, 26 }, { "one long job of WindowServer's own, beside others", solidHide, 27 }, { "a program closes behind its long job and comes back", solidAway, 1 }, { "a program closes behind its long job and comes back as another", solidAway, 11 }, { "a program closes behind a job over the limit and comes back", solidAway, 10 }, { "the same, and it is back before the card looks again", solidAwaySoon, 10 }, { "many channels opened before, short jobs in front", solidAway, 4 }, { "many programs opened before, short jobs in front", solidAway, 5 }, { "long jobs beside a program with shorter ones", solidAway, 2509 }, { "long jobs beside a program with middling ones", solidAway, 3009 }, { "long jobs beside a program with jobs of 60 ms", solidAway, 6009 }, { "a channel that does not come back on the runlist", solidRefused, 0 }, { "the trouble is over", solidOver, 0 }, { "one long job counts once", solidOnce, 0 }, { "one program with many channels and a short job first in each", solidTrick, -6 }, { "buffers from the start while others have the card", solidEarly, 0 }, { "a program is opened beside jobs near the limit", solidGuest, 1800 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
+        { "a long job's channel ends", longJobEnds, 0 }, { "a program's first long job", longJobFirst, 0 }, { "a long job with little video memory", longJobFull, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "four such programs come at once", solidNew, 4 }, { "sixteen such programs come at once", solidNew, 16 }, { "such programs come back as others", solidBack, 0 }, { "such programs with a short job first", solidTrick, 12 }, { "another program is opened beside such a one", solidGuest, 0 }, { "eight programs are opened beside such a one", solidGuests, 0 }, { "a harmless program and whose long job it is", solidBlame, 0 }, { "a harmless job in front of each long one", solidHide, 0 }, { "another program's harmless job in front of each long one", solidHide, 1 }, { "another program's harmless job in front, once it is let off", solidHide, 2 }, { "another program's harmless job behind each long one", solidHide, 3 }, { "two programs of one user take turns with the long job", solidHide, 4 }, { "long jobs and nothing else", solidHide, 5 }, { "another program's harmless job in front of each long one, beside others", solidHide, 21 }, { "another program's harmless job in front, once it is let off, beside others", solidHide, 22 }, { "another program's harmless job behind each long one, beside others", solidHide, 23 }, { "two programs of one user take turns with the long job, beside others", solidHide, 24 }, { "long jobs and nothing else, beside others", solidHide, 25 }, { "one long job and never again, beside others", solidHide, 26 }, { "one long job of WindowServer's own, beside others", solidHide, 27 }, { "a program closes behind its long job and comes back", solidAway, 1 }, { "a program closes behind its long job and comes back as another", solidAway, 11 }, { "a program closes behind a job over the limit and comes back", solidAway, 10 }, { "the same, and it is back before the card looks again", solidAwaySoon, 10 }, { "many channels opened before, short jobs in front", solidAway, 4 }, { "many programs opened before, short jobs in front", solidAway, 5 }, { "long jobs beside a program with shorter ones", solidAway, 2509 }, { "long jobs beside a program with middling ones", solidAway, 3009 }, { "the same on a flooded computer", solidAway, 103009 }, { "long jobs beside a program with jobs of 60 ms", solidAway, 6009 }, { "a channel that does not come back on the runlist", solidRefused, 0 }, { "the trouble is over", solidOver, 0 }, { "one long job counts once", solidOnce, 0 }, { "one program with many channels and a short job first in each", solidTrick, -6 }, { "buffers from the start while others have the card", solidEarly, 0 }, { "a program is opened beside jobs near the limit", solidGuest, 1800 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "whose job ended a hold", heldJobEnds, 0 },
@@ -3774,6 +3836,7 @@ int main(int argc, char **argv)
 #endif
     };
     int part[sizeof(parts) / sizeof(parts[0])], np = 0;
+    if (const char *v = getenv("STARVED")) { if (sscanf(v, "%d %d %d", &starveOften, &starveMs, &starveWho) < 2 || starveMs < 1) starveOften = 0; }
     if (const char *only = getenv("PART")) {        // one of them alone
         if (!strcmp(only, "limits")) return result(inChild([](int) { limits(true, false); }, 0)) ? 1 : 0;
         if (!strcmp(only, "beside")) return result(inChild(beside, 0)) ? 1 : 0;

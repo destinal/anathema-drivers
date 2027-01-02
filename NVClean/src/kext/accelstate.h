@@ -17,6 +17,19 @@
 //   the card itself did not finish starting, twice in a row             -> it is not even started any more: nobody waits at every start
 //   a good one, without a failure after it                              -> all forgotten at the next start
 //
+// A driver that asks for it (retry; all three do) is not switched off for good by failures that macOS outlived, only for a while:
+//
+//   the first one                                                       -> the next start tries again
+//   that one finds the chip as dead as it was left, before anybody had
+//   anything of it                                                      -> still the same failure: not counted again, and the next start tries again
+//   any other                                                           -> software, and tried again after 3 good starts in software, then 6, 12, 24
+//   a start that hung or was reset, with any failure since the last
+//   good start or a second such one                                     -> off as above: every further try could cost a dead start
+//   the card was lost, and had failed in an earlier start or for the
+//   second time by then                                                 -> off until the user turns it on, as above: a further try could cost a restart
+//
+// Counted in starts and not in days, so that no clock matters.
+//
 // What it does not see: a machine that hangs only after more than half an hour. A hang cannot be told from a power cut, and somebody who
 // always switches off at the plug must not lose the card for that.
 // Header-only and without the kernel, so that tools/hostcheck runs the same code.
@@ -35,8 +48,23 @@ struct AccelRecord {
     bool late = false;  // the last one ran into the time limit
     uint32_t lostAt = 0;    // when the card was last lost under the desktop (accelLost), 0: never
     bool lostOff = false;   // off because of that: not even another build of the driver tries it by itself
+    uint32_t step = 0;      // retry: failures since the last good start, by what they cost (kAccelRestStarts)
+    uint32_t again = 0;     // retry, when off: good starts in software that are still to come, and one more. 0: off for good
+    bool after = false;     // retry, not in the file: the start before this one failed, and nothing was tried in between
 };
 static const uint32_t kAccelBadMax = 2;
+// by AccelRecord.step; 1: the first failure, 2: that one again at the next start, from 3 on: separate ones
+static const uint32_t kAccelRestStarts[] = { 0, 0, 0, 3, 6, 12, 24 };
+static const uint32_t kAccelStepMax = sizeof(kAccelRestStarts) / sizeof(kAccelRestStarts[0]) - 1;
+static const uint32_t kAccelAgainMax = kAccelRestStarts[kAccelStepMax] + 1;
+static inline uint32_t accelFailures(const AccelRecord &r) { return r.step < 2 ? r.step : r.step - 1; }
+// A number of the file, where anything may stand
+static inline uint32_t accelNumber(const char *t, uint32_t most)
+{
+    uint32_t n = 0;
+    for (; *t >= '0' && *t <= '9'; t++) if ((n = n * 10 + (uint32_t)(*t - '0')) > most) return most;
+    return *t ? 0 : n;
+}
 
 static inline AccelState accelStateOf(const char *name)
 {
@@ -64,7 +92,7 @@ static inline AccelCard accelCardAtStart(AccelRecord &r, bool same, bool force, 
     const bool late = r.late;
     r.late = false;
     if (died && !late && r.hung < kAccelHungMax) r.hung++;      // a late start that was then reset is one, not two
-    if (r.hung >= kAccelHungMax) { r.state = kAccelOff; return kCardLeave; }
+    if (r.hung >= kAccelHungMax) { r.state = kAccelOff; r.again = 0; return kCardLeave; }
     return late ? kCardShort : kCardStart;
 }
 // True when the record has changed.
@@ -81,23 +109,44 @@ static inline bool accelAtStart(AccelRecord &r, bool same, bool force)
 {
     if (!same) r = {};
     else if (force) accelByHand(r);
+    r.after = r.state == kAccelFailed;
     if (r.state == kAccelTrying) {                      // it never got to a working desktop, nor to switching itself off
         r.bad++;
-        r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelRest;
+        r.again = 0;
+        r.state = r.bad + (r.step != 0) >= kAccelBadMax ? kAccelOff : kAccelRest;
         return false;
     }
     if (r.state == kAccelLost) { r.state = kAccelGone; return false; }      // counted when it was lost
-    if (r.state == kAccelOff || r.bad >= kAccelBadMax) { r.state = kAccelOff; return false; }
-    if (r.state == kAccelGood) r.bad = 0;
+    if (r.bad >= kAccelBadMax) r.again = 0;
+    if ((r.state == kAccelOff && r.again != 1) || r.bad >= kAccelBadMax) { r.state = kAccelOff; return false; }
+    if (r.state == kAccelGood) r.bad = r.step = 0;
+    r.again = 0;
     r.state = kAccelTrying;
     return true;
 }
 
 // Acceleration failed in this start and the desktop goes on without it.
-static inline void accelFailed(AccelRecord &r)
+// offered: somebody could have used it by then, so it worked at the start.
+static inline void accelFailed(AccelRecord &r, bool retry = false, bool offered = true)
 {
-    r.bad++;
-    r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelFailed;
+    if (!retry) {
+        r.bad++;
+        r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelFailed;
+        return;
+    }
+    if (r.step == 1 && r.after && !offered) r.step = 2;
+    else if (r.step) r.step = r.step < 3 ? 3 : r.step < kAccelStepMax ? r.step + 1 : kAccelStepMax;
+    else r.step = 1;
+    if (r.bad && r.step < 3) r.step = 3;                // a dead start came before it
+    r.again = kAccelRestStarts[r.step] ? kAccelRestStarts[r.step] + 1 : 0;
+    r.state = r.again ? kAccelOff : kAccelFailed;
+}
+// This start in software was a good one. Once a start; true when the record has changed.
+static inline bool accelRested(AccelRecord &r)
+{
+    if (r.state != kAccelOff || r.again < 2 || r.bad >= kAccelBadMax) return false;
+    r.again--;
+    return true;
 }
 // The time for the first picture ran out, but nothing says that the card is to blame: this start goes on without it, and nothing is counted.
 static inline void accelSlow(AccelRecord &r) { if (r.state == kAccelTrying) r.state = kAccelEnded; }
@@ -109,7 +158,10 @@ static inline void accelLost(AccelRecord &r, uint32_t now, bool shown)
 {
     if (!now) now = 1;
     const bool again = r.lostAt && (now < r.lostAt || now - r.lostAt < kAccelLostAgainS);
-    if (r.state != kAccelFailed && r.state != kAccelOff) r.bad++;       // else accelFailed has counted this start already
+    const bool counted = r.state == kAccelFailed || r.state == kAccelOff;       // accelFailed has counted this start already
+    if (!counted) r.bad++;
+    if (r.step > counted) r.bad = kAccelBadMax;         // retry: the failures it has counted apart
+    r.again = 0;
     r.lostAt = now;
     r.lostOff = !shown || again || r.bad >= kAccelBadMax;
     if (r.lostOff) r.bad = kAccelBadMax;
@@ -130,12 +182,18 @@ static inline bool accelServerThere(AccelRecord &r, bool there, bool some)
 }
 
 // WindowServer opened the display again: did the one before live so briefly that it must have crashed? The second such end in
-// a row switches acceleration off for this start. (It also ends at a log out, which nobody does within these seconds twice.)
+// a row switches acceleration off for this start. A log out ends it too, however soon and however often, and is not counted.
+// One that has lived longer ends the row, whether it crashed then or was logged out.
 static const uint64_t kAccelShortLifeNs = 90000000000ULL;
 static const uint32_t kAccelShortLives = 2;
-static inline bool accelServerGone(uint32_t &shortLives, uint64_t lifeNs)
+// left: it took its picture off the display pipe itself ("from accelerated"), as at a log out. One that crashes is gone without that word (seen twice
+// on a real chip). piped: it had opened a display pipe; drew: a picture of its came through. One that gives up a pipe on which nothing ever came is
+// counted all the same: the screen was black.
+static inline bool accelLoggedOut(bool left, bool piped, bool drew) { return left && (drew || !piped); }
+static inline bool accelServerGone(uint32_t &shortLives, uint64_t lifeNs, bool loggedOut)
 {
-    shortLives = lifeNs < kAccelShortLifeNs ? shortLives + 1 : 0;
+    if (lifeNs >= kAccelShortLifeNs) shortLives = 0;
+    else if (!loggedOut) shortLives++;
     return shortLives >= kAccelShortLives;
 }
 // From WindowServer's opening the display pipe to its first picture. Seen: 9 s on an RTX 3070, up to 19 s on a busy machine with a CPU for a card.
@@ -190,6 +248,13 @@ static inline AccelWait accelNoPicture(uint64_t waited, uint64_t least, uint64_t
 // From its first picture, which is the login screen's: long enough to say something when WindowServer then ends in order, and
 // long enough to say it while it still runs.
 static const uint64_t kAccelSomeNs = 180000000000ULL;
+// A start in software is a good one when one and the same WindowServer has had the screen for as long. serverAt: since when, 0: none has it.
+// *seen, *from: 0 at the start
+static inline bool accelRestedFor(uint64_t *seen, uint64_t *from, uint64_t serverAt, uint64_t t)
+{
+    if (!serverAt || serverAt != *seen) { *seen = serverAt, *from = t; return false; }
+    return t - *from >= kAccelSomeNs;
+}
 // While WindowServer has a pipe and no picture came through it: does it draw into the lit surface itself? Then the desktop is there, by the
 // processor, and nothing is wrong. It opens a pipe in any case, also where the shared cache or com.apple.CoreDisplay.plist make it
 // draw that way. A quarter of the points looked at must have changed, for the

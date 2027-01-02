@@ -60,7 +60,12 @@ struct client {
 	struct mutex lock;	/* maps */
 	struct list_head maps;
 	struct xkpi_app *app;
+	struct list_head all;	/* in clients */
+	int pid, system;
 };
+
+static DEFINE_MUTEX(clients_lock);	/* outside every reservation */
+static LIST_HEAD(clients);
 
 int xkpi_vm_setup(struct amdgpu_vm *vm);	/* xkpi_bomem.c */
 int drm_open_helper(struct file *filp, struct drm_minor *minor);	/* drm_file.c, declared in DRM's own drm_internal.h */
@@ -158,6 +163,11 @@ xkpi_gate_open(int pid, int system, void **out)
 	/* drm_file_update_pid would take every change of the calling thread (a pid in linuxkpi) for a new owner, and wait for a grace
 	 * period each time. A render client has no master, so this flag does nothing else. */
 	((struct drm_file *)c->filp.private_data)->was_master = true;
+	c->pid = pid;
+	c->system = system;
+	mutex_lock(&clients_lock);
+	list_add_tail(&c->all, &clients);
+	mutex_unlock(&clients_lock);
 	*out = c;
 	return (0);
 }
@@ -184,6 +194,9 @@ xkpi_gate_close(void *cookie)
 	struct umap *m, *n;
 	u32 pasid;
 
+	mutex_lock(&clients_lock);
+	list_del(&c->all);
+	mutex_unlock(&clients_lock);
 	list_for_each_entry_safe(m, n, &c->maps, link) {
 		list_del(&m->link);
 		umap_drop(c, m);
@@ -409,6 +422,49 @@ bo_at(struct client *c, uint64_t offset, uint64_t size)
 		return (NULL);
 	}
 	return (gem_to_amdgpu_bo(obj));
+}
+
+/* The buffer whose size bytes from va on the program of this connection sees in one piece, in any of its connections (the Vulkan
+ * driver has one of its own) and in no other program's. Takes a reference, which keeps the memory, not its place. System programs
+ * only. Returns a positive errno. */
+int xkpi_gate_buffer(void *cookie, uint64_t va, uint64_t size, struct amdgpu_bo **out, uint64_t *off);
+int
+xkpi_gate_buffer(void *cookie, uint64_t va, uint64_t size, struct amdgpu_bo **out, uint64_t *off)
+{
+	struct client *c = cookie, *o;
+	int r = ENOENT;
+
+	if (!c->system)
+		return (EPERM);
+	if (size == 0 || va + size < va)
+		return (EINVAL);
+	mutex_lock(&clients_lock);
+	list_for_each_entry(o, &clients, all) {
+		struct amdgpu_vm *vm = &((struct amdgpu_fpriv *)((struct drm_file *)o->filp.private_data)->driver_priv)->vm;
+		struct amdgpu_bo_va_mapping *m;
+
+		if (o->pid != c->pid || !o->system)
+			continue;
+		if (amdgpu_bo_reserve(vm->root.bo, true) != 0)
+			continue;
+		m = amdgpu_vm_bo_lookup_mapping(vm, va / AMDGPU_GPU_PAGE_SIZE);
+		if (m != NULL && m->bo_va != NULL && m->bo_va->base.bo != NULL && (va + size - 1) / AMDGPU_GPU_PAGE_SIZE <= m->last) {
+			struct amdgpu_bo *bo = m->bo_va->base.bo;
+			const uint64_t at = m->offset + va - m->start * AMDGPU_GPU_PAGE_SIZE;
+
+			if (at <= amdgpu_bo_size(bo) && size <= amdgpu_bo_size(bo) - at) {
+				drm_gem_object_get(&bo->tbo.base);
+				*out = bo;
+				*off = at;
+				r = 0;
+			}
+		}
+		amdgpu_bo_unreserve(vm->root.bo);
+		if (r == 0)
+			break;
+	}
+	mutex_unlock(&clients_lock);
+	return (r);
 }
 
 /* pins bo in system memory and names the allocation its pages are. Never the carve-out: a program could keep a mapping of its own of

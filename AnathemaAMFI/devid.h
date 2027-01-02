@@ -216,4 +216,12 @@ void anx_sha512_family(const uint8_t *data, size_t len, uint8_t *out, int bits38
 int anx_rsa_verify(const uint8_t *n, size_t n_len, uint64_t e, const uint8_t *sig, size_t sig_len, int halg,
                    const uint8_t *h, void *work);
 
+/* Are both entitlement copies of a signature the ones its CodeDirectory `cd` (hash: `cdhash`) was made with? The trust
+ * list knows a program by that hash, and the superblob around the CodeDirectory is not covered by it: only the hashes in
+ * the special slots bind the XML and the DER copy. When vnode_check_signature is called the kernel has checked their
+ * shape only; csblob_get_entitlements compares the hashes later, for who asks through it (xnu-12377 ubc_subr.c).
+ * A copy that is there without a hash, a hash whose copy is gone, and a copy that is there twice are mismatches. */
+enum { ANX_EB_OK, ANX_EB_SHAPE, ANX_EB_XML, ANX_EB_DER };
+int anx_ents_bound(const uint8_t *sb, size_t len, const uint8_t *cd, const uint8_t cdhash[20]);
+
 #endif

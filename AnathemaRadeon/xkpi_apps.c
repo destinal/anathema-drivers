@@ -343,6 +343,20 @@ xkpi_struck(int pid, int add)	/* under xkpi_apps_lock */
 	return (1);
 }
 
+int xkpi_wipe_known = 1;		/* the tests switch it off */
+
+/* when the last job of this program hung, 0: none did. Under xkpi_apps_lock */
+static uint64_t
+struck_at(int pid)
+{
+	int i;
+
+	for (i = 0; i < nitems(strikes); i++)
+		if (strikes[i].n != 0 && strikes[i].pid == pid)
+			return (strikes[i].when);
+	return (0);
+}
+
 struct xkpi_app *
 xkpi_app_new(struct amdgpu_fpriv *fpriv, int pid, int system)
 {
@@ -358,6 +372,8 @@ xkpi_app_new(struct amdgpu_fpriv *fpriv, int pid, int system)
 	a->born = xb_uptime_ns();
 	a->refs = 1;
 	spin_lock_irqsave(&xkpi_apps_lock, f);
+	if (!system && xkpi_wipe_known)
+		a->long_at = struck_at(pid);	/* the one that hung opens again: it is no newcomer, and waits out its pause (xkpi_wipe.c) */
 	list_for_each_entry(o, &xkpi_apps, link) {
 		all += !o->system;
 		mine += !o->system && o->pid == pid;

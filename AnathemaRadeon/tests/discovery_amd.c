@@ -102,6 +102,8 @@ static unsigned combo_calls;
 static int combo_error;
 static unsigned board_calls;
 static int board_error;
+static unsigned board_supplied;
+static size_t board_available;
 static struct {
 	struct atom_common_table_header header;
 	BoardTable_t board;
@@ -116,6 +118,13 @@ int __wrap_amdgpu_atombios_get_data_table(struct amdgpu_device *adev, uint32_t i
 	}
 	++board_calls;
 	if (board_error) return board_error;
+	/* The mock can supply only the complete synthetic object below.
+	 * A header, a matching prefix or one good length is insufficient. */
+	if (board_available != sizeof(board_fixture) ||
+	    le16_to_cpu(board_fixture.header.structuresize) != board_available ||
+	    board_fixture.header.format_revision != 5 || board_fixture.header.content_revision)
+		return -EINVAL;
+	++board_supplied;
 	*addr = (uint8_t *)&board_fixture;
 	return 0;
 }
@@ -139,6 +148,17 @@ static int check_combo_path(void)
 	struct smu_context *smu = &combo_smu;
 	struct smu_table_context *t = &smu->smu_table;
 
+	/* One C8 ROM had a 460-byte SMC DPM 5.0 table including the
+	 * header. Its payload ends at the offset of the MMHUB padding.
+	 * Equal lengths alone tell us nothing about field compatibility. */
+	enum { observed = 460, full = sizeof(board_fixture) };
+	CHECK(sizeof(board_fixture.header) == 4 && sizeof(BoardTable_t) == 488 && full == 492);
+	CHECK(offsetof(BoardTable_t, MmHubPadding) == observed - sizeof(board_fixture.header));
+	CHECK(sizeof(board_fixture.board.MmHubPadding) == full - observed);
+	board_available = observed;
+	board_fixture.header.structuresize = cpu_to_le16(observed);
+	board_fixture.header.format_revision = 5;
+	board_fixture.header.content_revision = 0;
 	/* Exercise both paths without assigning a security mode to the card. */
 	model.reg_offset[MP1_HWIP][0] = segments;
 	model.scpm_enabled = true;
@@ -169,19 +189,49 @@ static int check_combo_path(void)
 	board_error = -ENOENT;
 	CHECK(smu->ppt_funcs->setup_pptable(smu) == -ENOENT);
 	CHECK(combo_calls == 3 && board_calls == 1);
-	/* A late error may leave the PMFW bytes in the destination.
-	 * The return code, never the presence of bytes, decides success. */
+	/* Our mock rejects these shapes. The linked setup must propagate
+	 * that refusal even if PMFW bytes remain in the destination.
+	 * This tests error handling, not validation by the driver. The
+	 * complete fixture stays allocated for every short-input case. */
+	static const struct { unsigned available, declared, format, content; } refused[] = {
+		{observed, observed, 5, 0}, {observed-1, observed-1, 5, 0},
+		{observed+1, observed+1, 5, 0}, {full-1, full-1, 5, 0},
+		{observed, full, 5, 0}, {full, observed, 5, 0},
+		{full-1, full, 5, 0}, {full, full+1, 5, 0},
+		{full, full, 4, 0}, {full, full, 5, 1}
+	};
+	board_error = 0;
+	const unsigned n = sizeof(refused) / sizeof(refused[0]);
+	for (unsigned i = 0; i < n; ++i) {
+		board_available = refused[i].available;
+		board_fixture.header.structuresize = cpu_to_le16(refused[i].declared);
+		board_fixture.header.format_revision = refused[i].format;
+		board_fixture.header.content_revision = refused[i].content;
+		t->power_play_table = NULL;
+		t->power_play_table_size = 0;
+		memset(&extracted, 0xa5, sizeof(extracted));
+		memset(&fixture, 0, sizeof(fixture));
+		CHECK(smu->ppt_funcs->setup_pptable(smu) == -EINVAL);
+		CHECK(combo_calls == 4 + i && board_calls == 2 + i && !board_supplied && !unexpected);
+		CHECK(t->boot_values.pp_table_id == 3900);
+	}
+	/* Only the invented, full-size control is eligible for this test. */
+	board_available = full;
+	board_fixture.header.structuresize = cpu_to_le16(full);
+	board_fixture.header.format_revision = 5;
+	board_fixture.header.content_revision = 0;
 	memset(&extracted, 0xa5, sizeof(extracted));
 	memset(&fixture, 0, sizeof(fixture));
 	t->power_play_table = NULL;
 	t->power_play_table_size = 0;
 	reply.smc_pptable.SkuTable.Version = 123;
-	board_error = 0;
 	CHECK(!smu->ppt_funcs->setup_pptable(smu));
-	CHECK(combo_calls == 4 && board_calls == 2);
+	CHECK(combo_calls == 4 + n && board_calls == 2 + n && board_supplied == 1);
+	CHECK(t->boot_values.pp_table_id == 3900);
 	CHECK(!memcmp(&extracted.SkuTable, &reply.smc_pptable.SkuTable, sizeof(extracted.SkuTable)));
 	CHECK(!memcmp(&extracted.BoardTable, &board_fixture.board, sizeof(extracted.BoardTable)));
 	CHECK(!memcmp(&fixture, &reply, sizeof(reply)) && !unexpected);
+	printf("CPU C8: mock refused %u board records including the 460-byte profile, setup propagated all errors\n", n);
 	printf("CPU C8: linked SMU setup, combo error, board error and both synthetic board paths passed\n");
 	return 0;
 }

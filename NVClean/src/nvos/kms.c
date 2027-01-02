@@ -1954,6 +1954,7 @@ int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d)
                 if (plug_pitch(t.h, t.v, hs->surf_align, hs->surf_cap)) modes_add(l, t.h, t.v, &t, preferred, d->shown.mhz);
             }
             modes_number(l);
+            modes_sharp(l, d->edid, d->edid_len);
             for (i = 0; i < l->n; i++) l->m[i].pitch = plug_pitch(l->m[i].w, l->m[i].h, hs->surf_align, hs->surf_cap);
             return (int)l->n;
         }
@@ -1974,6 +1975,7 @@ int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d)
             modes_add(l, w, h, &t, 0, d->shown.mhz);
         }
         modes_number(l);
+        modes_sharp(l, d->edid, d->edid_len);
         for (i = 0; i < l->n; i++) l->m[i].pitch = d->pitch;
         return (int)l->n;
     }
@@ -2000,6 +2002,7 @@ int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d)
         }
         if (mode_said) { char *b = mode_said; mode_said = NULL; mk_free(b, NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH); }
         modes_number(l);
+        modes_sharp(l, d->edid, d->edid_len);
         for (i = 0; i < l->n; i++) l->m[i].pitch = plug_pitch(l->m[i].w, l->m[i].h, hs->surf_align, hs->surf_cap);
     }
     plug_give();

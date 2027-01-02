@@ -20,6 +20,24 @@ static const uint32_t kIntelDeskWaitMs = 30000;
 // (kIntelDeskMark, false, task, uint32_t *surface, uint64_t *number, start or null): that task's command buffer `number` starts drawing
 // into the surface, or has ended (AnaBusyMarks.h). Only WindowServer's count
 #define kIntelDeskMark "AnathemaIntelMark"
+// On each AnathemaFB from its start on: the pid of the WindowServer that took its picture off the display pipe itself ("from accelerated"), as one
+// does at a log out and at a shutdown, 0: none yet. One that crashes is gone without it. An AnathemaFB that hasn't the word at all is from another
+// build and can't tell the two apart: kIntelEndUnknown, never "crashed"
+#define kIntelDeskLeft "AnathemaServerLeft"
+// the word after WindowServer `pid` said `says` (kIOWSAA_*: 1 accelerated, 2 from accelerated, 3 to accelerated). That of an earlier pid stays: the
+// next WindowServer may be here before anyone asks
+static inline uint32_t intelDeskLeft(uint32_t left, uint32_t says, int pid)
+{
+	if (says == 2) return (uint32_t)pid;
+	return (says == 1 || says == 3) && left == (uint32_t)pid ? 0 : left;
+}
+// how WindowServer `pid` ended: one screen after the other, each with its word if it has one
+enum IntelEnd { kIntelEndUnknown, kIntelEndItself, kIntelEndGone };
+static inline IntelEnd intelDeskEnd(IntelEnd soFar, bool word, uint32_t left, int pid)
+{
+	if (!word || soFar == kIntelEndItself) return soFar;
+	return left == (uint32_t)pid ? kIntelEndItself : kIntelEndGone;
+}
 struct IntelDesk {
 	uint64_t serverAt;      // when WindowServer opened the framebuffer (mach time in ns), 0: it doesn't have it
 	uint64_t frames;        // of the display pipe, shown since the start
